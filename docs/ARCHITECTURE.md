@@ -270,6 +270,25 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   scrolling on a 60 Hz viewer. After: 0.01 ± 0.01 ms with the test
   pattern drawn at 60 fps; the host's stats line reports it as "new
   frames wait".
+- **Frame timing (experimental, off; Settings "Align frames to this
+  display"):** the viewer reports its refresh (period, next refresh in the
+  host's clock via clock sync) and capture → decoded p90 a few times a
+  second (`DisplayTiming`), and asks for a virtual display at twice its
+  refresh. The host then holds a new frame when the next one will still
+  make the same refresh on the viewer, so each refresh gets the newest
+  frame that makes it. **Not effective yet:** with the virtual display at
+  120 Hz the host still received ~60 new frames/s (vkcube), so nothing was
+  held. Where the 120 Hz output's frames go (capture stream frame rate
+  negotiation, KWin pacing) is open.
+- **Viewer present latency (measured):** the stats now report capture → on
+  screen from Metal's `presentedTime` (display-synced presentation only;
+  immediate mode reports none) and decoded → shown on the Mac's clock alone.
+  On a 60 Hz MacBook display with "Smooth presentation": capture → on screen
+  37 ms (network ~10 ms, decode ~1 ms) and decoded → shown 25 ms in one
+  run, but 59–60 ms in another and 85 ms capture → on screen in a third:
+  presentation adds 1.5–3.5 refreshes after decode and varies between
+  runs. That's the largest latency left, larger than what frame timing can
+  save.
 - **Mouse wheels** go to libei in whole notches. Sent as high-resolution
   fractions instead, some apps counted every small step as a full notch
   and scrolled far too fast. Trackpads send pixel deltas (smooth scroll),
