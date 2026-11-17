@@ -743,19 +743,19 @@ struct FeedbackWindow {
   start_us: u64,
   /// Transport (received, nonce end) at the window start.
   rx0: (u64, u64),
-  delay_sum: u64,
-  delay_n: u32
+  /// Lowest capture → received of the window's frames.
+  delay_min: Option<u64>
 }
 
 impl FeedbackWindow {
   fn new(start_us: u64, rx0: (u64, u64)) -> Self {
-    Self { start_us, rx0, delay_sum: 0, delay_n: 0 }
+    Self { start_us, rx0, delay_min: None }
   }
 
   fn record(&mut self, f: &CompleteFrame, capture_local_us: Option<u64>) {
     if let Some(c) = capture_local_us {
-      self.delay_sum += f.completed_us.saturating_sub(c);
-      self.delay_n += 1;
+      let d = f.completed_us.saturating_sub(c);
+      self.delay_min = Some(self.delay_min.map_or(d, |m| m.min(d)));
     }
   }
 
@@ -789,11 +789,7 @@ impl FeedbackWindow {
       decode_us,
       interval_ms: ((now - self.start_us) / 1000) as u16,
       loss_ppm,
-      delay_us: if self.delay_n > 0 {
-        (self.delay_sum / self.delay_n as u64) as u32
-      } else {
-        0
-      }
+      delay_us: self.delay_min.map_or(0, |d| d.min(u32::MAX as u64) as u32)
     }
   }
 }

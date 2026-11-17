@@ -162,8 +162,9 @@ pub struct Feedback {
   /// Datagram loss over the interval (parts per million), from transport
   /// nonce gaps.
   pub loss_ppm: u32,
-  /// Mean host capture → frame received over the interval (host pacing
-  /// and network queues included); 0 when unknown (clocks not synced).
+  /// Lowest host capture → frame received over the interval: a standing
+  /// queue (host pacing, network) delays every frame, one big frame only
+  /// itself. 0 when unknown (clocks not synced).
   pub delay_us: u32
 }
 

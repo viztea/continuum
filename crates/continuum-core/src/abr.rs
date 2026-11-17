@@ -5,10 +5,11 @@
 //!   (delay above its recent minimum) past 20 ms for two windows in a row. A
 //!   single lossy window is treated as a Wi-Fi blackout (AWDL, a scan), which
 //!   no bitrate fixes, and ignored.
-//! - On congestion the target drops to 0.7× the lower of itself and 1.2× the
-//!   rate actually sent (at most every 400 ms). NVENC's CBR sends well under
-//!   target on easy content (~25–50%), so cutting the target alone may not
-//!   change what goes out; cutting from the real rate always does.
+//! - On congestion the target drops to 0.7× a base: the target, lowered to 1.2×
+//!   the rate actually sent but never below half the target. NVENC's CBR sends
+//!   well under target on easy content, so cutting the target alone may change
+//!   nothing; but an idle desktop (sending ~nothing) mustn't collapse the
+//!   target to the floor on one burst either.
 //! - After a calm second it climbs back 3% of the ceiling per second: floor to
 //!   ceiling takes ~20 s, so a marginal link isn't probed into collapse.
 //! - Smoothed loss also sets the FEC parity ratio.
@@ -39,6 +40,8 @@ const INCREASE_STEP: f64 = 0.03;
 const BASELINE_US: u64 = 30_000_000;
 /// Cuts start from at most this multiple of the rate actually sent.
 const CUT_FROM_SENT: f64 = 1.2;
+/// ...but from at least this fraction of the target.
+const CUT_MIN_BASE: f64 = 0.5;
 
 pub struct RateController {
   max: u64,
@@ -122,8 +125,9 @@ impl RateController {
     if congested {
       self.calm_since_us = None;
       if now.saturating_sub(self.last_decrease_us) >= DECREASE_HOLD_US {
+        let floor = (self.target as f64 * CUT_MIN_BASE) as u64;
         let base = r.sent_bps.map_or(self.target, |s| {
-          ((s as f64 * CUT_FROM_SENT) as u64).min(self.target)
+          ((s as f64 * CUT_FROM_SENT) as u64).clamp(floor, self.target)
         });
         self.target = ((base as f64 * DECREASE) as u64).max(self.min);
         self.last_decrease_us = now;
@@ -201,7 +205,7 @@ mod tests {
   fn cuts_bite_even_when_the_encoder_undershoots() {
     let mut c = RateController::new(20_000_000);
     let mut t = 0;
-    let mut feed = |c: &mut RateController, t: &mut u64, n: usize, delay: u32, sent: u64| {
+    let feed = |c: &mut RateController, t: &mut u64, n: usize, delay: u32, sent: u64| {
       for _ in 0..n {
         *t += 200 * MS;
         c.update(Report {
@@ -217,11 +221,37 @@ mod tests {
     feed(&mut c, &mut t, 3, 40_000, 4_000_000); // a queue builds
     assert_eq!(
       c.target(),
+      7_000_000,
+      "0.7 × half the target (above 1.2 × 4 Mbps)"
+    );
+    feed(&mut c, &mut t, 1, 40_000, 4_000_000); // still queueing, 400 ms later
+    assert_eq!(
+      c.target(),
       3_360_000,
       "0.7 × 1.2 × the 4 Mbps actually sent"
     );
     feed(&mut c, &mut t, 50, 5_000, 2_000_000); // calm: probes up regardless
     assert!(c.target() > 3_360_000);
+  }
+
+  #[test]
+  fn idle_desktop_doesnt_collapse_on_one_burst() {
+    let mut c = RateController::new(20_000_000);
+    let mut t = 0;
+    let feed = |c: &mut RateController, t: &mut u64, n: usize, delay: u32| {
+      for _ in 0..n {
+        *t += 200 * MS;
+        c.update(Report {
+          now_us: *t,
+          loss: 0.0,
+          delay_us: Some(delay),
+          sent_bps: Some(200_000)
+        });
+      }
+    };
+    feed(&mut c, &mut t, 10, 5_000);
+    feed(&mut c, &mut t, 2, 60_000); // one big change
+    assert_eq!(c.target(), 7_000_000);
   }
 
   #[test]
