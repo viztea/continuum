@@ -733,14 +733,26 @@ struct Pacer {
   last: Instant
 }
 
+/// Smallest pacer burst (bytes).
+const MIN_BURST: f64 = 64.0 * 1024.0;
+
 impl Pacer {
   fn new(bps: u64) -> Self {
     Self {
       bytes_per_sec: bps as f64 / 8.0,
-      burst: 64.0 * 1024.0,
-      tokens: 0.0,
+      burst: MIN_BURST,
+      tokens: MIN_BURST,
       last: Instant::now()
     }
+  }
+
+  /// Let a whole frame out at once: the encoder's buffer allows frames up
+  /// to two frame-times of bitrate (VBV), plus FEC parity and headers. A
+  /// fixed 64 KiB burst paced the rest of a big frame (scrolling text,
+  /// refinement) at the pacing rate: ~1 ms extra at 20 Mbps, ~5 ms at 40.
+  fn fit_frames(&mut self, video_bps: u64, fps: u32) {
+    let vbv_bytes = video_bps as f64 / fps.clamp(1, 60) as f64 * 2.0 / 8.0;
+    self.burst = (vbv_bytes * 1.25).max(MIN_BURST);
   }
 
   fn refill(&mut self) {
@@ -801,6 +813,8 @@ struct Stats {
   wait: (u64, u64, u64, u32),
   /// New frames skipped by frame timing (a newer one made the same refresh).
   held: u32,
+  /// Longest send (encode done → last datagram out) of a frame.
+  max_send_us: u64,
   since: Option<Instant>
 }
 
@@ -819,6 +833,11 @@ impl Stats {
     self.encode_us += encode_us;
     self.max_encode_us = self.max_encode_us.max(encode_us);
     self.first_part_us += first_part_us;
+    if parts == 1 {
+      self.max_send_us = self
+        .max_send_us
+        .max(encode_us.saturating_sub(first_part_us));
+    }
     self.parts += parts;
     let since = *self.since.get_or_insert_with(Instant::now);
     let secs = since.elapsed().as_secs_f64();
@@ -827,7 +846,7 @@ impl Stats {
       log::info!(
         "{:.1} fps, {:.1} Mbps, encode avg {:.2} ms / max {:.2} ms, first part after {:.2} ms, \
          {:.1} parts/frame, {} keyframes, target {:.1} Mbps, FEC {:.0}%, new frames wait {:.2} ± \
-         {:.2} ms (max {:.2}), {} held for frame timing",
+         {:.2} ms (max {:.2}), {} held for frame timing, send max {:.2} ms",
         self.frames as f64 / secs,
         self.bytes as f64 * 8.0 / secs / 1e6,
         self.encode_us as f64 / n / 1000.0,
@@ -840,7 +859,8 @@ impl Stats {
         self.wait_avg_ms(),
         self.wait_sd_ms(),
         self.wait.2 as f64 / 1000.0,
-        self.held
+        self.held,
+        self.max_send_us as f64 / 1000.0
       );
       *self = Self::default();
     }
@@ -1258,6 +1278,7 @@ fn video_loop(
     fragmenter.cfg.parity_ratio =
       f32::from_bits(shared.fec_ratio.load(Ordering::Relaxed)).max(cfg.parity_ratio);
     stats.target_bps = applied_bps;
+    pacer.fit_frames(applied_bps, rc_fps);
     stats.fec = fragmenter.cfg.parity_ratio;
     let enc = encoder.as_mut().unwrap();
     let refresh = enc.refresh_period().is_some();
@@ -1464,5 +1485,26 @@ mod timing_tests {
     assert!(!next_makes_same_refresh(&t, ms(8), 8_000));
     // Refresh times before the reported one work too.
     assert!(next_makes_same_refresh(&t, ms(0) - 32_000, 8_000));
+  }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+  use super::*;
+
+  #[test]
+  fn burst_fits_a_full_vbv_frame() {
+    let mut p = Pacer::new(200_000_000);
+    p.fit_frames(20_000_000, 60);
+    // 20 Mbps / 60 fps × 2 frames = 83 KB, +25%
+    assert!((p.burst - 104_166.0).abs() < 1.0, "{}", p.burst);
+    p.fit_frames(1_000_000, 60);
+    assert_eq!(p.burst, MIN_BURST);
+    // a full burst goes out without waiting
+    let t = Instant::now();
+    p.fit_frames(40_000_000, 60);
+    p.tokens = p.burst;
+    p.wait(200_000);
+    assert!(t.elapsed() < Duration::from_millis(1));
   }
 }

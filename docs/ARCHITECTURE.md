@@ -334,6 +334,16 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   else the size message's refresh (which asks for twice the real one when
   frame timing is on). Measured after: rate control at 60 fps, target
   20 Mbps.
+- **Pacer burst fits a whole frame:** the token bucket holds two frames of
+  the encoder's VBV at the current bitrate plus 25% (FEC, headers), at least
+  64 KiB, and starts full. A fixed 64 KiB had paced the rest of every big
+  frame (scrolling text, refinement at 2× bitrate) at the pacing rate.
+  Stats now report "send max" (encode done → last datagram); measured
+  1.5–2.3 ms at 20 Mbps, mostly per-datagram `sendto` cost, with no
+  adaptive-bitrate cuts.
+- **Mouse moves aren't coalesced while streaming** (`NSEvent.
+  isMouseCoalescingEnabled = false`): AppKit otherwise merges them to about
+  the display refresh, ~8 ms average delay for pointer motion.
 - **Adaptive bitrate ignores delay while a connection settles** (3 s after a
   viewer connects, 1.5 s after the encoder reopens). Frames captured while
   the encoder and virtual display are set up arrive 46–408 ms late; that

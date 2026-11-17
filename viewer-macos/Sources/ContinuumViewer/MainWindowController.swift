@@ -54,7 +54,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
       self?.streamView?.handleTappedKey(event) ?? false
     }
     model.$phase
-      .sink { [weak self] _ in DispatchQueue.main.async { self?.updateKeyTap() } }
+      .sink { [weak self] phase in
+        // AppKit merges mouse moves to about the display's refresh: a sample
+        // waited ~8 ms on average before reaching the host. While
+        // streaming, every move goes out as it happens.
+        NSEvent.isMouseCoalescingEnabled = phase != .streaming
+        DispatchQueue.main.async { self?.updateKeyTap() }
+      }
       .store(in: &subscriptions)
     NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
       .receive(on: DispatchQueue.main)
