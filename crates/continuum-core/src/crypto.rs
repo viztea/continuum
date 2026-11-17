@@ -240,7 +240,12 @@ pub struct Transport {
   state: StatelessTransportState,
   send_nonce: u64,
   replay: ReplayWindow,
-  remote_static: [u8; 32]
+  remote_static: [u8; 32],
+  /// Datagrams accepted, and one past the highest nonce seen: the gap
+  /// between them over an interval is the loss (the sender's nonces count
+  /// up by one per datagram).
+  rx_count: u64,
+  rx_end: u64
 }
 
 impl Transport {
@@ -253,7 +258,9 @@ impl Transport {
       state: hs.into_stateless_transport_mode()?,
       send_nonce: 0,
       replay: ReplayWindow::default(),
-      remote_static
+      remote_static,
+      rx_count: 0,
+      rx_end: 0
     })
   }
 
@@ -279,6 +286,11 @@ impl Transport {
   }
 
   /// Decrypt a `DATA` datagram into `out` (cleared first).
+  /// (datagrams received, one past the highest nonce) for loss measurement.
+  pub fn rx_counters(&self) -> (u64, u64) {
+    (self.rx_count, self.rx_end)
+  }
+
   pub fn open(&mut self, datagram: &[u8], out: &mut Vec<u8>) -> Result<(), CryptoError> {
     if datagram.len() < 1 + 8 + 16 || datagram[0] != kind::DATA {
       return Err(CryptoError::BadDatagram);
@@ -293,6 +305,8 @@ impl Transport {
     let n = self.state.read_message(nonce, ct, out)?;
     out.truncate(n);
     self.replay.accept(nonce);
+    self.rx_count += 1;
+    self.rx_end = self.rx_end.max(nonce + 1);
     Ok(())
   }
 }

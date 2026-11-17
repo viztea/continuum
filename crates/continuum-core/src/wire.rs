@@ -59,6 +59,7 @@ mod ctl {
   pub const CLIPBOARD: u8 = 14;
   pub const CLIPBOARD_SYNC: u8 = 15;
   pub const INVALIDATE_FRAMES: u8 = 16;
+  pub const TARGET_BITRATE: u8 = 17;
 }
 
 mod inp {
@@ -155,7 +156,15 @@ pub struct Feedback {
   pub frames_recovered: u32,
   pub frames_lost: u32,
   /// Mean decode time over the report interval.
-  pub decode_us: u32
+  pub decode_us: u32,
+  /// Length of the report interval.
+  pub interval_ms: u16,
+  /// Datagram loss over the interval (parts per million), from transport
+  /// nonce gaps.
+  pub loss_ppm: u32,
+  /// Mean host capture → frame received over the interval (host pacing
+  /// and network queues included); 0 when unknown (clocks not synced).
+  pub delay_us: u32
 }
 
 /// One capturable display on the host, in the host's desktop coordinates.
@@ -273,6 +282,10 @@ pub enum Control {
   /// an older one the viewer still has.
   InvalidateFrames {
     from: u32
+  },
+  /// Host → viewer: the adaptive bitrate's current target (bits/s).
+  TargetBitrate {
+    bps: u32
   }
 }
 
@@ -495,6 +508,9 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u32(f.frames_recovered);
       out.u32(f.frames_lost);
       out.u32(f.decode_us);
+      out.u16(f.interval_ms);
+      out.u32(f.loss_ppm);
+      out.u32(f.delay_us);
     }
     Control::Disconnect => out.u8(ctl::DISCONNECT),
     Control::DisplayList(l) => {
@@ -569,6 +585,10 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u8(ctl::INVALIDATE_FRAMES);
       out.u32(*from);
     }
+    Control::TargetBitrate { bps } => {
+      out.u8(ctl::TARGET_BITRATE);
+      out.u32(*bps);
+    }
   }
 }
 
@@ -587,7 +607,10 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       frames_delivered: r.u32()?,
       frames_recovered: r.u32()?,
       frames_lost: r.u32()?,
-      decode_us: r.u32()?
+      decode_us: r.u32()?,
+      interval_ms: r.u16()?,
+      loss_ppm: r.u32()?,
+      delay_us: r.u32()?
     }),
     ctl::DISCONNECT => Control::Disconnect,
     ctl::DISPLAY_LIST => {
@@ -654,6 +677,7 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
     }
     ctl::CLIPBOARD_SYNC => Control::ClipboardSync { enabled: r.u8()? != 0 },
     ctl::INVALIDATE_FRAMES => Control::InvalidateFrames { from: r.u32()? },
+    ctl::TARGET_BITRATE => Control::TargetBitrate { bps: r.u32()? },
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -870,6 +894,10 @@ mod tests {
     roundtrip(Message::Control {
       reliable_seq: Some(11),
       control: Control::InvalidateFrames { from: 77 }
+    });
+    roundtrip(Message::Control {
+      reliable_seq: None,
+      control: Control::TargetBitrate { bps: 18_000_000 }
     });
     roundtrip(Message::Control {
       reliable_seq: Some(6),

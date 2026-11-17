@@ -26,7 +26,13 @@ struct StreamHUD: View {
       VStack(alignment: .leading, spacing: 0) {
         Text(model.hostName).font(.callout.weight(.semibold)).lineLimit(1)
         if let d = model.activeDisplayInfo {
-          Text("\(d.name) · \(d.sizeLabel)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+          Text(
+            model.targetMbps > 0
+              ? "\(d.name) · \(d.sizeLabel) · \(String(format: "%.1f", model.targetMbps)) Mbps"
+              : "\(d.name) · \(d.sizeLabel)"
+          )
+          .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+          .help("Display, size, and the host's adaptive video bitrate")
         }
       }
       .padding(.trailing, 6)

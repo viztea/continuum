@@ -103,6 +103,7 @@ typedef struct {
   uint32_t audio_concealed;    // lost audio packets concealed (total)
   uint32_t audio_recovered;    // lost audio packets restored from redundancy
   uint32_t audio_underruns;    // output ran dry (total)
+  uint32_t target_kbps;        // host's adaptive video bitrate target (0: unknown)
 } CnStats;
 
 // `addr` is "host:port". `config_dir` may be NULL (default: ~/Library/Application

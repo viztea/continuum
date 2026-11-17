@@ -57,6 +57,12 @@ impl Session {
     self.transport.remote_static()
   }
 
+  /// (datagrams received, one past the highest nonce): over an interval,
+  /// `1 - Δreceived / Δend` is the datagram loss.
+  pub fn rx_counters(&self) -> (u64, u64) {
+    self.transport.rx_counters()
+  }
+
   /// Reliable messages sent but not acked yet (for pacing bulk transfers).
   pub fn unacked(&self) -> usize {
     self.unacked.len()

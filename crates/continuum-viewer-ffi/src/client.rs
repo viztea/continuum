@@ -88,6 +88,8 @@ struct Inner {
   audio_enabled: AtomicBool,
   clipboard_enabled: AtomicBool,
   clipboard_serial: AtomicU32,
+  /// Host's adaptive-bitrate target (0 until reported).
+  target_bps: AtomicU32,
   stop: AtomicBool
 }
 
@@ -124,6 +126,7 @@ impl Client {
       audio_enabled: AtomicBool::new(true),
       clipboard_enabled: AtomicBool::new(true),
       clipboard_serial: AtomicU32::new(0),
+      target_bps: AtomicU32::new(0),
       stop: AtomicBool::new(false)
     });
     let ctx = Ctx {
@@ -194,6 +197,11 @@ impl Client {
       rx.reset();
     }
     self.send_control(Control::Audio { enabled }, true);
+  }
+
+  /// The host's current video bitrate target (bits/s; 0 = not reported).
+  pub fn target_bitrate(&self) -> u32 {
+    self.inner.target_bps.load(Ordering::Relaxed)
   }
 
   pub fn audio_stats(&self) -> Option<AudioStats> {
@@ -392,6 +400,7 @@ impl Ctx {
     let mut last_refresh_req_us = 0u64;
     let test_drop = test_drop_schedule();
     let mut window = Window::new(now_us());
+    let mut fb = FeedbackWindow::new(now_us(), (0, 0));
 
     loop {
       if self.inner.stop.load(Ordering::Relaxed) {
@@ -449,6 +458,9 @@ impl Ctx {
                   }
                 }
                 Some(Incoming::Control(Control::CursorState(s))) => cursor_state = Some(s),
+                Some(Incoming::Control(Control::TargetBitrate { bps })) => {
+                  self.inner.target_bps.store(bps, Ordering::Relaxed);
+                }
                 Some(Incoming::Control(Control::Clipboard(c))) => {
                   if let Some(content) = clip_in.push(c) &&
                     self.inner.clipboard_enabled.load(Ordering::Relaxed)
@@ -528,15 +540,19 @@ impl Ctx {
           }
         }
 
-        if now - window.start_us >= 1_000_000 {
+        // Feedback every 200 ms drives the host's adaptive bitrate.
+        if now - fb.start_us >= 200_000 {
           let mut dg = Vec::new();
-          let fb = window.feedback(&reasm, &self.inner.decode_us);
+          let report = fb.feedback(now, session.rx_counters(), &reasm, &self.inner.decode_us);
           if session
-            .send_control(Control::Feedback(fb), false, now, &mut dg)
+            .send_control(Control::Feedback(report), false, now, &mut dg)
             .is_ok()
           {
             replies.push(dg);
           }
+          fb = FeedbackWindow::new(now, session.rx_counters());
+        }
+        if now - window.start_us >= 1_000_000 {
           *self.inner.stats.lock().unwrap() = window.stats(now, &reasm, session);
           window = Window::new(now);
         }
@@ -558,6 +574,7 @@ impl Ctx {
             ReassemblyEvent::Frame(f) => {
               let capture_local_us = session.clock.remote_to_local(f.capture_us);
               window.record(&f, capture_local_us);
+              fb.record(&f, capture_local_us);
               ready.push((f, capture_local_us));
             }
             ReassemblyEvent::Lost(id) => log::debug!("frame {id} lost"),
@@ -721,6 +738,66 @@ fn deliver(
   });
 }
 
+/// Adaptive-bitrate feedback window (~200 ms).
+struct FeedbackWindow {
+  start_us: u64,
+  /// Transport (received, nonce end) at the window start.
+  rx0: (u64, u64),
+  delay_sum: u64,
+  delay_n: u32
+}
+
+impl FeedbackWindow {
+  fn new(start_us: u64, rx0: (u64, u64)) -> Self {
+    Self { start_us, rx0, delay_sum: 0, delay_n: 0 }
+  }
+
+  fn record(&mut self, f: &CompleteFrame, capture_local_us: Option<u64>) {
+    if let Some(c) = capture_local_us {
+      self.delay_sum += f.completed_us.saturating_sub(c);
+      self.delay_n += 1;
+    }
+  }
+
+  fn feedback(
+    &self, now: u64, rx: (u64, u64), reasm: &Reassembler, decode: &Mutex<(u64, u32)>
+  ) -> Feedback {
+    let s = reasm.stats;
+    let mut d = decode.lock().unwrap();
+    let decode_us = if d.1 > 0 {
+      (d.0 / d.1 as u64) as u32
+    } else {
+      0
+    };
+    *d = (0, 0);
+    // Datagrams the host sent in the window (its nonces count up by one per
+    // datagram) versus those that arrived.
+    let sent = rx.1.saturating_sub(self.rx0.1);
+    let got = rx.0.saturating_sub(self.rx0.0);
+    // Too few datagrams make a meaningless percentage (2 of 12 lost is
+    // "17%"): report loss only over enough traffic.
+    let loss_ppm = if sent >= 20 {
+      (sent.saturating_sub(got) * 1_000_000 / sent) as u32
+    } else {
+      0
+    };
+    Feedback {
+      shards_received: s.shards_received,
+      frames_delivered: s.frames_delivered,
+      frames_recovered: s.frames_recovered,
+      frames_lost: s.frames_lost,
+      decode_us,
+      interval_ms: ((now - self.start_us) / 1000) as u16,
+      loss_ppm,
+      delay_us: if self.delay_n > 0 {
+        (self.delay_sum / self.delay_n as u64) as u32
+      } else {
+        0
+      }
+    }
+  }
+}
+
 /// One-second stats window.
 struct Window {
   start_us: u64,
@@ -749,24 +826,6 @@ impl Window {
     if let Some(c) = capture_local_us {
       self.latency_sum += f.completed_us.saturating_sub(c);
       self.latency_n += 1;
-    }
-  }
-
-  fn feedback(&self, reasm: &Reassembler, decode: &Mutex<(u64, u32)>) -> Feedback {
-    let s = reasm.stats;
-    let mut d = decode.lock().unwrap();
-    let decode_us = if d.1 > 0 {
-      (d.0 / d.1 as u64) as u32
-    } else {
-      0
-    };
-    *d = (0, 0);
-    Feedback {
-      shards_received: s.shards_received,
-      frames_delivered: s.frames_delivered,
-      frames_recovered: s.frames_recovered,
-      frames_lost: s.frames_lost,
-      decode_us
     }
   }
 

@@ -8,6 +8,7 @@
 //! - [`input`]: input event model (USB HID key usages)
 //! - `audio` (feature `opus`): Opus codec and the viewer's jitter buffer
 
+pub mod abr;
 #[cfg(feature = "opus")]
 pub mod audio;
 pub mod clipboard;

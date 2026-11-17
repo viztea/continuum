@@ -37,6 +37,11 @@ use crate::encode::{EncodedPart, EncoderConfig, VideoEncoder};
 use crate::linux::gpu::Cuda;
 
 const API_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
+/// ~2 frames (at 60 fps) of VBV, as for the FFmpeg path.
+fn vbv_size(bps: u64, fps: u32) -> u32 {
+  (bps / fps.clamp(1, 60) as u64 * 2) as u32
+}
+
 /// Reference frames kept for invalidation (frames back a loss can reach).
 const DPB_FRAMES: u32 = 16;
 
@@ -54,6 +59,7 @@ const REGISTER_RESOURCE_VER: u32 = struct_version(5);
 const MAP_INPUT_VER: u32 = struct_version(4);
 const PIC_PARAMS_VER: u32 = struct_version(7) | (1 << 31);
 const LOCK_BITSTREAM_VER: u32 = struct_version(2) | (1 << 31);
+const RECONFIGURE_PARAMS_VER: u32 = struct_version(2) | (1 << 31);
 
 const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> GUID {
   GUID { Data1: d1, Data2: d2, Data3: d3, Data4: d4 }
@@ -170,6 +176,12 @@ pub struct NvencEncoder {
   rfi: bool,
   /// HEVC 4:4:4 (Range Extensions profile).
   yuv444: bool,
+  /// The session's configuration, kept to reconfigure the bitrate live.
+  /// `init.encodeConfig` points into `config`.
+  config: Box<NV_ENC_CONFIG>,
+  init: NV_ENC_INITIALIZE_PARAMS,
+  fps: u32,
+  bitrate: u64,
   slices: u32,
   subframe: bool,
   frame_count: u64,
@@ -232,6 +244,10 @@ impl NvencEncoder {
           .filter(|_| cfg.codec == Codec::H264 && !cfg.invalidation),
         rfi: false,
         yuv444: false,
+        config: Box::default(),
+        init: NV_ENC_INITIALIZE_PARAMS::default(),
+        fps: cfg.fps,
+        bitrate: cfg.bitrate,
         slices: cfg.slices.max(1),
         subframe: false,
         frame_count: 0,
@@ -351,7 +367,8 @@ impl NvencEncoder {
         ),
         "preset config"
       )?;
-      let mut config = preset.presetCfg;
+      *self.config = preset.presetCfg;
+      let config = &mut *self.config;
       config.version = CONFIG_VER;
       if self.yuv444 {
         config.profileGUID = PROFILE_HEVC_FREXT;
@@ -364,7 +381,7 @@ impl NvencEncoder {
       rc.averageBitRate = cfg.bitrate as u32;
       rc.maxBitRate = cfg.bitrate as u32;
       // ~2 frames (at 60 fps) of VBV, as for the FFmpeg path.
-      rc.vbvBufferSize = (cfg.bitrate / cfg.fps.min(60) as u64 * 2) as u32;
+      rc.vbvBufferSize = vbv_size(cfg.bitrate, cfg.fps);
       rc.vbvInitialDelay = rc.vbvBufferSize;
       rc.multiPass = _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED;
       rc.set_zeroReorderDelay(1);
@@ -422,7 +439,7 @@ impl NvencEncoder {
         vui.colourMatrix = _NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT709;
       }
 
-      let mut init = NV_ENC_INITIALIZE_PARAMS {
+      self.init = NV_ENC_INITIALIZE_PARAMS {
         version: INITIALIZE_PARAMS_VER,
         encodeGUID: codec,
         presetGUID: PRESET_P1,
@@ -434,16 +451,19 @@ impl NvencEncoder {
         frameRateDen: 1,
         enableEncodeAsync: 0,
         enablePTD: 1,
-        encodeConfig: &mut config,
+        encodeConfig: config,
         maxEncodeWidth: self.width,
         maxEncodeHeight: self.height,
         tuningInfo: tuning,
         ..Default::default()
       };
-      init.set_reportSliceOffsets(1);
-      init.set_enableSubFrameWrite(self.subframe as u32);
+      self.init.set_reportSliceOffsets(1);
+      self.init.set_enableSubFrameWrite(self.subframe as u32);
       check(
-        nv!(self.api, nvEncInitializeEncoder(self.encoder, &mut init)),
+        nv!(
+          self.api,
+          nvEncInitializeEncoder(self.encoder, &mut self.init)
+        ),
         "initialize encoder"
       )?;
 
@@ -626,6 +646,47 @@ impl VideoEncoder for NvencEncoder {
 
   fn invalidation(&self) -> bool {
     self.rfi
+  }
+
+  fn set_bitrate(&mut self, bps: u64) -> bool {
+    if bps == self.bitrate {
+      return true;
+    }
+    let rc = &mut self.config.rcParams;
+    rc.averageBitRate = bps as u32;
+    rc.maxBitRate = bps as u32;
+    rc.vbvBufferSize = vbv_size(bps, self.fps);
+    rc.vbvInitialDelay = rc.vbvBufferSize;
+    self.init.encodeConfig = &mut *self.config;
+    let mut p = NV_ENC_RECONFIGURE_PARAMS {
+      version: RECONFIGURE_PARAMS_VER,
+      reInitEncodeParams: self.init,
+      ..Default::default()
+    };
+    p.set_resetEncoder(0);
+    p.set_forceIDR(0);
+    if self.push().is_err() {
+      return false;
+    }
+    let reconfigure = |p: &mut NV_ENC_RECONFIGURE_PARAMS| -> Result<NVENCSTATUS> {
+      Ok(unsafe { nv!(self.api, nvEncReconfigureEncoder(self.encoder, p)) })
+    };
+    let r = reconfigure(&mut p);
+    self.pop();
+    match r {
+      Ok(SUCCESS) => {
+        self.bitrate = bps;
+        true
+      }
+      Ok(status) => {
+        log::warn!("nvEncReconfigureEncoder({bps} bps): {status}");
+        false
+      }
+      Err(e) => {
+        log::warn!("{e:#}");
+        false
+      }
+    }
   }
 
   fn invalidate(&mut self, from: u64, to: u64) -> bool {

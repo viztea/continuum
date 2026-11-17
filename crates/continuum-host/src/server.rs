@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use continuum_core::abr::{RateController, Report};
 use continuum_core::clipboard::{self, ClipboardAssembler};
 use continuum_core::crypto::{Identity, Responder, fingerprint};
 use continuum_core::fec::{FecConfig, Fragmenter};
@@ -59,7 +60,11 @@ struct Peer {
   /// Clipboard sync on for this viewer.
   clipboard_enabled: bool,
   clipboard_in: ClipboardAssembler,
-  clipboard_serial: u32
+  clipboard_serial: u32,
+  /// When the bitrate target was last sent (0: send now).
+  target_sent_us: u64,
+  /// (time, `Shared::sent_bytes`) at the previous feedback report.
+  sent_mark: Option<(u64, u64)>
 }
 
 impl Peer {
@@ -75,7 +80,9 @@ impl Peer {
       audio_enabled: true,
       clipboard_enabled: true,
       clipboard_in: ClipboardAssembler::default(),
-      clipboard_serial: 0
+      clipboard_serial: 0,
+      target_sent_us: 0,
+      sent_mark: None
     }
   }
 
@@ -134,7 +141,16 @@ struct Shared {
   refresh: AtomicBool,
   /// RFI stream: oldest frame the viewer lost since the last encode.
   invalidate: Mutex<Option<u32>>,
-  config: Mutex<Option<StreamConfig>>
+  config: Mutex<Option<StreamConfig>>,
+  /// Adaptive bitrate: controller (per viewer), its current target, and the
+  /// FEC parity ratio it asks for (f32 bits).
+  abr: Mutex<Option<RateController>>,
+  target_bps: AtomicU64,
+  fec_ratio: AtomicU32,
+  /// Encoded video bytes sent so far (adaptive bitrate's actual rate).
+  sent_bytes: AtomicU64,
+  /// Configured bitrate: the adaptive bitrate's ceiling.
+  max_bps: AtomicU64
 }
 
 impl Shared {
@@ -154,6 +170,11 @@ pub fn run(
     source.description
   );
   let shared = Arc::new(Shared::default());
+  shared.max_bps.store(enc_cfg.bitrate, Ordering::Relaxed);
+  shared.target_bps.store(enc_cfg.bitrate, Ordering::Relaxed);
+  shared
+    .fec_ratio
+    .store(cfg.parity_ratio.to_bits(), Ordering::Relaxed);
 
   let (input_tx, input_rx) = mpsc::channel::<SinkCmd>();
   std::thread::Builder::new()
@@ -317,6 +338,10 @@ fn net_loop(
             }
             let _ = input.send(SinkCmd::Input(InputEvent::ReleaseAll));
             shared.keyframe.store(true, Ordering::Relaxed);
+            // Each viewer starts at the configured bitrate.
+            let max = shared.max_bps.load(Ordering::Relaxed);
+            *shared.abr.lock().unwrap() = Some(RateController::new(max));
+            shared.target_bps.store(max, Ordering::Relaxed);
             log::info!("viewer {} connected from {from}", fingerprint(&key));
           }
           Some(&kind::DATA) => {
@@ -375,7 +400,37 @@ fn net_loop(
                 let _ = input.send(SinkCmd::ResetZoom);
               }
               Some(Incoming::Control(Control::Feedback(f))) => {
-                log::debug!("feedback {f:?} rtt {:?}us", peer.session.clock.rtt_us());
+                log::trace!("feedback {f:?} rtt {:?}us", peer.session.clock.rtt_us());
+                let bytes = shared.sent_bytes.load(Ordering::Relaxed);
+                let sent_bps = peer
+                  .sent_mark
+                  .replace((now, bytes))
+                  .filter(|&(t, _)| now > t)
+                  .map(|(t, b)| (bytes - b) * 8 * 1_000_000 / (now - t));
+                if let Some(abr) = shared.abr.lock().unwrap().as_mut() {
+                  let report = Report {
+                    now_us: now,
+                    loss: f.loss_ppm as f32 / 1e6,
+                    delay_us: (f.delay_us > 0).then_some(f.delay_us),
+                    sent_bps
+                  };
+                  if let Some(t) = abr.update(report) {
+                    let old = shared.target_bps.swap(t, Ordering::Relaxed);
+                    log::info!(
+                      "bitrate {:.1} → {:.1} Mbps (sending {:.1} Mbps, loss {:.1}%, delay {:.1} \
+                       ms)",
+                      old as f64 / 1e6,
+                      t as f64 / 1e6,
+                      sent_bps.unwrap_or(0) as f64 / 1e6,
+                      report.loss * 100.0,
+                      f.delay_us as f64 / 1000.0
+                    );
+                    peer.target_sent_us = 0; // tell the viewer now
+                  }
+                  shared
+                    .fec_ratio
+                    .store(abr.fec_ratio().to_bits(), Ordering::Relaxed);
+                }
               }
               Some(Incoming::Control(Control::Disconnect)) => disconnect = true,
               Some(Incoming::Control(Control::SelectDisplay { id })) => {
@@ -447,6 +502,21 @@ fn net_loop(
         log::warn!("session poll: {e}");
       }
       displays.sync(peer, now, &mut out);
+      if now.saturating_sub(peer.target_sent_us) >= 2_000_000 {
+        let bps = shared
+          .target_bps
+          .load(Ordering::Relaxed)
+          .min(u32::MAX as u64) as u32;
+        let mut dg = Vec::new();
+        if peer
+          .session
+          .send_control(Control::TargetBitrate { bps }, false, now, &mut dg)
+          .is_ok()
+        {
+          out.push(dg);
+        }
+        peer.target_sent_us = now;
+      }
       if let Some(feed) = &displays.cursor {
         peer.sync_cursor(feed, now, &mut out);
       }
@@ -616,6 +686,9 @@ struct Stats {
   max_encode_us: u64,
   first_part_us: u64,
   parts: u32,
+  /// Bitrate the encoder runs at (adaptive), and the FEC parity ratio.
+  target_bps: u64,
+  fec: f32,
   since: Option<Instant>
 }
 
@@ -634,14 +707,16 @@ impl Stats {
       let n = self.frames.max(1) as f64;
       log::info!(
         "{:.1} fps, {:.1} Mbps, encode avg {:.2} ms / max {:.2} ms, first part after {:.2} ms, \
-         {:.1} parts/frame, {} keyframes",
+         {:.1} parts/frame, {} keyframes, target {:.1} Mbps, FEC {:.0}%",
         self.frames as f64 / secs,
         self.bytes as f64 * 8.0 / secs / 1e6,
         self.encode_us as f64 / n / 1000.0,
         self.max_encode_us as f64 / 1000.0,
         self.first_part_us as f64 / n / 1000.0,
         self.parts as f64 / n,
-        self.keyframes
+        self.keyframes,
+        self.target_bps as f64 / 1e6,
+        self.fec * 100.0
       );
       *self = Self::default();
     }
@@ -672,6 +747,10 @@ fn video_loop(
   // Frames still owed for a requested refresh wave. While > 0 the last frame
   // is re-encoded even if the screen is static, so a damaged picture heals.
   let mut refresh_left: u32 = 0;
+  // Bitrate the encoder currently runs at (adaptive bitrate applies the
+  // controller's target when the encoder supports live changes).
+  let mut applied_bps = enc_cfg.bitrate;
+  let mut abr_unsupported_logged = false;
   // Frame id of the current encoder's first frame (encode index 0), to map
   // the viewer's lost frame ids onto encoder timestamps for invalidation.
   let mut encoder_base: u32 = 0;
@@ -757,8 +836,23 @@ fn video_loop(
       }
       encoder = Some(e);
       encoder_base = frame_id;
+      applied_bps = enc_cfg.bitrate;
       force_key = true;
     }
+    let want = shared.target_bps.load(Ordering::Relaxed);
+    if want != applied_bps {
+      let enc = encoder.as_mut().unwrap();
+      if enc.set_bitrate(want) {
+        applied_bps = want;
+      } else if !abr_unsupported_logged {
+        abr_unsupported_logged = true;
+        log::info!("this encoder can't change bitrate live; adaptive bitrate is off");
+      }
+    }
+    fragmenter.cfg.parity_ratio =
+      f32::from_bits(shared.fec_ratio.load(Ordering::Relaxed)).max(cfg.parity_ratio);
+    stats.target_bps = applied_bps;
+    stats.fec = fragmenter.cfg.parity_ratio;
     let enc = encoder.as_mut().unwrap();
     let refresh = enc.refresh_period().is_some();
     let mode = if enc.invalidation() {
@@ -813,6 +907,9 @@ fn video_loop(
         pool.push(dg);
       }
       frame_bytes += p.data.len();
+      shared
+        .sent_bytes
+        .fetch_add(p.data.len() as u64, Ordering::Relaxed);
       if p.last {
         if p.keyframe {
           log::debug!("keyframe {frame_id}: {} KiB", frame_bytes / 1024);

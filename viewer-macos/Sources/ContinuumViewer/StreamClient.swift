@@ -195,6 +195,14 @@ final class StreamClient {
 
   // MARK: stats
 
+  /// The host's adaptive bitrate target in Mbit/s (0: not reported yet).
+  func targetMbps() -> Double {
+    guard let raw else { return 0 }
+    var s = CnStats()
+    cn_get_stats(raw, &s)
+    return Double(s.target_kbps) / 1000
+  }
+
   /// Text for the overlay; resets the local accumulators.
   func statsText() -> String {
     var s = CnStats()
@@ -228,10 +236,11 @@ final class StreamClient {
         s.audio_buffered_ms, s.audio_target_ms, s.audio_concealed, s.audio_recovered,
         s.audio_underruns)
       : ""
+    let target = s.target_kbps > 0 ? String(format: " (target %.1f)", Double(s.target_kbps) / 1000) : ""
     return String(
       format:
-        "%.0f fps  %.1f Mbps  rtt %.2f ms\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
-      s.fps, s.mbps, Double(s.rtt_us) / 1000, Double(s.network_latency_us) / 1000, decodeMs,
+        "%.0f fps  %.1f Mbps%@  rtt %.2f ms\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
+      s.fps, s.mbps, target, Double(s.rtt_us) / 1000, Double(s.network_latency_us) / 1000, decodeMs,
       e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors) + audioLine
   }
 }

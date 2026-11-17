@@ -133,6 +133,44 @@ drops: 0 decode errors; encode 1.25 ms (vs 0.83 ms for 4:2:0), decode
 `CONTINUUM_TEST_DROP=<every_ms>:<for_ms>` on the viewer drops all video for
 `for_ms` once per `every_ms`, for testing recovery.
 
+## Adaptive bitrate
+
+`continuum-core/src/abr.rs` (`RateController`), fed by the viewer's
+`Feedback` every 200 ms:
+
+- **Loss** comes from transport nonces. The host's nonces count up by one
+  per datagram, so `1 − received / nonce span` is exact datagram loss,
+  covering video, audio and control alike.
+- **Delay** is the mean capture → frame received. Its rise above the 30 s
+  minimum is queueing, in the host's pacer or in the network.
+
+Congestion is loss above 3% in two of the last three windows, or more than
+20 ms of queueing for two windows in a row. Then the target drops to 0.7×
+the lower of itself and 1.2× the rate actually sent (at most every 400 ms,
+never below max(2 Mbps, ceiling/10)). Cuts start from the real rate because
+NVENC's CBR sends well under target on easy content (measured: 4.5 Mbps at
+a 20 Mbps target), so cutting the target alone often changes nothing. A
+single lossy window is a Wi-Fi blackout (AWDL, a scan): it's ignored, and it
+doesn't feed the FEC estimate either. After each calm second the target
+climbs 3% of the ceiling, so recovery from the floor takes about 20 s.
+`--bitrate-mbps` is the ceiling. Loss is reported only for windows with at
+least 20 datagrams.
+
+Measured (Wi-Fi, `testsrc2` on the virtual display, 20 Mbps ceiling):
+
+- **Host pacing capped at 3 Mbps** (a real bottleneck): a sawtooth. The
+  target probes up until real traffic reaches the cap, queueing peaks at
+  ~25 ms, and the target cuts back, about every 7 s. The viewer holds
+  62–74 fps with 0 decode errors.
+- **No cap:** 0 changes in a minute; the target stays at 20 Mbps (9.6 Mbps
+  actually encoded).
+
+Direct NVENC applies the target with `nvEncReconfigureEncoder` (no IDR, VBV
+resized to match). FFmpeg encoders keep the fixed bitrate. FEC parity is
+10% + 1.5× the smoothed loss, capped at 40% (or `--fec`, if higher). The
+host logs every change. The viewer shows the target in the HUD and the stats
+overlay (`TargetBitrate`, sent on change and every 2 s).
+
 ## Capture & encode on Wayland
 
 - `ashpd` drives the ScreenCast portal (+ RemoteDesktop for input) and returns a

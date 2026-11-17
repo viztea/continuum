@@ -61,6 +61,11 @@ pub trait VideoEncoder: Send {
   fn invalidate(&mut self, _from: u64, _to: u64) -> bool {
     false
   }
+  /// Change the bitrate live, without a keyframe (adaptive bitrate).
+  /// Returns false if this encoder can't.
+  fn set_bitrate(&mut self, _bps: u64) -> bool {
+    false
+  }
   /// Encode `frame`, calling `emit` for each part as it becomes available
   /// (the last one flagged).
   fn encode(

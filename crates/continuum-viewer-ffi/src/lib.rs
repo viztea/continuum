@@ -98,7 +98,9 @@ pub struct CnStats {
   /// Lost audio packets concealed, and restored from redundancy (totals).
   pub audio_concealed: u32,
   pub audio_recovered: u32,
-  pub audio_underruns: u32
+  pub audio_underruns: u32,
+  /// Host's adaptive bitrate target (kbit/s; 0 = not reported).
+  pub target_kbps: u32
 }
 
 struct FfiHandler {
@@ -448,7 +450,8 @@ pub unsafe extern "C" fn cn_get_stats(client: *const CnClient, out: *mut CnStats
       audio_target_ms: 0.0,
       audio_concealed: 0,
       audio_recovered: 0,
-      audio_underruns: 0
+      audio_underruns: 0,
+      target_kbps: c.target_bitrate() / 1000
     };
     if let Some(a) = c.audio_stats() {
       out.audio_buffered_ms = a.buffered_ms;

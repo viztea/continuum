@@ -38,6 +38,8 @@ final class AppModel: ObservableObject {
   @Published var hudVisible = false
   @Published var showStats = false
   @Published private(set) var stats = ""
+  /// Host's adaptive video bitrate target (Mbit/s; 0 = unknown), for the HUD.
+  @Published private(set) var targetMbps: Double = 0
   @Published private(set) var pointerLocked = false
   @Published private(set) var recents: [RecentHost] = []
   @Published var showHint = false
@@ -284,6 +286,10 @@ final class AppModel: ObservableObject {
     statsTimer = Timer.scheduledTimer(withTimeInterval: log ? 1 : 0.5, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, let client = self.client else { return }
+        if self.hudVisible {
+          let t = (client.targetMbps() * 10).rounded() / 10
+          if t != self.targetMbps { self.targetMbps = t }
+        }
         guard self.showStats || log else { return }
         let text = client.statsText()
         if log {
