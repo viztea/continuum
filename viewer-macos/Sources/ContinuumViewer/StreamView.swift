@@ -354,15 +354,39 @@ final class StreamView: NSView {
   }
 
   override func scrollWheel(with event: NSEvent) {
-    // macOS deltas are positive when content should move down; the wire uses
-    // the Wayland convention (positive = scroll down), hence the negation.
+    // macOS deltas already include this Mac's scroll direction setting.
+    // Sent negated (the Wayland convention, positive = scroll down), KDE
+    // scrolled the opposite way to this Mac; "Scroll in the same direction
+    // as this Mac" (default on) sends them as they are.
+    let d = UserDefaults.standard
+    let sameAsMac = d.object(forKey: "scrollLikeMac") as? Bool ?? true
+    let sign: CGFloat = sameAsMac ? 1 : -1
     if event.hasPreciseScrollingDeltas {
+      let accel = d.object(forKey: "scrollAcceleration") as? Int ?? 1
+      let speed = d.object(forKey: "scrollSpeed") as? Double ?? 0.6
       client?.scroll(
-        Float(-event.scrollingDeltaX), Float(-event.scrollingDeltaY), precise: true)
+        Float(sign * Self.trackpadDelta(event.scrollingDeltaX, acceleration: accel, speed: speed)),
+        Float(sign * Self.trackpadDelta(event.scrollingDeltaY, acceleration: accel, speed: speed)),
+        precise: true)
     } else {
       client?.scroll(
-        Float(-event.scrollingDeltaX * 120), Float(-event.scrollingDeltaY * 120), precise: false)
+        Float(sign * event.scrollingDeltaX * 120), Float(sign * event.scrollingDeltaY * 120),
+        precise: false)
     }
+  }
+}
+
+extension StreamView {
+  /// Trackpad scroll delta (points) to send. macOS already speeds deltas up
+  /// with finger speed, and KDE apps add their own pixel→line gain, so a
+  /// fast swipe overshoots. `acceleration`: 2 = as macOS sends it, 1 =
+  /// reduced (|d|^0.75), 0 = flat (|d|^0.55); both keep a slow 3-point step
+  /// the same size. `speed` scales the result.
+  static func trackpadDelta(_ d: CGFloat, acceleration: Int, speed: Double) -> CGFloat {
+    let e: CGFloat = acceleration >= 2 ? 1 : acceleration == 1 ? 0.75 : 0.55
+    let keep = pow(3, 1 - e)  // f(3) == 3
+    let m = abs(d)
+    return (d < 0 ? -1 : 1) * keep * pow(m, e) * CGFloat(speed)
   }
 }
 
