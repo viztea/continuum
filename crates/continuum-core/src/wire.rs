@@ -60,6 +60,8 @@ mod ctl {
   pub const CLIPBOARD_SYNC: u8 = 15;
   pub const INVALIDATE_FRAMES: u8 = 16;
   pub const TARGET_BITRATE: u8 = 17;
+  pub const TILE: u8 = 18;
+  pub const LOSSLESS_TILES: u8 = 19;
 }
 
 mod inp {
@@ -93,6 +95,9 @@ pub mod frame_flags {
   /// The stream recovers by reference-frame invalidation: after a loss the
   /// viewer skips frames until a `RECOVERED` one.
   pub const INVALIDATE: u8 = 1 << 6;
+  /// The frame's data starts with a lossless-tile invalidation list
+  /// ([`super::tiles`]) that comes before the bitstream.
+  pub const TILES: u8 = 1 << 7;
   const CODEC_SHIFT: u8 = 4;
   const CODEC_MASK: u8 = 0b11;
 
@@ -236,6 +241,78 @@ pub struct ClipboardChunk {
 /// Bytes of clipboard content per chunk.
 pub const CLIPBOARD_CHUNK: usize = 1200;
 
+/// Part of one lossless tile: exact pixels for a region that has stopped
+/// changing, drawn over the video until a frame changes it again (see
+/// [`tiles`]). Sent unreliably: a lost tile only means that region keeps
+/// the video picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileChunk {
+  /// The frame whose content these pixels match.
+  pub frame_id: u32,
+  /// Tile column and row ([`tiles::SIZE`] px tiles).
+  pub col: u8,
+  pub row: u8,
+  /// Tile size in pixels (smaller at the right and bottom edges).
+  pub width: u8,
+  pub height: u8,
+  /// Compressed tile ([`tiles`] format) total size, and this chunk's offset.
+  pub total: u32,
+  pub offset: u32,
+  pub data: Vec<u8>
+}
+
+/// Bytes of compressed tile per chunk.
+pub const TILE_CHUNK: usize = 1200;
+
+/// Lossless tiles: geometry and the invalidation list a frame carries.
+///
+/// A tile is `SIZE`×`SIZE` pixels of the stream, compressed as zstd over
+/// rows of 3-byte BGR pixels. A frame flagged [`frame_flags::TILES`] starts
+/// with `u16 count` and `count` × (`u8 col`, `u8 row`): tiles it changes,
+/// which the viewer must stop drawing before it shows the frame. `count ==
+/// ALL` means every tile (no list follows).
+pub mod tiles {
+  use super::{Put, Reader, WireError};
+
+  pub const SIZE: u32 = 64;
+  pub const ALL: u16 = u16::MAX;
+
+  /// Which tiles a frame invalidates.
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  pub enum Invalidate {
+    All,
+    Tiles(Vec<(u8, u8)>)
+  }
+
+  /// Write the prefix for `inv` (put it before the bitstream).
+  pub fn encode(inv: &Invalidate, out: &mut Vec<u8>) {
+    match inv {
+      Invalidate::All => out.u16(ALL),
+      Invalidate::Tiles(t) => {
+        let n = t.len().min(ALL as usize - 1);
+        out.u16(n as u16);
+        for &(c, r) in &t[..n] {
+          out.u8(c);
+          out.u8(r);
+        }
+      }
+    }
+  }
+
+  /// Split a `TILES`-flagged frame's data into the list and the bitstream.
+  pub fn decode(data: &[u8]) -> Result<(Invalidate, &[u8]), WireError> {
+    let mut r = Reader { buf: data };
+    let n = r.u16()?;
+    let inv = if n == ALL {
+      Invalidate::All
+    } else {
+      let list = r.take(n as usize * 2)?;
+      Invalidate::Tiles(list.chunks_exact(2).map(|p| (p[0], p[1])).collect())
+    };
+    Ok((inv, r.rest()))
+  }
+}
+
 /// Where the host cursor is and whether it's shown (hidden by apps, or on
 /// another display). Position is normalized to the streamed display.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -291,6 +368,13 @@ pub enum Control {
   /// Host → viewer: the adaptive bitrate's current target (bits/s).
   TargetBitrate {
     bps: u32
+  },
+  /// Host → viewer: part of a lossless tile.
+  Tile(TileChunk),
+  /// Viewer → host: send lossless tiles (and flag frames with
+  /// invalidations), or stop.
+  LosslessTiles {
+    enabled: bool
   }
 }
 
@@ -595,6 +679,22 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u8(ctl::TARGET_BITRATE);
       out.u32(*bps);
     }
+    Control::Tile(t) => {
+      out.u8(ctl::TILE);
+      out.u32(t.frame_id);
+      out.u8(t.col);
+      out.u8(t.row);
+      out.u8(t.width);
+      out.u8(t.height);
+      out.u32(t.total);
+      out.u32(t.offset);
+      out.u16(t.data.len() as u16);
+      out.extend_from_slice(&t.data);
+    }
+    Control::LosslessTiles { enabled } => {
+      out.u8(ctl::LOSSLESS_TILES);
+      out.u8(*enabled as u8);
+    }
   }
 }
 
@@ -687,6 +787,31 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
     ctl::CLIPBOARD_SYNC => Control::ClipboardSync { enabled: r.u8()? != 0 },
     ctl::INVALIDATE_FRAMES => Control::InvalidateFrames { from: r.u32()? },
     ctl::TARGET_BITRATE => Control::TargetBitrate { bps: r.u32()? },
+    ctl::TILE => {
+      let frame_id = r.u32()?;
+      let (col, row, width, height) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?);
+      let total = r.u32()?;
+      let offset = r.u32()?;
+      let n = r.u16()? as usize;
+      let data = r.take(n)?.to_vec();
+      if offset as usize + data.len() > total as usize ||
+        width as u32 > tiles::SIZE ||
+        height as u32 > tiles::SIZE
+      {
+        return Err(WireError::Invalid);
+      }
+      Control::Tile(TileChunk {
+        frame_id,
+        col,
+        row,
+        width,
+        height,
+        total,
+        offset,
+        data
+      })
+    }
+    ctl::LOSSLESS_TILES => Control::LosslessTiles { enabled: r.u8()? != 0 },
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -792,6 +917,39 @@ mod tests {
     let mut buf = Vec::new();
     m.encode(&mut buf);
     assert_eq!(Message::decode(&buf).unwrap(), m);
+  }
+
+  #[test]
+  fn tile_messages_roundtrip() {
+    roundtrip(Message::Control {
+      reliable_seq: None,
+      control: Control::Tile(TileChunk {
+        frame_id: 42,
+        col: 3,
+        row: 9,
+        width: 64,
+        height: 17,
+        total: 3000,
+        offset: 1200,
+        data: vec![7; 1200]
+      })
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(4),
+      control: Control::LosslessTiles { enabled: true }
+    });
+    for inv in [
+      tiles::Invalidate::All,
+      tiles::Invalidate::Tiles(vec![(1, 2), (40, 22)])
+    ] {
+      let mut buf = Vec::new();
+      tiles::encode(&inv, &mut buf);
+      buf.extend_from_slice(b"\0\0\0\x01bitstream");
+      let (got, rest) = tiles::decode(&buf).unwrap();
+      assert_eq!(got, inv);
+      assert_eq!(rest, b"\0\0\0\x01bitstream");
+    }
+    assert_eq!(tiles::decode(&[2, 0, 1]), Err(WireError::Truncated));
   }
 
   #[test]

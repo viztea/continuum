@@ -20,7 +20,7 @@ use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
   AudioPacket, CURSOR_CHUNK, Control, CursorShapeChunk, CursorState, DisplayList, StreamConfig,
-  frame_flags, kind, shard_bytes_for
+  frame_flags, kind, shard_bytes_for, tiles
 };
 use continuum_core::{net, now_us};
 
@@ -33,6 +33,7 @@ use crate::capture::{
 };
 use crate::encode::{EncodedPart, EncoderConfig, QpHint, RegionMask, VideoEncoder, open_encoder};
 use crate::input::{InputSink, SinkCmd};
+use crate::tiles::Lossless;
 use crate::trust::TrustStore;
 
 pub struct ServerConfig {
@@ -47,7 +48,17 @@ pub struct ServerConfig {
   /// QP offsets per frame: (blocks that changed, blocks that didn't).
   pub damage_qp: Option<(i8, i8)>,
   /// Sharpen what changed once the screen settles.
-  pub refine: Option<Refine>
+  pub refine: Option<Refine>,
+  /// Lossless tiles for viewers that ask for them.
+  pub lossless: Option<LosslessConfig>
+}
+
+/// Once nothing has changed for `after`, send exact pixels for what changed
+/// since the last pass, at `rate_factor` × the video bitrate.
+#[derive(Clone, Copy, Debug)]
+pub struct LosslessConfig {
+  pub after: Duration,
+  pub rate_factor: f32
 }
 
 /// Static refinement: once nothing has changed for `after`, re-encode the
@@ -87,7 +98,9 @@ struct Peer {
   /// When the bitrate target was last sent (0: send now).
   target_sent_us: u64,
   /// (time, `Shared::sent_bytes`) at the previous feedback report.
-  sent_mark: Option<(u64, u64)>
+  sent_mark: Option<(u64, u64)>,
+  /// The viewer draws lossless tiles.
+  lossless: bool
 }
 
 impl Peer {
@@ -105,7 +118,8 @@ impl Peer {
       clipboard_in: ClipboardAssembler::default(),
       clipboard_serial: 0,
       target_sent_us: 0,
-      sent_mark: None
+      sent_mark: None,
+      lossless: false
     }
   }
 
@@ -419,6 +433,13 @@ fn net_loop(
                   log::debug!("viewer clipboard: kind {kind}, {} bytes", data.len());
                   let _ = tx.send((kind, data));
                 }
+              }
+              Some(Incoming::Control(Control::LosslessTiles { enabled })) => {
+                log::info!(
+                  "viewer lossless tiles {}",
+                  if enabled { "on" } else { "off" }
+                );
+                peer.lossless = enabled;
               }
               Some(Incoming::Control(Control::ClipboardSync { enabled })) => {
                 log::info!(
@@ -806,14 +827,28 @@ fn video_loop(
   let mut damage: Damage = None;
   let mut changed = RegionMask::default();
   let mut dirty = RegionMask::default();
-  let mut last_change = Instant::now();
-  // Refinement frames still to encode, and what they've cost so far.
+  // When each region cell last changed: a region is refined once it has
+  // been still for a while, even if something elsewhere keeps moving (a
+  // clock, a spinner).
+  let mut cell_changed_at: Vec<Instant> = Vec::new();
+  // Refinement frames still to encode, the area they sharpen, and what
+  // they've cost so far.
   let mut refine_left: u32 = 0;
+  let mut refine_mask = RegionMask::default();
   let mut refine_cost = (0usize, 0.0f32);
   // Bitrate the controller last asked for; a cut means congestion.
   let mut prev_want = enc_cfg.bitrate;
   let mut last_cut: Option<Instant> = None;
   let trace_qp = std::env::var_os("CONTINUUM_TRACE_QP").is_some();
+  // Lossless tiles for a viewer that draws them: state, the send budget
+  // (bytes) and when it was last topped up, when the pass started, and the
+  // invalidation prefix of the frame being sent.
+  let mut lossless: Option<Lossless> = None;
+  let mut tile_budget = 0f64;
+  let mut tile_clock = Instant::now();
+  let mut pass_start = Instant::now();
+  let mut prefix: Vec<u8> = Vec::new();
+  let mut joined: Vec<u8> = Vec::new();
 
   loop {
     let tail = tail_until.is_some_and(|t| Instant::now() < t);
@@ -822,13 +857,16 @@ fn video_loop(
     } else {
       Duration::from_millis(20)
     };
+    // Sending tiles: come back soon for the next batch.
+    let wait = if lossless.as_ref().is_some_and(|l| l.sending()) {
+      wait.min(Duration::from_millis(2))
+    } else {
+      wait
+    };
     let fresh = source.slot.take(wait.max(Duration::from_micros(200)));
     if let Some((f, d)) = fresh {
       pending = true;
       add_damage(&mut damage, &d);
-      last_change = Instant::now();
-      // New change interrupts refinement; the area stays dirty.
-      refine_left = 0;
       if !cfg.idle_tail.is_zero() {
         tail_until = Some(Instant::now() + cfg.idle_tail);
       }
@@ -844,6 +882,23 @@ fn video_loop(
       dirty = RegionMask::new(frame.width, frame.height);
       dirty.fill();
       changed = RegionMask::new(frame.width, frame.height);
+      refine_mask = RegionMask::new(frame.width, frame.height);
+      cell_changed_at = vec![Instant::now(); dirty.cells().len()];
+    }
+    let wants_tiles = cfg.lossless.is_some() &&
+      shared
+        .peer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p.addr == addr && p.lossless);
+    if !wants_tiles {
+      lossless = None;
+    } else if lossless
+      .as_ref()
+      .is_none_or(|l| !l.fits(frame.width, frame.height))
+    {
+      lossless = Some(Lossless::new(frame.width, frame.height));
     }
 
     // A static desktop produces no new frames; re-encode the last one when the
@@ -880,14 +935,90 @@ fn video_loop(
     let now = Instant::now();
     if let Some(r) = cfg.refine &&
       refine_left == 0 &&
-      !pending &&
       !dirty.is_empty() &&
-      now.duration_since(last_change) >= r.after &&
       last_cut.is_none_or(|t| now.duration_since(t) >= REFINE_AFTER_CUT) &&
       encoder.as_ref().is_some_and(|e| e.region_qp())
     {
-      refine_left = r.frames;
-      refine_cost = (0, dirty.coverage());
+      // Dirty cells that have been still long enough.
+      let dirty_cells = dirty.cells();
+      for (i, q) in refine_mask.cells_mut().iter_mut().enumerate() {
+        *q = dirty_cells[i] && now.duration_since(cell_changed_at[i]) >= r.after;
+      }
+      if !refine_mask.is_empty() {
+        refine_left = r.frames;
+        refine_cost = (0, refine_mask.coverage());
+      }
+    }
+    if let (Some(l), Some(lc)) = (lossless.as_mut(), cfg.lossless) {
+      // At most one pass start per quiet period: each downloads the frame.
+      if !l.sending() &&
+        !pending &&
+        refine_left == 0 &&
+        frame_id != 0 &&
+        encoder.is_some() &&
+        now.duration_since(pass_start) >= lc.after &&
+        l.ready(now, lc.after) &&
+        last_cut.is_none_or(|t| now.duration_since(t) >= REFINE_AFTER_CUT)
+      {
+        // The last encoded frame is `frame`: its tiles match it exactly.
+        match l.begin(frame, frame_id.wrapping_sub(1), now, lc.after) {
+          Ok(()) => {
+            tile_budget = 0.0;
+            tile_clock = now;
+            pass_start = now;
+          }
+          Err(e) => {
+            log::warn!("lossless tiles off: {e:#}");
+            lossless = None;
+          }
+        }
+      }
+    }
+    if let (Some(l), Some(lc)) = (lossless.as_mut(), cfg.lossless) &&
+      l.sending()
+    {
+      // Paced at a multiple of the video bitrate; at most 256 KiB at once.
+      let rate = applied_bps as f64 * lc.rate_factor as f64 / 8.0;
+      tile_budget =
+        (tile_budget + rate * now.duration_since(tile_clock).as_secs_f64()).min(256.0 * 1024.0);
+      tile_clock = now;
+      while tile_budget > 0.0 && l.sending() {
+        {
+          let mut guard = shared.peer.lock().unwrap();
+          let Some(peer) = guard.as_mut().filter(|p| p.addr == addr) else {
+            break;
+          };
+          l.next(|chunk| {
+            let mut dg = pool.pop().unwrap_or_default();
+            if peer
+              .session
+              .send_control(Control::Tile(chunk), false, now_us(), &mut dg)
+              .is_ok()
+            {
+              datagrams.push(dg);
+            }
+          });
+        }
+        for dg in datagrams.drain(..) {
+          pacer.wait(dg.len() + 28);
+          send_retrying(socket, &dg, addr);
+          tile_budget -= dg.len() as f64;
+          pool.push(dg);
+        }
+      }
+      if !l.sending() {
+        log::log!(
+          if trace_qp {
+            log::Level::Info
+          } else {
+            log::Level::Debug
+          },
+          "lossless: {} tiles, {} KiB in {:.0} ms",
+          l.pass.0,
+          l.pass.1 / 1024,
+          pass_start.elapsed().as_secs_f64() * 1000.0
+        );
+      }
     }
     let flush = (refresh_left > 0 || refine_left > 0 || tail_until.is_some_and(|t| now < t)) &&
       now >= next_due;
@@ -967,10 +1098,22 @@ fn video_loop(
       _ => changed.fill()
     }
     dirty.union(&changed);
+    for (i, &c) in changed.cells().iter().enumerate() {
+      if c {
+        cell_changed_at[i] = now;
+      }
+    }
+    // What changes now isn't still any more: no point sharpening it.
+    refine_mask.subtract(&changed);
+    if refine_mask.is_empty() {
+      refine_left = 0;
+    }
     let refining = refine_left > 0 && !force_key && !recovered;
     let calm = cfg.damage_qp.map_or(0, |d| d.1);
     let hint = match (cfg.refine, cfg.damage_qp) {
-      (Some(r), _) if refining => Some(QpHint { mask: &dirty, inside: r.delta, outside: calm }),
+      (Some(r), _) if refining => {
+        Some(QpHint { mask: &refine_mask, inside: r.delta, outside: calm })
+      }
       (_, Some((inside, outside))) if damage.is_some() && !force_key && !recovered => {
         Some(QpHint { mask: &changed, inside, outside })
       }
@@ -978,6 +1121,20 @@ fn video_loop(
     };
     let coverage = changed.coverage();
     let unknown = damage.is_none();
+    // Tiles the viewer holds that this frame changes: it drops them before
+    // showing the frame.
+    prefix.clear();
+    if let Some(l) = lossless.as_mut() &&
+      let Some(inv) = (if force_key || recovered {
+        l.changed(None, now)
+      } else if unknown {
+        l.diff(frame, now)
+      } else {
+        l.changed(Some(&changed), now)
+      })
+    {
+      tiles::encode(&inv, &mut prefix);
+    }
 
     // Parts go out the moment the encoder produces them (one per slice with
     // direct NVENC), so transmission overlaps the rest of the encode.
@@ -1001,6 +1158,17 @@ fn video_loop(
       if p.last {
         flags |= frame_flags::LAST_PART;
       }
+      if !prefix.is_empty() {
+        flags |= frame_flags::TILES;
+      }
+      let data = if part == 0 && !prefix.is_empty() {
+        joined.clear();
+        joined.extend_from_slice(&prefix);
+        joined.extend_from_slice(p.data);
+        &joined[..]
+      } else {
+        p.data
+      };
       {
         let mut guard = shared.peer.lock().unwrap();
         let Some(peer) = guard.as_mut().filter(|x| x.addr == addr) else {
@@ -1008,7 +1176,7 @@ fn video_loop(
         };
         let session = &mut peer.session;
         let mut seal_err = None;
-        let r = fragmenter.fragment(frame_id, part, flags, frame.capture_us, p.data, |shard| {
+        let r = fragmenter.fragment(frame_id, part, flags, frame.capture_us, data, |shard| {
           let mut dg = pool.pop().unwrap_or_default();
           match session.seal_video(shard, &mut dg) {
             Ok(()) => datagrams.push(dg),
@@ -1089,7 +1257,7 @@ fn video_loop(
           refine_cost.0 / 1024,
           qp.map_or("?".into(), |q| q.to_string())
         );
-        dirty.clear();
+        dirty.subtract(&refine_mask);
       }
     }
   }

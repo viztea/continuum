@@ -8,6 +8,7 @@ mod input;
 mod linux;
 mod server;
 mod shutdown;
+mod tiles;
 mod trust;
 
 use std::net::SocketAddr;
@@ -187,6 +188,13 @@ struct Args {
   /// bitrate cuts).
   #[arg(long, default_value_t = 2.0)]
   refine_boost: f32,
+  /// Lossless tiles: this long after the screen stops changing, send exact
+  /// pixels for what changed, for viewers that draw them. 0 = off.
+  #[arg(long, default_value_t = 250)]
+  lossless_ms: u32,
+  /// Lossless tiles are sent at this multiple of the video bitrate.
+  #[arg(long, default_value_t = 2.0)]
+  lossless_rate: f32,
   /// Use FFmpeg's NVENC wrapper instead of driving NVENC directly (no
   /// per-slice sending).
   #[arg(long)]
@@ -374,7 +382,15 @@ fn install_service() -> Result<()> {
   Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() {
+  if let Err(e) = run() {
+    eprintln!("Error: {e:?}");
+    shutdown::exit(1);
+  }
+  shutdown::exit(0);
+}
+
+fn run() -> Result<()> {
   env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
   shutdown::install();
   let args = Args::parse();
@@ -484,6 +500,10 @@ fn main() -> Result<()> {
       frames: args.refine_frames.max(1),
       delta: args.refine_delta,
       boost: args.refine_boost.clamp(1.0, 4.0)
+    }),
+    lossless: (args.lossless_ms > 0).then(|| server::LosslessConfig {
+      after: std::time::Duration::from_millis(args.lossless_ms as u64),
+      rate_factor: args.lossless_rate.clamp(0.1, 20.0)
     }),
     abr: match args.abr {
       AbrArg::Sensitive => Some(continuum_core::abr::Sensitivity::Sensitive),

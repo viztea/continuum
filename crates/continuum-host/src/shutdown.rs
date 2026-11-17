@@ -30,15 +30,25 @@ pub fn install() {
         let mut sig = 0;
         libc::sigwait(&set, &mut sig);
         log::info!("signal {sig}: cleaning up");
-        let hooks = std::mem::take(&mut *HOOKS.lock().unwrap());
-        for h in hooks {
-          h();
-        }
-        // _exit, not exit: C atexit handlers (CUDA, NVENC, PipeWire) can
-        // deadlock against threads still using them.
-        libc::_exit(0);
+        exit(0);
       });
   }
+}
+
+/// Run the exit hooks and end the process with `code`. `_exit`, not
+/// `exit`: C atexit handlers (CUDA, NVENC, PipeWire, the NVIDIA GL driver)
+/// can deadlock or crash against threads still using them.
+pub fn exit(code: i32) -> ! {
+  let hooks = std::mem::take(&mut *HOOKS.lock().unwrap());
+  for h in hooks {
+    h();
+  }
+  // _exit skips Rust's own flush too.
+  use std::io::Write;
+  let _ = std::io::stdout().flush();
+  let _ = std::io::stderr().flush();
+  // SAFETY: ends the process without running atexit handlers.
+  unsafe { libc::_exit(code) }
 }
 
 #[cfg(not(unix))]

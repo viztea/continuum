@@ -70,6 +70,7 @@ struct CuMemcpy2D {
 
 const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: u32 = 1;
 const CUDA_EXTERNAL_MEMORY_DEDICATED: u32 = 1;
+const CU_MEMORYTYPE_HOST: u32 = 1;
 const CU_MEMORYTYPE_DEVICE: u32 = 2;
 
 pub(crate) struct Cuda {
@@ -804,5 +805,61 @@ impl Drop for NvImporter {
       }
       ffi::av_buffer_unref(&mut self.cuda_device);
     }
+  }
+}
+
+/// Copy a CUDA frame's packed pixels to host memory as tightly packed rows
+/// (`width * 4` bytes each). For lossless tiles: one copy per settled
+/// screen, about a millisecond at 1440p.
+pub fn download(frame: &ff::frame::Video, out: &mut Vec<u8>) -> Result<()> {
+  static CUDA: std::sync::OnceLock<Result<Cuda, String>> = std::sync::OnceLock::new();
+  let c = CUDA
+    .get_or_init(|| Cuda::load().map_err(|e| format!("{e:#}")))
+    .as_ref()
+    .map_err(|e| anyhow!("{e}"))?;
+  unsafe {
+    let f = frame.as_ptr();
+    let fref = (*f).hw_frames_ctx;
+    if fref.is_null() {
+      bail!("not a hardware frame");
+    }
+    let fc = (*fref).data as *mut ffi::AVHWFramesContext;
+    let hw = (*(*fc).device_ctx).hwctx as *mut ffi::AVCUDADeviceContext;
+    let ctx = (*hw).cuda_ctx as CuCtx;
+    let (w, h) = ((*f).width as usize, (*f).height as usize);
+    out.resize(w * h * 4, 0);
+    let copy = CuMemcpy2D {
+      src_x_in_bytes: 0,
+      src_y: 0,
+      src_memory_type: CU_MEMORYTYPE_DEVICE,
+      src_host: ptr::null(),
+      src_device: (*f).data[0] as u64,
+      src_array: ptr::null_mut(),
+      src_pitch: (*f).linesize[0] as usize,
+      dst_x_in_bytes: 0,
+      dst_y: 0,
+      dst_memory_type: CU_MEMORYTYPE_HOST,
+      dst_host: out.as_mut_ptr().cast(),
+      dst_device: 0,
+      dst_array: ptr::null_mut(),
+      dst_pitch: w * 4,
+      width_in_bytes: w * 4,
+      height: h
+    };
+    c.check((c.ctx_push)(ctx), "cuCtxPushCurrent")?;
+    let r = c
+      .check(
+        (c.memcpy_2d_async)(&copy, ptr::null_mut()),
+        "cuMemcpy2DAsync"
+      )
+      .and_then(|_| {
+        c.check(
+          (c.stream_synchronize)(ptr::null_mut()),
+          "cuStreamSynchronize"
+        )
+      });
+    let mut popped = ptr::null_mut();
+    (c.ctx_pop)(&mut popped);
+    r
   }
 }

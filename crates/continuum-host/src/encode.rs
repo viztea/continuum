@@ -102,6 +102,22 @@ impl RegionMask {
     }
   }
 
+  /// One flag per 16 px cell, row-major.
+  pub fn cells(&self) -> &[bool] {
+    &self.cells
+  }
+
+  pub fn cells_mut(&mut self) -> &mut [bool] {
+    &mut self.cells
+  }
+
+  /// Unmark the cells marked in `o`.
+  pub fn subtract(&mut self, o: &RegionMask) {
+    for (a, b) in self.cells.iter_mut().zip(&o.cells) {
+      *a &= !*b;
+    }
+  }
+
   pub fn union(&mut self, o: &RegionMask) {
     for (a, b) in self.cells.iter_mut().zip(&o.cells) {
       *a |= *b;
