@@ -126,8 +126,14 @@ final class StreamView: NSView {
 
   /// Sees every key event before AppKit dispatch (including ⌘ shortcuts and
   /// the key-up of ⌘ combos, which views never receive).
-  private func handleKey(_ event: NSEvent) -> NSEvent? {
-    guard event.window === window, window?.isKeyWindow == true else { return event }
+  /// A key event from the system shortcut tap (no window attached): handled
+  /// like any other key while this view's window is focused.
+  func handleTappedKey(_ event: NSEvent) -> Bool {
+    handleKey(event, tapped: true) == nil
+  }
+
+  private func handleKey(_ event: NSEvent, tapped: Bool = false) -> NSEvent? {
+    guard tapped || event.window === window, window?.isKeyWindow == true else { return event }
     // Let text fields in popovers etc. work normally.
     if let responder = window?.firstResponder, responder !== self, responder is NSText {
       return event

@@ -14,6 +14,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
   private var subscriptions = Set<AnyCancellable>()
   private var sizeReport: DispatchWorkItem?
   private var lastReported: (UInt32, UInt32, Float, UInt16)?
+  /// Settings → "Send system shortcuts to the host".
+  private let keyTap = SystemKeyTap()
   private static let streamSizeKey = "streamContentSize"
 
   init(model: AppModel) {
@@ -39,6 +41,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     model.$hudVisible
       .removeDuplicates()
       .sink { [weak self] visible in self?.hudVisibilityChanged(visible) }
+      .store(in: &subscriptions)
+
+    keyTap.handler = { [weak self] event in
+      self?.streamView?.handleTappedKey(event) ?? false
+    }
+    model.$phase
+      .sink { [weak self] _ in DispatchQueue.main.async { self?.updateKeyTap() } }
+      .store(in: &subscriptions)
+    NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.updateKeyTap() }
       .store(in: &subscriptions)
   }
 
@@ -211,7 +224,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     NSApp.terminate(nil)
   }
 
+  /// Tap system shortcuts only while streaming in the focused window, and
+  /// only if the user opted in.
+  private func updateKeyTap() {
+    let want =
+      UserDefaults.standard.bool(forKey: "captureSystemShortcuts") && model.phase == .streaming
+      && window?.isKeyWindow == true
+    if want, !keyTap.isRunning {
+      keyTap.start()
+    } else if !want, keyTap.isRunning {
+      keyTap.stop()
+    }
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) { updateKeyTap() }
+
   func windowDidResignKey(_ notification: Notification) {
+    updateKeyTap()
     if model.phase == .streaming {
       model.client?.releaseAll()
       streamView?.setPointerLock(false)

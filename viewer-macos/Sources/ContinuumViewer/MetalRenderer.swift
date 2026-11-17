@@ -121,8 +121,8 @@ final class MetalRenderer {
     layer.device = device
     layer.pixelFormat = .bgra8Unorm
     layer.framebufferOnly = true
-    layer.displaySyncEnabled = false
     layer.presentsWithTransaction = false
+    layer.displaySyncEnabled = false
     layer.maximumDrawableCount = 3
     layer.isOpaque = true
     layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
@@ -145,6 +145,11 @@ final class MetalRenderer {
     }
     CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
 
+    applyPresentationMode()
+    // Settings: "Smooth presentation" (presentSmooth) switches live.
+    defaultsObserver = NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+    ) { [weak self] _ in self?.applyPresentationMode() }
     let thread = Thread { [self] in renderLoop() }
     thread.name = "continuum-render"
     thread.qualityOfService = .userInteractive
@@ -215,6 +220,25 @@ final class MetalRenderer {
     let row2 = SIMD4<Float>(ys, bCb * cs, 0, yo + bCb * co)
     let row3 = SIMD4<Float>(0, 0, 0, 1)
     return simd_float4x4(rows: [row0, row1, row2, row3])
+  }
+
+  private var defaultsObserver: NSObjectProtocol?
+
+  deinit {
+    if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+  }
+  private var smooth: Bool?
+
+  /// Lowest latency (default): present the moment a frame is decoded, no
+  /// vsync wait. Smooth: present in step with the display's refresh, so
+  /// frames land evenly; costs up to one refresh of latency.
+  private func applyPresentationMode() {
+    let want = UserDefaults.standard.bool(forKey: "presentSmooth")
+    guard want != smooth else { return }
+    smooth = want
+    layer.displaySyncEnabled = want
+    layer.maximumDrawableCount = want ? 2 : 3
+    NSLog("continuum: presentation %@", want ? "smooth (display-synced)" : "immediate")
   }
 
   /// Render and present (render thread).

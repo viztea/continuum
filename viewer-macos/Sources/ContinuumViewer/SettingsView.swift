@@ -1,0 +1,67 @@
+import AppKit
+import SwiftUI
+
+struct SettingsView: View {
+  @AppStorage("presentSmooth") private var presentSmooth = false
+  @AppStorage("captureSystemShortcuts") private var captureSystemShortcuts = false
+  @AppStorage("preferLAN") private var preferLAN = true
+  @AppStorage("audioMuted") private var audioMuted = false
+  @AppStorage("clipboardSync") private var clipboardSync = true
+
+  private static let shortcuts: [(String, String)] = [
+    ("M", "Controls"), ("1–9", "Display"), ("S", "Stats"), ("L", "Pointer lock"),
+    ("F", "Full screen"), ("D", "Disconnect"), ("A", "Mute"), ("C", "Clipboard"),
+    ("0", "Reset host zoom"), ("Q", "Quit"),
+  ]
+
+  var body: some View {
+    Form {
+      Section("Stream") {
+        toggle("Smooth presentation", $presentSmooth,
+          help: "Present frames in step with the display's refresh. Smoother motion, up to one refresh more latency.")
+        toggle("Send system shortcuts to the host", $captureSystemShortcuts,
+          help: "⌘Tab, ⌘Space, Mission Control and similar go to the remote desktop while the stream window is focused. Needs Accessibility permission.")
+        toggle("Prefer the local network", $preferLAN,
+          help: "When a host is reachable both directly and over a VPN such as Tailscale, connect directly.")
+        Toggle("Mute host audio", isOn: $audioMuted)
+        Toggle("Sync clipboard (text and images)", isOn: $clipboardSync)
+      }
+      Section("Shortcuts") {
+        ForEach(Self.shortcuts, id: \.0) { key, action in
+          LabeledContent(action) {
+            Text("⌃⌥⌘ \(key)").monospaced().foregroundStyle(.secondary)
+          }
+        }
+      }
+    }
+    .formStyle(.grouped)
+    .frame(width: 420)
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private func toggle(_ title: String, _ binding: Binding<Bool>, help: String) -> some View {
+    Toggle(isOn: binding) {
+      Text(title)
+      Text(help)
+    }
+  }
+}
+
+@MainActor
+final class SettingsWindowController {
+  static let shared = SettingsWindowController()
+  private var window: NSWindow?
+
+  func show() {
+    if window == nil {
+      let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
+      w.title = "Settings"
+      w.styleMask = [.titled, .closable]
+      w.isReleasedWhenClosed = false
+      w.center()
+      window = w
+    }
+    window?.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+  }
+}

@@ -62,6 +62,20 @@ final class AppModel: ObservableObject {
 
   init() {
     loadRecents()
+    // The Settings window writes the same keys: apply them to a live stream.
+    NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.applyStoredPrefs() }
+    }
+  }
+
+  private func applyStoredPrefs() {
+    let d = UserDefaults.standard
+    let muted = d.bool(forKey: "audioMuted")
+    if muted != audioMuted { setAudioMuted(muted) }
+    let sync = d.object(forKey: "clipboardSync") as? Bool ?? true
+    if sync != clipboardSync { setClipboardSync(sync) }
   }
 
   var activeDisplayInfo: RemoteDisplay? { displays.first { $0.id == activeDisplay } }
@@ -87,7 +101,23 @@ final class AppModel: ObservableObject {
       fail("Metal is unavailable on this Mac.")
       return
     }
-    let client = StreamClient(address: address, renderer: renderer)
+    // Settings → "Prefer the local network" (default on).
+    let preferLAN = UserDefaults.standard.object(forKey: "preferLAN") as? Bool ?? true
+    guard preferLAN else {
+      startClient(dial: address, address: address, renderer: renderer, gen: gen)
+      return
+    }
+    Task {
+      let dial = await LANPreference.choose(address, discovery: discovery)
+      guard generation == gen else { return }
+      startClient(dial: dial, address: address, renderer: renderer, gen: gen)
+    }
+  }
+
+  /// `dial` is where to connect; `address` is what the user asked for
+  /// (remembered in recents).
+  private func startClient(dial: String, address: String, renderer: MetalRenderer, gen: Int) {
+    let client = StreamClient(address: dial, renderer: renderer)
     client.onState = { [weak self] state, message in
       guard let self, self.generation == gen else { return }
       self.stateChanged(state, message, address: address)
@@ -114,7 +144,7 @@ final class AppModel: ObservableObject {
     self.client = client
     window?.streamView?.client = client
     guard client.start() else {
-      fail("Couldn't resolve \(address).")
+      fail("Couldn't resolve \(dial).")
       return
     }
   }
@@ -253,18 +283,30 @@ final class AppModel: ObservableObject {
   }
 
   func toggleClipboardSync() {
-    clipboardSync.toggle()
-    UserDefaults.standard.set(clipboardSync, forKey: "clipboardSync")
+    setClipboardSync(!clipboardSync)
+  }
+
+  private func setClipboardSync(_ on: Bool) {
+    clipboardSync = on
+    if UserDefaults.standard.object(forKey: "clipboardSync") as? Bool != on {
+      UserDefaults.standard.set(on, forKey: "clipboardSync")
+    }
     guard phase == .streaming else { return }
-    client?.setClipboardSync(clipboardSync)
-    if clipboardSync { clipboard?.start() } else { clipboard?.stop() }
+    client?.setClipboardSync(on)
+    if on { clipboard?.start() } else { clipboard?.stop() }
   }
 
   func toggleAudio() {
-    audioMuted.toggle()
-    UserDefaults.standard.set(audioMuted, forKey: "audioMuted")
+    setAudioMuted(!audioMuted)
+  }
+
+  private func setAudioMuted(_ muted: Bool) {
+    audioMuted = muted
+    if UserDefaults.standard.bool(forKey: "audioMuted") != muted {
+      UserDefaults.standard.set(muted, forKey: "audioMuted")
+    }
     if phase == .streaming {
-      client?.setAudio(enabled: !audioMuted)
+      client?.setAudio(enabled: !muted)
     }
   }
 

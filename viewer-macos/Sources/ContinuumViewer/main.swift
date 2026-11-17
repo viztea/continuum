@@ -25,11 +25,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     model.disconnect()
   }
 
+  @objc private func showSettings(_ sender: Any?) {
+    SettingsWindowController.shared.show()
+  }
+
   private func installMenu() {
     let main = NSMenu()
     let appItem = NSMenuItem()
     main.addItem(appItem)
     let appMenu = NSMenu()
+    let settings = NSMenuItem(
+      title: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
+    settings.target = self
+    appMenu.addItem(settings)
+    appMenu.addItem(.separator())
     appMenu.addItem(
       withTitle: "Quit Continuum", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = appMenu
