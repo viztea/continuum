@@ -47,6 +47,11 @@ mod ctl {
   pub const INPUT: u8 = 3;
   pub const FEEDBACK: u8 = 4;
   pub const DISCONNECT: u8 = 5;
+  pub const DISPLAY_LIST: u8 = 6;
+  pub const SELECT_DISPLAY: u8 = 7;
+  pub const REFRESH_REQUEST: u8 = 8;
+  pub const CURSOR_SHAPE: u8 = 9;
+  pub const CURSOR_STATE: u8 = 10;
 }
 
 mod inp {
@@ -58,17 +63,27 @@ mod inp {
   pub const RELEASE_ALL: u8 = 6;
 }
 
-/// `VideoShard::flags`: bit 0 keyframe, bits 4..=7 codec. Carrying the codec
-/// on every shard lets the viewer decode without waiting for a reliable
-/// `StreamConfig`.
+/// `VideoShard::flags`: bit 0 keyframe, bit 1 self-healing stream, bits 4..=7
+/// codec. Carrying the codec on every shard lets the viewer decode without
+/// waiting for a reliable `StreamConfig`.
 pub mod frame_flags {
   use super::Codec;
 
   pub const KEYFRAME: u8 = 1 << 0;
+  /// The stream uses periodic intra refresh: after a loss the viewer keeps
+  /// decoding and the picture heals within one refresh period, so no
+  /// keyframe is needed.
+  pub const REFRESH: u8 = 1 << 1;
   const CODEC_SHIFT: u8 = 4;
 
-  pub fn new(codec: Codec, keyframe: bool) -> u8 {
-    ((codec as u8) << CODEC_SHIFT) | if keyframe { KEYFRAME } else { 0 }
+  pub fn new(codec: Codec, keyframe: bool, refresh: bool) -> u8 {
+    ((codec as u8) << CODEC_SHIFT) |
+      if keyframe { KEYFRAME } else { 0 } |
+      if refresh { REFRESH } else { 0 }
+  }
+
+  pub fn is_refresh(flags: u8) -> bool {
+    flags & REFRESH != 0
   }
 
   pub fn codec(flags: u8) -> Option<Codec> {
@@ -124,13 +139,75 @@ pub struct Feedback {
   pub decode_us: u32
 }
 
+/// One capturable display on the host, in the host's desktop coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayInfo {
+  pub id: u32,
+  pub name: String,
+  pub x: i32,
+  pub y: i32,
+  pub width: u32,
+  pub height: u32
+}
+
+/// Host → viewer: what can be streamed and what currently is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayList {
+  pub active: u32,
+  pub displays: Vec<DisplayInfo>
+}
+
+/// One chunk of a host cursor image (premultiplied BGRA, top-down rows).
+/// Shapes are split into chunks small enough for one datagram and sent
+/// reliably, only when the shape changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorShapeChunk {
+  /// Identifies the shape; chunks of the same serial assemble into one image.
+  pub serial: u32,
+  pub width: u16,
+  pub height: u16,
+  pub hot_x: u16,
+  pub hot_y: u16,
+  /// Byte offset of `data` within the full `width * height * 4` image.
+  pub offset: u32,
+  pub data: Vec<u8>
+}
+
+/// Bytes of cursor image per chunk (fits a 1400-byte datagram with headers).
+pub const CURSOR_CHUNK: usize = 1200;
+
+/// Where the host cursor is and whether it's shown (hidden by apps, or on
+/// another display). Position is normalized to the streamed display.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorState {
+  pub serial: u32,
+  pub visible: bool,
+  pub x: f32,
+  pub y: f32
+}
+
+/// Longest display name kept on the wire (bytes, UTF-8).
+pub const MAX_DISPLAY_NAME: usize = 64;
+/// Most displays a list may carry (keeps the message within one datagram).
+pub const MAX_DISPLAYS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Control {
   StreamConfig(StreamConfig),
   KeyframeRequest,
   Input(InputEvent),
   Feedback(Feedback),
-  Disconnect
+  Disconnect,
+  DisplayList(DisplayList),
+  SelectDisplay {
+    id: u32
+  },
+  /// Soft recovery for self-healing streams: make sure a full intra-refresh
+  /// wave goes out (even if the screen is static). Cheaper than a keyframe.
+  RefreshRequest,
+  /// Host cursor drawn by the viewer (host captures without the cursor).
+  CursorShape(CursorShapeChunk),
+  CursorState(CursorState)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +223,7 @@ pub struct VideoShard<'a> {
   pub payload: &'a [u8]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Message<'a> {
   Video(VideoShard<'a>),
   Control {
@@ -175,6 +252,7 @@ trait Put {
   fn u32(&mut self, v: u32);
   fn u64(&mut self, v: u64);
   fn f32(&mut self, v: f32);
+  fn i32(&mut self, v: i32);
 }
 
 impl Put for Vec<u8> {
@@ -195,6 +273,10 @@ impl Put for Vec<u8> {
   }
 
   fn f32(&mut self, v: f32) {
+    self.extend_from_slice(&v.to_le_bytes())
+  }
+
+  fn i32(&mut self, v: i32) {
     self.extend_from_slice(&v.to_le_bytes())
   }
 }
@@ -236,6 +318,10 @@ impl<'a> Reader<'a> {
     } else {
       Err(WireError::Invalid)
     }
+  }
+
+  fn i32(&mut self) -> Result<i32, WireError> {
+    Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
   }
 
   fn rest(&mut self) -> &'a [u8] {
@@ -329,7 +415,50 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u32(f.frames_lost);
       out.u32(f.decode_us);
     }
-    Control::Disconnect => out.u8(ctl::DISCONNECT)
+    Control::Disconnect => out.u8(ctl::DISCONNECT),
+    Control::DisplayList(l) => {
+      out.u8(ctl::DISPLAY_LIST);
+      out.u32(l.active);
+      let n = l.displays.len().min(MAX_DISPLAYS);
+      out.u8(n as u8);
+      for d in &l.displays[..n] {
+        out.u32(d.id);
+        out.i32(d.x);
+        out.i32(d.y);
+        out.u32(d.width);
+        out.u32(d.height);
+        // Truncate on a char boundary.
+        let mut end = d.name.len().min(MAX_DISPLAY_NAME);
+        while !d.name.is_char_boundary(end) {
+          end -= 1;
+        }
+        out.u8(end as u8);
+        out.extend_from_slice(&d.name.as_bytes()[..end]);
+      }
+    }
+    Control::SelectDisplay { id } => {
+      out.u8(ctl::SELECT_DISPLAY);
+      out.u32(*id);
+    }
+    Control::RefreshRequest => out.u8(ctl::REFRESH_REQUEST),
+    Control::CursorShape(c) => {
+      out.u8(ctl::CURSOR_SHAPE);
+      out.u32(c.serial);
+      out.u16(c.width);
+      out.u16(c.height);
+      out.u16(c.hot_x);
+      out.u16(c.hot_y);
+      out.u32(c.offset);
+      out.u16(c.data.len() as u16);
+      out.extend_from_slice(&c.data);
+    }
+    Control::CursorState(c) => {
+      out.u8(ctl::CURSOR_STATE);
+      out.u32(c.serial);
+      out.u8(c.visible as u8);
+      out.f32(c.x);
+      out.f32(c.y);
+    }
   }
 }
 
@@ -351,6 +480,50 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       decode_us: r.u32()?
     }),
     ctl::DISCONNECT => Control::Disconnect,
+    ctl::DISPLAY_LIST => {
+      let active = r.u32()?;
+      let n = r.u8()? as usize;
+      if n > MAX_DISPLAYS {
+        return Err(WireError::Invalid);
+      }
+      let mut displays = Vec::with_capacity(n);
+      for _ in 0..n {
+        let id = r.u32()?;
+        let x = r.i32()?;
+        let y = r.i32()?;
+        let width = r.u32()?;
+        let height = r.u32()?;
+        let len = r.u8()? as usize;
+        let name = std::str::from_utf8(r.take(len)?)
+          .map_err(|_| WireError::Invalid)?
+          .to_owned();
+        displays.push(DisplayInfo { id, name, x, y, width, height });
+      }
+      Control::DisplayList(DisplayList { active, displays })
+    }
+    ctl::SELECT_DISPLAY => Control::SelectDisplay { id: r.u32()? },
+    ctl::REFRESH_REQUEST => Control::RefreshRequest,
+    ctl::CURSOR_SHAPE => {
+      let serial = r.u32()?;
+      let width = r.u16()?;
+      let height = r.u16()?;
+      let hot_x = r.u16()?;
+      let hot_y = r.u16()?;
+      let offset = r.u32()?;
+      let len = r.u16()? as usize;
+      let data = r.take(len)?.to_vec();
+      let total = width as usize * height as usize * 4;
+      if offset as usize + data.len() > total {
+        return Err(WireError::Invalid);
+      }
+      Control::CursorShape(CursorShapeChunk { serial, width, height, hot_x, hot_y, offset, data })
+    }
+    ctl::CURSOR_STATE => Control::CursorState(CursorState {
+      serial: r.u32()?,
+      visible: r.u8()? != 0,
+      x: r.f32()?,
+      y: r.f32()?
+    }),
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -468,6 +641,54 @@ mod tests {
     roundtrip(Message::Control {
       reliable_seq: Some(1),
       control: Control::Input(InputEvent::Button { button: MouseButton::Right, down: true })
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(2),
+      control: Control::DisplayList(DisplayList {
+        active: 1,
+        displays: vec![
+          DisplayInfo {
+            id: 0,
+            name: "DP-1".into(),
+            x: 0,
+            y: 1953,
+            width: 2560,
+            height: 1440
+          },
+          DisplayInfo {
+            id: 1,
+            name: "Écran ✓".into(),
+            x: 2560,
+            y: 0,
+            width: 2160,
+            height: 3840
+          },
+        ]
+      })
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(3),
+      control: Control::SelectDisplay { id: 1 }
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(4),
+      control: Control::RefreshRequest
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(5),
+      control: Control::CursorShape(CursorShapeChunk {
+        serial: 3,
+        width: 2,
+        height: 2,
+        hot_x: 1,
+        hot_y: 0,
+        offset: 8,
+        data: vec![1, 2, 3, 4, 5, 6, 7, 8]
+      })
+    });
+    roundtrip(Message::Control {
+      reliable_seq: None,
+      control: Control::CursorState(CursorState { serial: 3, visible: true, x: 0.25, y: 0.75 })
     });
     roundtrip(Message::Ack { seq: 42 });
     roundtrip(Message::Pong { id: 1, t0: 2, t1: 3 });

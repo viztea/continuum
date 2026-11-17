@@ -1,4 +1,5 @@
 import CContinuum
+import CoreGraphics
 import Foundation
 
 /// Owns the Rust client and wires its frames through decode → present.
@@ -10,6 +11,12 @@ final class StreamClient {
   }
 
   var onState: ((State, String) -> Void)?
+  /// Host displays and the active one (main thread).
+  var onDisplays: (([RemoteDisplay], UInt32) -> Void)?
+  /// Host cursor image + hotspot in image pixels (main thread).
+  var onCursorShape: ((CGImage, CGPoint) -> Void)?
+  /// Host cursor shown/hidden (main thread).
+  var onCursorVisible: ((Bool) -> Void)?
 
   private let address: String
   private let renderer: MetalRenderer
@@ -22,10 +29,16 @@ final class StreamClient {
   private var latencySum: UInt64 = 0
   private var latencyCount: UInt32 = 0
   private var lastKeyframeRequest: UInt64 = 0
+  private var lastLost: UInt32 = 0
+  private var decodeErrors: UInt32 = 0
+  /// First decode failure of the current run (0 = decoding fine).
+  private var failingSinceUs: UInt64 = 0
+  private var lastStatsUs: UInt64 = 0
 
   init(address: String, renderer: MetalRenderer) {
     self.address = address
     self.renderer = renderer
+    renderer.onPresented = { [weak self] capture in self?.presented(captureLocalUs: capture) }
   }
 
   deinit { stop() }
@@ -46,6 +59,37 @@ final class StreamClient {
       on_frame: { ctx, frame in
         guard let ctx, let frame else { return }
         Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue().handle(frame)
+      },
+      on_displays: { ctx, list, count, active in
+        guard let ctx else { return }
+        let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+        let displays = (0..<count).compactMap { i -> RemoteDisplay? in
+          guard let d = list?[i] else { return nil }
+          return RemoteDisplay(
+            id: d.id, name: d.name.map { String(cString: $0) } ?? "Display \(i + 1)",
+            x: d.x, y: d.y, width: d.width, height: d.height)
+        }
+        DispatchQueue.main.async { me.onDisplays?(displays, active) }
+      },
+      on_cursor_shape: { ctx, shape in
+        guard let ctx, let s = shape?.pointee, let bytes = s.bgra, s.width > 0, s.height > 0,
+          let data = CFDataCreate(nil, bytes, s.len), let provider = CGDataProvider(data: data),
+          let image = CGImage(
+            width: Int(s.width), height: Int(s.height), bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: Int(s.width) * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(
+              rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.premultipliedFirst.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { return }
+        let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+        let hot = CGPoint(x: Int(s.hot_x), y: Int(s.hot_y))
+        DispatchQueue.main.async { me.onCursorShape?(image, hot) }
+      },
+      on_cursor_state: { ctx, _, visible, _, _ in
+        guard let ctx else { return }
+        let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+        DispatchQueue.main.async { me.onCursorVisible?(visible) }
       })
     raw = address.withCString { cn_client_connect($0, nil, callbacks) }
     return raw != nil
@@ -61,24 +105,39 @@ final class StreamClient {
   private func handle(_ frame: UnsafePointer<CnFrame>) {
     guard let out = decoder.decode(frame) else {
       let now = cn_now_us()
+      lock.lock()
+      decodeErrors += 1
+      lock.unlock()
+      // Self-healing stream: damage after a loss is expected and clears with
+      // the next refresh wave, so only escalate to a keyframe if decoding
+      // stays broken for a while (or we can't decode at all yet).
+      if frame.pointee.refresh && decoder.isConfigured {
+        if failingSinceUs == 0 { failingSinceUs = now }
+        if now - failingSinceUs < 500_000 { return }
+      }
       if now - lastKeyframeRequest > 100_000 {
         lastKeyframeRequest = now
         cn_request_keyframe(raw)
       }
       return
     }
-    renderer.present(out.pixelBuffer)
-    let presented = cn_now_us()
+    failingSinceUs = 0
+    renderer.submit(out.pixelBuffer, captureLocalUs: frame.pointee.capture_local_us)
     cn_report_decode_time(raw, out.decodeMicros)
 
     lock.lock()
     frames += 1
     decodeSum += out.decodeMicros
-    let capture = frame.pointee.capture_local_us
-    if capture > 0, presented > capture {
-      latencySum += presented - capture
-      latencyCount += 1
-    }
+    lock.unlock()
+  }
+
+  /// Render thread: a frame reached the screen.
+  private func presented(captureLocalUs capture: UInt64) {
+    let now = cn_now_us()
+    guard capture > 0, now > capture else { return }
+    lock.lock()
+    latencySum += now - capture
+    latencyCount += 1
     lock.unlock()
   }
 
@@ -90,6 +149,7 @@ final class StreamClient {
   func moveRel(_ dx: Float, _ dy: Float) { cn_send_motion_rel(raw, dx, dy) }
   func scroll(_ dx: Float, _ dy: Float, precise: Bool) { cn_send_scroll(raw, dx, dy, precise) }
   func releaseAll() { cn_release_all(raw) }
+  func selectDisplay(_ id: UInt32) { cn_select_display(raw, id) }
 
   // MARK: stats
 
@@ -100,16 +160,29 @@ final class StreamClient {
     lock.lock()
     let n = max(frames, 1)
     let decodeMs = Double(decodeSum) / Double(n) / 1000
-    let e2eMs = latencyCount > 0 ? Double(latencySum) / Double(latencyCount) / 1000 : .nan
+    // Nothing presented (e.g. window hidden): show a dash, not "nan".
+    let e2e =
+      latencyCount > 0
+      ? String(format: "%.2f ms", Double(latencySum) / Double(latencyCount) / 1000) : "–"
     frames = 0
     decodeSum = 0
     latencySum = 0
     latencyCount = 0
     lock.unlock()
+    // Loss as a rate since the last refresh; the running total in brackets.
+    let now = cn_now_us()
+    let secs = lastStatsUs > 0 ? max(Double(now - lastStatsUs) / 1e6, 0.001) : 1
+    let lostRate = Double(s.frames_lost &- lastLost) / secs
+    lastLost = s.frames_lost
+    lastStatsUs = now
+    lock.lock()
+    let decErrors = decodeErrors
+    decodeErrors = 0
+    lock.unlock()
     return String(
       format:
-        "%.0f fps  %.1f Mbps  rtt %.2f ms\nnet %.2f ms  decode %.2f ms  capture→present %.2f ms\nlost %u  recovered %u",
+        "%.0f fps  %.1f Mbps  rtt %.2f ms\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
       s.fps, s.mbps, Double(s.rtt_us) / 1000, Double(s.network_latency_us) / 1000, decodeMs,
-      e2eMs, s.frames_lost, s.frames_recovered)
+      e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors)
   }
 }

@@ -1,26 +1,50 @@
-//! Synthetic source: scrolling bars, a bouncing block and a binary frame
-//! counter. High-frequency edges make it a decent stress test for the encoder.
+//! Synthetic source with two "displays" (landscape primary + portrait
+//! secondary to its right) so display switching and aspect changes can be
+//! tested without a Wayland session. Scrolling bars, a bouncing block and a
+//! binary frame counter make it a decent encoder stress test.
 
 use std::time::{Duration, Instant};
 
 use continuum_core::now_us;
+use continuum_core::wire::DisplayInfo;
 
 use super::{Frame, FrameSlot, PixelLayout, Source};
 
 pub fn start(width: u32, height: u32, fps: u32) -> Source {
-  let slot = FrameSlot::default();
+  let displays = vec![
+    DisplayInfo {
+      id: 0,
+      name: "Test Primary".into(),
+      x: 0,
+      y: 0,
+      width,
+      height
+    },
+    DisplayInfo {
+      id: 1,
+      name: "Test Portrait".into(),
+      x: width as i32,
+      y: 0,
+      width: 1080,
+      height: 1920
+    },
+  ];
+  let slot = FrameSlot::new(0);
   let producer = slot.clone();
+  let sizes: Vec<(u32, u32)> = displays.iter().map(|d| (d.width, d.height)).collect();
   std::thread::Builder::new()
     .name("testpattern".into())
-    .spawn(move || run(producer, width, height, fps))
+    .spawn(move || run(producer, &sizes, fps))
     .expect("spawn testpattern");
   Source {
     slot,
-    description: format!("test pattern {width}x{height}@{fps}")
+    description: format!("test pattern {width}x{height}@{fps} + portrait"),
+    displays,
+    cursor: None
   }
 }
 
-fn run(slot: FrameSlot, w: u32, h: u32, fps: u32) {
+fn run(slot: FrameSlot, sizes: &[(u32, u32)], fps: u32) {
   let interval = Duration::from_secs_f64(1.0 / fps as f64);
   let start = Instant::now();
   let mut n: u64 = 0;
@@ -29,33 +53,41 @@ fn run(slot: FrameSlot, w: u32, h: u32, fps: u32) {
     if let Some(d) = deadline.checked_duration_since(Instant::now()) {
       std::thread::sleep(d);
     }
+    // Only the active display is rendered; the others are idle "screens".
+    let display = slot.active();
+    let (w, h) = sizes.get(display as usize).copied().unwrap_or(sizes[0]);
     let stride = w as usize * 4;
     let mut data = slot.buffer();
     data.resize(stride * h as usize, 0);
-    draw(&mut data, w as usize, h as usize, stride, n);
-    slot.publish(Frame {
-      width: w,
-      height: h,
-      stride,
-      layout: PixelLayout::Bgra,
-      capture_us: now_us(),
-      data,
-      gpu: None
-    });
+    draw(&mut data, w as usize, h as usize, stride, n, display);
+    slot.publish(
+      display,
+      Frame {
+        width: w,
+        height: h,
+        stride,
+        layout: PixelLayout::Bgra,
+        capture_us: now_us(),
+        data,
+        gpu: None
+      }
+    );
     n += 1;
   }
 }
 
-fn draw(buf: &mut [u8], w: usize, h: usize, stride: usize, n: u64) {
+fn draw(buf: &mut [u8], w: usize, h: usize, stride: usize, n: u64, display: u32) {
   let shift = (n * 4) as usize;
-  // Bars: one row template, copied down.
+  // Bars: one row template, copied down. Display 1 uses a different palette.
   let (top, rest) = buf.split_at_mut(stride);
   for x in 0..w {
     let band = ((x + shift) / 64) % 8;
+    let band = if display == 0 { band } else { 7 - band };
+    let lo = if display == 0 { 0x20 } else { 0x50 };
     let [b, g, r] = [
-      if band & 1 != 0 { 0xff } else { 0x20 },
-      if band & 2 != 0 { 0xff } else { 0x20 },
-      if band & 4 != 0 { 0xff } else { 0x20 }
+      if band & 1 != 0 { 0xff } else { lo },
+      if band & 2 != 0 { 0xff } else { lo },
+      if band & 4 != 0 { 0xff } else { lo }
     ];
     top[x * 4..x * 4 + 4].copy_from_slice(&[b, g, r, 0xff]);
   }
@@ -64,7 +96,7 @@ fn draw(buf: &mut [u8], w: usize, h: usize, stride: usize, n: u64) {
   }
 
   // Bouncing white block.
-  let size = h / 6;
+  let size = w.min(h) / 6;
   let period_x = 2 * (w - size);
   let period_y = 2 * (h - size);
   let px = (n as usize * 9) % period_x;

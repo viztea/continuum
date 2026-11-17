@@ -79,10 +79,30 @@ acked.
 
 ### Loss handling
 
-1. FEC recovers most loss without retransmit (adaptive parity ratio, default 10%, min 1 shard).
-2. Unrecoverable frame → viewer stops feeding the decoder and requests a
-   keyframe; decoding resumes at the next IDR. (Planned: reference-frame
-   invalidation / intra-refresh to avoid IDR spikes.)
+1. FEC recovers scattered loss without retransmit (parity ratio default 10%,
+   min 1 shard). It can't help with Wi-Fi blackouts (see below).
+2. **Intra refresh (default, H.264):** the encoder repaints a band of each
+   frame as intra, so a full wave completes every `--refresh-period` frames
+   (default 30). Frames carry `frame_flags::REFRESH`. After a lost frame the
+   viewer keeps decoding: the damage is visible briefly and the next wave
+   clears it, with no freeze and no keyframe spike. The viewer sends a soft
+   `RefreshRequest`, and the host then guarantees a full wave, re-encoding the
+   last frame if the screen is static. If decoding stays broken for more than
+   500 ms, the viewer escalates to a keyframe request. Encoders: NVENC, x264,
+   x265.
+3. **Keyframe recovery** (HEVC, VideoToolbox/VAAPI encoders, or
+   `--recovery keyframe`): the viewer stops feeding the decoder and requests
+   an IDR, and decoding resumes at the next keyframe.
+
+Why intra refresh is H.264-only: VideoToolbox conceals missing references in
+H.264 and keeps decoding, but rejects every HEVC frame after a loss until the
+next IDR (measured: ~32 decode errors per loss). That would make intra
+refresh worse than keyframes. Reference-frame invalidation (NVENC
+`nvEncInvalidateRefFrames`, not exposed by FFmpeg) would make HEVC
+recoverable too.
+
+`CONTINUUM_TEST_DROP=<every_ms>:<for_ms>` on the viewer drops all video for
+`for_ms` once per `every_ms`, for testing recovery.
 
 ## Capture & encode on Wayland
 
@@ -107,6 +127,32 @@ acked.
 Measured on an RTX 3060 at 4720×3840 (two monitors): encode 36 ms → 9.5 ms and
 capture → received 65 ms → ~22 ms after switching to zero-copy, with GPU
 import ~2.5 ms.
+
+## Cursor
+
+The portal is asked for `CursorMode::METADATA` (falls back to embedded;
+`CONTINUUM_CURSOR=embedded` forces it), so the cursor is not in the video.
+Each PipeWire buffer may carry `SPA_META_Cursor`. The host converts the bitmap
+to premultiplied BGRA and sends it as reliable `CursorShape` chunks only when
+it changes. It also sends `CursorState` (visible + position) on change and
+every 500 ms. The viewer installs that image as its own `NSCursor`, scaled to
+the drawn size of the remote screen, so the pointer moves with zero network
+latency and only clicks round-trip. When the host hides the cursor or it's on
+another display, the viewer hides it too. Cursor-only PipeWire updates no
+longer produce encoded frames.
+
+## Viewer presentation
+
+- **Decode:** VideoToolbox outputs NV12 in the stream's own range (420v/420f),
+  with no conversion pass. The Metal fragment shader converts YUV→RGB using
+  the frame's matrix attachment (BT.709/601/2020).
+- **Presentation:** presents happen on a dedicated render thread with
+  latest-wins handoff, `displaySyncEnabled = false`, and frames skipped while
+  the window is occluded.
+- **Refresh rate:** a `CADisplayLink` pins the panel to its maximum refresh
+  while streaming, so ProMotion doesn't drop to a low rate between frames.
+- **Overlays:** overlay hosting views are hidden whenever they have nothing to
+  show, so the Metal layer is composited alone.
 
 ## macOS viewer on Wi-Fi
 

@@ -16,7 +16,10 @@ use continuum_core::crypto::{Identity, Initiator, fingerprint};
 use continuum_core::fec::{CompleteFrame, Reassembler, ReassemblyEvent};
 use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
-use continuum_core::wire::{Codec, Control, Feedback, StreamConfig, frame_flags, kind};
+use continuum_core::wire::{
+  Codec, Control, CursorShapeChunk, CursorState, DisplayList, Feedback, StreamConfig, frame_flags,
+  kind
+};
 use continuum_core::{net, now_us};
 
 use crate::annexb::AccessUnit;
@@ -34,6 +37,8 @@ pub struct Frame<'a> {
   pub codec: Codec,
   pub keyframe: bool,
   pub recovered: bool,
+  /// The stream heals from loss by intra refresh (keep decoding after loss).
+  pub refresh: bool,
   pub frame_id: u32,
   pub au: &'a AccessUnit,
   /// Host capture time mapped onto the local clock (None until clock sync).
@@ -45,6 +50,12 @@ pub struct Frame<'a> {
 pub trait Handler: Send + 'static {
   fn state(&mut self, state: State, message: &str);
   fn stream_config(&mut self, _config: StreamConfig) {}
+  /// The host's displays and which one is being streamed.
+  fn displays(&mut self, _list: &DisplayList) {}
+  /// A complete host cursor image (premultiplied BGRA). The host captures
+  /// without the cursor; draw this one locally.
+  fn cursor_shape(&mut self, _shape: &CursorShape) {}
+  fn cursor_state(&mut self, _state: CursorState) {}
   fn frame(&mut self, frame: &Frame<'_>);
 }
 
@@ -134,6 +145,11 @@ impl Client {
     // Motion is latest-wins; everything else must arrive.
     let reliable = !matches!(ev, InputEvent::MoveAbs { .. } | InputEvent::MoveRel { .. });
     self.send_control(Control::Input(ev), reliable);
+  }
+
+  /// Ask the host to stream another display (ids from [`Handler::displays`]).
+  pub fn select_display(&self, id: u32) {
+    self.send_control(Control::SelectDisplay { id }, true);
   }
 
   pub fn request_keyframe(&self) {
@@ -258,11 +274,14 @@ impl Ctx {
     let mut replies = Vec::new();
     let mut events = Vec::new();
     let mut ready = Vec::new();
+    let mut cursor = CursorAssembler::default();
     let mut reasm = Reassembler::default();
     let mut au = AccessUnit::default();
     let mut confirmed = false;
     let mut last_finish_us = now_us();
     let mut last_keyframe_req_us = 0u64;
+    let mut last_refresh_req_us = 0u64;
+    let test_drop = test_drop_schedule();
     let mut window = Window::new(now_us());
 
     loop {
@@ -272,6 +291,9 @@ impl Ctx {
       let received = socket.recv(&mut buf);
       let now = now_us();
       let mut config = None;
+      let mut displays = None;
+      let mut cursor_shape = None;
+      let mut cursor_state = None;
       let mut disconnected = false;
 
       {
@@ -288,9 +310,20 @@ impl Ctx {
               match incoming {
                 Some(Incoming::Video(shard)) => {
                   window.bytes += n as u64;
-                  reasm.push(&shard, now, &mut events);
+                  // Fault injection for testing loss recovery.
+                  let dropped = test_drop.is_some_and(|(every, len)| now % every < len);
+                  if !dropped {
+                    reasm.push(&shard, now, &mut events);
+                  }
                 }
                 Some(Incoming::Control(Control::StreamConfig(c))) => config = Some(c),
+                Some(Incoming::Control(Control::DisplayList(l))) => displays = Some(l),
+                Some(Incoming::Control(Control::CursorShape(c))) => {
+                  if let Some(shape) = cursor.push(c) {
+                    cursor_shape = Some(shape);
+                  }
+                }
+                Some(Incoming::Control(Control::CursorState(s))) => cursor_state = Some(s),
                 Some(Incoming::Control(Control::Disconnect)) => disconnected = true,
                 _ => {}
               }
@@ -318,6 +351,21 @@ impl Ctx {
           let mut dg = Vec::new();
           if session
             .send_control(Control::KeyframeRequest, true, now, &mut dg)
+            .is_ok()
+          {
+            replies.push(dg);
+          }
+        }
+        // Self-healing stream lost a frame: ask for a refresh wave (cheap).
+        if events
+          .iter()
+          .any(|e| matches!(e, ReassemblyEvent::NeedRefresh)) &&
+          now - last_refresh_req_us > 100_000
+        {
+          last_refresh_req_us = now;
+          let mut dg = Vec::new();
+          if session
+            .send_control(Control::RefreshRequest, true, now, &mut dg)
             .is_ok()
           {
             replies.push(dg);
@@ -357,7 +405,7 @@ impl Ctx {
               ready.push((f, capture_local_us));
             }
             ReassemblyEvent::Lost(id) => log::debug!("frame {id} lost"),
-            ReassemblyEvent::NeedKeyframe => {}
+            ReassemblyEvent::NeedKeyframe | ReassemblyEvent::NeedRefresh => {}
           }
         }
       }
@@ -365,6 +413,15 @@ impl Ctx {
       // Outside the session lock: decoding must never block input sends.
       for (f, capture_local_us) in ready.drain(..) {
         deliver(handler, &f, capture_local_us, &mut au);
+      }
+      if let Some(l) = displays {
+        handler.displays(&l);
+      }
+      if let Some(s) = cursor_shape {
+        handler.cursor_shape(&s);
+      }
+      if let Some(s) = cursor_state {
+        handler.cursor_state(s);
       }
       if let Some(c) = config {
         handler.stream_config(c);
@@ -374,6 +431,112 @@ impl Ctx {
       }
     }
   }
+}
+
+pub struct CursorShape {
+  pub serial: u32,
+  pub width: u16,
+  pub height: u16,
+  pub hot_x: u16,
+  pub hot_y: u16,
+  pub bgra: Vec<u8>
+}
+
+/// Reassembles chunked cursor images; only the newest serial is kept.
+#[derive(Default)]
+struct CursorAssembler {
+  current: Option<(CursorShape, Vec<bool>)>,
+  /// Last shape delivered: late duplicate chunks of it are ignored.
+  done: Option<u32>
+}
+
+impl CursorAssembler {
+  fn push(&mut self, c: CursorShapeChunk) -> Option<CursorShape> {
+    if self.done == Some(c.serial) {
+      return None;
+    }
+    let total = c.width as usize * c.height as usize * 4;
+    if self
+      .current
+      .as_ref()
+      .is_none_or(|(s, _)| s.serial != c.serial)
+    {
+      let chunks = total.div_ceil(continuum_core::wire::CURSOR_CHUNK);
+      let shape = CursorShape {
+        serial: c.serial,
+        width: c.width,
+        height: c.height,
+        hot_x: c.hot_x,
+        hot_y: c.hot_y,
+        bgra: vec![0; total]
+      };
+      self.current = Some((shape, vec![false; chunks]));
+    }
+    let (shape, got) = self.current.as_mut()?;
+    let off = c.offset as usize;
+    if off + c.data.len() > shape.bgra.len() {
+      return None;
+    }
+    shape.bgra[off..off + c.data.len()].copy_from_slice(&c.data);
+    if let Some(slot) = got.get_mut(off / continuum_core::wire::CURSOR_CHUNK) {
+      *slot = true;
+    }
+    if !got.iter().all(|&g| g) {
+      return None;
+    }
+    let (shape, _) = self.current.take()?;
+    self.done = Some(shape.serial);
+    Some(shape)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn cursor_chunks_assemble_in_any_order() {
+    let mut a = CursorAssembler::default();
+    let img: Vec<u8> = (0..32u32 * 32 * 4).map(|i| i as u8).collect();
+    let mut chunks: Vec<CursorShapeChunk> = img
+      .chunks(continuum_core::wire::CURSOR_CHUNK)
+      .enumerate()
+      .map(|(i, d)| CursorShapeChunk {
+        serial: 7,
+        width: 32,
+        height: 32,
+        hot_x: 1,
+        hot_y: 2,
+        offset: (i * continuum_core::wire::CURSOR_CHUNK) as u32,
+        data: d.to_vec()
+      })
+      .collect();
+    chunks.reverse();
+    let dup = chunks[0].clone();
+    let mut out = None;
+    for c in chunks {
+      if let Some(s) = a.push(c) {
+        out = Some(s);
+      }
+    }
+    let s = out.expect("complete");
+    assert_eq!(s.bgra, img);
+    assert_eq!((s.hot_x, s.hot_y), (1, 2));
+    assert!(a.push(dup).is_none(), "late duplicate ignored");
+  }
+}
+
+/// `CONTINUUM_TEST_DROP=<every_ms>:<for_ms>`: drop every video packet for
+/// `for_ms` once per `every_ms` (testing loss recovery).
+fn test_drop_schedule() -> Option<(u64, u64)> {
+  let v = std::env::var("CONTINUUM_TEST_DROP").ok()?;
+  let (every, len) = v.split_once(':')?;
+  let every: u64 = every.parse().ok()?;
+  let len: u64 = len.parse().ok()?;
+  (every > 0 && len < every).then(|| {
+    log::warn!("test loss injection: dropping {len} ms of video every {every} ms");
+    (every * 1000, len * 1000)
+  })
 }
 
 fn deliver(
@@ -388,6 +551,7 @@ fn deliver(
     codec,
     keyframe: f.is_keyframe(),
     recovered: f.recovered,
+    refresh: frame_flags::is_refresh(f.flags),
     frame_id: f.frame_id,
     au,
     capture_local_us,

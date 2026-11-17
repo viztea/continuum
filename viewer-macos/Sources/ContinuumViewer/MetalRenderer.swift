@@ -1,25 +1,88 @@
 import CoreVideo
 import Metal
 import QuartzCore
+import simd
 
 /// Presents decoded frames immediately: no vsync wait (`displaySyncEnabled =
 /// false`) and no Core Animation transaction, so a frame reaches the screen on
 /// the next scanout instead of the next CA commit.
+///
+/// Frames arrive as NV12 straight from the decoder (no conversion pass in
+/// VideoToolbox); YUV→RGB happens in the fragment shader with the stream's
+/// own matrix and range.
+///
+/// Presentation runs on its own thread with a latest-wins handoff:
+/// `nextDrawable()` can block (window occluded, compositor busy) and that
+/// must never stall the network thread that delivers frames.
 final class MetalRenderer {
   let layer: CAMetalLayer
   private let device: MTLDevice
   private let queue: MTLCommandQueue
-  private let pipeline: MTLRenderPipelineState
+  private let yuvPipeline: MTLRenderPipelineState
+  private let rgbPipeline: MTLRenderPipelineState
   private var textureCache: CVMetalTextureCache?
   private let lock = NSLock()
   private var targetSize = CGSize(width: 1, height: 1)
   private var lastVideoSize = CGSize.zero
+  private var visible = true
+
+  private let pendingCond = NSCondition()
+  private var pending: (CVPixelBuffer, UInt64)?
+  private var running = true
+
+  /// Called on the render thread after each present with the frame's host
+  /// capture time (local clock, 0 if unknown).
+  var onPresented: ((UInt64) -> Void)?
 
   /// Size of the most recently presented frame (thread-safe).
   var videoSize: CGSize {
     lock.lock()
     defer { lock.unlock() }
     return lastVideoSize
+  }
+
+  /// Hand over a decoded frame; replaces any frame not yet presented.
+  func submit(_ pixelBuffer: CVPixelBuffer, captureLocalUs: UInt64) {
+    pendingCond.lock()
+    pending = (pixelBuffer, captureLocalUs)
+    pendingCond.signal()
+    pendingCond.unlock()
+  }
+
+  /// While the window is fully hidden, frames are dropped instead of waiting
+  /// on drawables that won't come back.
+  func setVisible(_ v: Bool) {
+    lock.lock()
+    visible = v
+    lock.unlock()
+  }
+
+  func stop() {
+    pendingCond.lock()
+    running = false
+    pendingCond.signal()
+    pendingCond.unlock()
+  }
+
+  private func renderLoop() {
+    while true {
+      pendingCond.lock()
+      while pending == nil && running { pendingCond.wait() }
+      guard running, let (pb, capture) = pending else {
+        pendingCond.unlock()
+        return
+      }
+      pending = nil
+      pendingCond.unlock()
+
+      lock.lock()
+      let show = visible
+      lock.unlock()
+      if show {
+        present(pb)
+        onPresented?(capture)
+      }
+    }
   }
 
   private static let shaderSource = """
@@ -33,7 +96,17 @@ final class MetalRenderer {
       o.uv = float2(p.x, 1.0 - p.y);
       return o;
     }
-    fragment float4 fmain(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    // Biplanar 4:2:0: plane 0 = Y (r8), plane 1 = CbCr (rg8). `m` maps
+    // (Y, Cb, Cr, 1) to RGB including range expansion.
+    fragment float4 fyuv(VOut in [[stage_in]],
+                         texture2d<float> luma [[texture(0)]],
+                         texture2d<float> chroma [[texture(1)]],
+                         constant float4x4 &m [[buffer(0)]]) {
+      constexpr sampler s(filter::linear, address::clamp_to_edge);
+      float4 yuv = float4(luma.sample(s, in.uv).r, chroma.sample(s, in.uv).rg, 1.0);
+      return float4(saturate((m * yuv).rgb), 1.0);
+    }
+    fragment float4 frgb(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
       constexpr sampler s(filter::linear, address::clamp_to_edge);
       return tex.sample(s, in.uv);
     }
@@ -51,21 +124,31 @@ final class MetalRenderer {
     layer.displaySyncEnabled = false
     layer.presentsWithTransaction = false
     layer.maximumDrawableCount = 3
+    layer.isOpaque = true
     layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
     layer.backgroundColor = CGColor(gray: 0, alpha: 1)
 
     do {
       let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
-      let desc = MTLRenderPipelineDescriptor()
-      desc.vertexFunction = library.makeFunction(name: "vmain")
-      desc.fragmentFunction = library.makeFunction(name: "fmain")
-      desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-      pipeline = try device.makeRenderPipelineState(descriptor: desc)
+      func pipeline(_ fragment: String) throws -> MTLRenderPipelineState {
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = library.makeFunction(name: "vmain")
+        desc.fragmentFunction = library.makeFunction(name: fragment)
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        return try device.makeRenderPipelineState(descriptor: desc)
+      }
+      yuvPipeline = try pipeline("fyuv")
+      rgbPipeline = try pipeline("frgb")
     } catch {
       NSLog("continuum: Metal pipeline: \(error)")
       return nil
     }
     CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
+
+    let thread = Thread { [self] in renderLoop() }
+    thread.name = "continuum-render"
+    thread.qualityOfService = .userInteractive
+    thread.start()
   }
 
   /// Call from the main thread when the view's backing size changes.
@@ -86,18 +169,72 @@ final class MetalRenderer {
       width: w, height: h)
   }
 
-  /// Render and present. Safe to call from the decode thread.
-  func present(_ pixelBuffer: CVPixelBuffer) {
+  private func texture(
+    _ pb: CVPixelBuffer, plane: Int, format: MTLPixelFormat, cache: CVMetalTextureCache
+  ) -> (MTLTexture, CVMetalTexture)? {
+    let planar = CVPixelBufferIsPlanar(pb)
+    let w = planar ? CVPixelBufferGetWidthOfPlane(pb, plane) : CVPixelBufferGetWidth(pb)
+    let h = planar ? CVPixelBufferGetHeightOfPlane(pb, plane) : CVPixelBufferGetHeight(pb)
+    var cv: CVMetalTexture?
+    guard
+      CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, cache, pb, nil, format, w, h, plane, &cv) == kCVReturnSuccess,
+      let cv, let tex = CVMetalTextureGetTexture(cv)
+    else { return nil }
+    return (tex, cv)
+  }
+
+  /// (Y, Cb, Cr, 1) → RGB for the frame's matrix and range.
+  static func yuvMatrix(for pb: CVPixelBuffer) -> simd_float4x4 {
+    let full = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+    let matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) as? String
+    let (kr, kb): (Float, Float) =
+      if matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
+        (0.299, 0.114)
+      } else if matrix == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
+        (0.2627, 0.0593)
+      } else {
+        (0.2126, 0.0722)  // BT.709
+      }
+    let kg = 1 - kr - kb
+    // Range expansion: video range Y 16–235, C 16–240 (8-bit).
+    let ys: Float = full ? 1 : 255.0 / 219.0
+    let yo: Float = full ? 0 : -16.0 / 255.0 * ys
+    let cs: Float = full ? 1 : 255.0 / 224.0
+    let co: Float = -128.0 / 255.0 * cs
+    // R = Y' + 2(1-Kr) Cr', B = Y' + 2(1-Kb) Cb', G = Y' - a Cb' - b Cr'
+    let rCr = 2 * (1 - kr)
+    let bCb = 2 * (1 - kb)
+    let gCb = -2 * kb * (1 - kb) / kg
+    let gCr = -2 * kr * (1 - kr) / kg
+    let row0 = SIMD4<Float>(ys, 0, rCr * cs, yo + rCr * co)
+    let row1 = SIMD4<Float>(ys, gCb * cs, gCr * cs, yo + (gCb + gCr) * co)
+    let row2 = SIMD4<Float>(ys, bCb * cs, 0, yo + bCb * co)
+    let row3 = SIMD4<Float>(0, 0, 0, 1)
+    return simd_float4x4(rows: [row0, row1, row2, row3])
+  }
+
+  /// Render and present (render thread).
+  private func present(_ pixelBuffer: CVPixelBuffer) {
     guard let cache = textureCache else { return }
     let w = CVPixelBufferGetWidth(pixelBuffer)
     let h = CVPixelBufferGetHeight(pixelBuffer)
-    var cvTexture: CVMetalTexture?
-    guard
-      CVMetalTextureCacheCreateTextureFromImage(
-        kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTexture)
-        == kCVReturnSuccess,
-      let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture)
-    else { return }
+    let yuv = CVPixelBufferIsPlanar(pixelBuffer) && CVPixelBufferGetPlaneCount(pixelBuffer) == 2
+
+    // Keep the CVMetalTextures (and so the IOSurface) alive until the GPU is done.
+    var keep: [CVMetalTexture] = []
+    var textures: [MTLTexture] = []
+    if yuv {
+      guard let y = texture(pixelBuffer, plane: 0, format: .r8Unorm, cache: cache),
+        let c = texture(pixelBuffer, plane: 1, format: .rg8Unorm, cache: cache)
+      else { return }
+      textures = [y.0, c.0]
+      keep = [y.1, c.1]
+    } else {
+      guard let t = texture(pixelBuffer, plane: 0, format: .bgra8Unorm, cache: cache) else { return }
+      textures = [t.0]
+      keep = [t.1]
+    }
 
     let video = CGSize(width: w, height: h)
     lock.lock()
@@ -120,12 +257,20 @@ final class MetalRenderer {
       MTLViewport(
         originX: fit.origin.x, originY: fit.origin.y, width: fit.width, height: fit.height,
         znear: 0, zfar: 1))
-    enc.setRenderPipelineState(pipeline)
-    enc.setFragmentTexture(texture, index: 0)
+    if yuv {
+      var m = Self.yuvMatrix(for: pixelBuffer)
+      enc.setRenderPipelineState(yuvPipeline)
+      enc.setFragmentTexture(textures[0], index: 0)
+      enc.setFragmentTexture(textures[1], index: 1)
+      enc.setFragmentBytes(&m, length: MemoryLayout<simd_float4x4>.stride, index: 0)
+    } else {
+      enc.setRenderPipelineState(rgbPipeline)
+      enc.setFragmentTexture(textures[0], index: 0)
+    }
     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     enc.endEncoding()
     cmd.present(drawable)
-    cmd.addCompletedHandler { _ in _ = cvTexture }  // keep the IOSurface alive until the GPU is done
+    cmd.addCompletedHandler { _ in _ = keep }
     cmd.commit()
   }
 }

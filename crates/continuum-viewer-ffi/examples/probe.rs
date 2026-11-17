@@ -5,6 +5,7 @@
 //!
 //! `CONTINUUM_PROBE_WIGGLE=1` sweeps the host pointer diagonally across the
 //! middle of the screen (motion only: no clicks or keys) to test injection.
+//! `CONTINUUM_PROBE_SELECT=<id>` switches to that display after 2 s.
 
 use std::fs::File;
 use std::io::Write;
@@ -24,6 +25,21 @@ struct Probe {
 impl Handler for Probe {
   fn state(&mut self, state: State, message: &str) {
     eprintln!("state {state:?}: {message}");
+  }
+
+  fn displays(&mut self, list: &continuum_core::wire::DisplayList) {
+    for d in &list.displays {
+      eprintln!(
+        "display {}{}: {} {}x{} at {},{}",
+        d.id,
+        if d.id == list.active { " (active)" } else { "" },
+        d.name,
+        d.width,
+        d.height,
+        d.x,
+        d.y
+      );
+    }
   }
 
   fn frame(&mut self, f: &Frame<'_>) {
@@ -63,7 +79,19 @@ fn main() -> anyhow::Result<()> {
       std::thread::sleep(Duration::from_millis(16));
     }
   }
+  let select: Option<u32> = std::env::var("CONTINUUM_PROBE_SELECT")
+    .ok()
+    .and_then(|s| s.parse().ok());
+  let mut selected = false;
   while start.elapsed() < Duration::from_secs(secs) {
+    if let Some(id) = select &&
+      !selected &&
+      start.elapsed() >= Duration::from_secs(2)
+    {
+      eprintln!("selecting display {id}");
+      client.select_display(id);
+      selected = true;
+    }
     std::thread::sleep(Duration::from_secs(1));
     let s = client.stats();
     let (n, k, lat) = std::mem::take(&mut *frames.lock().unwrap());

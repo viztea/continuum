@@ -1,0 +1,267 @@
+import AppKit
+import Combine
+
+struct RemoteDisplay: Identifiable, Equatable {
+  let id: UInt32
+  let name: String
+  let x: Int32
+  let y: Int32
+  let width: UInt32
+  let height: UInt32
+
+  var sizeLabel: String { "\(width)×\(height)" }
+}
+
+struct RecentHost: Codable, Hashable, Identifiable {
+  var name: String
+  var address: String
+  var id: String { address }
+}
+
+/// App state shared by the home screen, the stream HUD and the window.
+@MainActor
+final class AppModel: ObservableObject {
+  enum Phase: Equatable {
+    case home
+    case connecting
+    case streaming
+  }
+
+  @Published private(set) var phase: Phase = .home
+  @Published var error: String?
+  @Published private(set) var hostName = ""
+  @Published private(set) var hostFingerprint = ""
+  @Published private(set) var displays: [RemoteDisplay] = []
+  @Published private(set) var activeDisplay: UInt32 = 0
+  @Published var hudVisible = false
+  @Published var showStats = false
+  @Published private(set) var stats = ""
+  @Published private(set) var pointerLocked = false
+  @Published private(set) var recents: [RecentHost] = []
+  @Published var showHint = false
+  /// Display picker popover is open: keep the HUD (its anchor) up.
+  @Published var displayPickerOpen = false
+  private let pinHUD = ProcessInfo.processInfo.environment["CONTINUUM_DEBUG_HUD"] != nil
+
+  let discovery = Discovery()
+  weak var window: MainWindowController?
+  private(set) var client: StreamClient?
+  private var generation = 0
+  private var statsTimer: Timer?
+  private var hudHideWork: DispatchWorkItem?
+
+  init() {
+    loadRecents()
+  }
+
+  var activeDisplayInfo: RemoteDisplay? { displays.first { $0.id == activeDisplay } }
+
+  // MARK: connection
+
+  func connect(address raw: String, name: String? = nil) {
+    var address = raw.trimmingCharacters(in: .whitespaces)
+    guard !address.isEmpty, phase == .home else { return }
+    if !address.contains(":") || (address.hasPrefix("[") && !address.contains("]:")) {
+      address += ":9870"
+    }
+    NSLog("continuum: connecting to %@", address)
+    error = nil
+    hostName = name ?? address
+    hostFingerprint = ""
+    displays = []
+    phase = .connecting
+    generation += 1
+    let gen = generation
+
+    guard let renderer = window?.beginStream() else {
+      fail("Metal is unavailable on this Mac.")
+      return
+    }
+    let client = StreamClient(address: address, renderer: renderer)
+    client.onState = { [weak self] state, message in
+      guard let self, self.generation == gen else { return }
+      self.stateChanged(state, message, address: address)
+    }
+    client.onDisplays = { [weak self] list, active in
+      guard let self, self.generation == gen else { return }
+      self.displays = list
+      self.activeDisplay = active
+      if let d = self.activeDisplayInfo {
+        self.window?.fitToVideo(CGSize(width: Int(d.width), height: Int(d.height)))
+      }
+    }
+    client.onCursorShape = { [weak self] image, hot in
+      NSLog("continuum: host cursor %dx%d hotspot %.0f,%.0f", image.width, image.height, hot.x, hot.y)
+      self?.window?.streamView?.setRemoteCursor(image, hotspot: hot)
+    }
+    client.onCursorVisible = { [weak self] visible in
+      self?.window?.streamView?.setRemoteCursorVisible(visible)
+    }
+    self.client = client
+    window?.streamView?.client = client
+    guard client.start() else {
+      fail("Couldn't resolve \(address).")
+      return
+    }
+  }
+
+  /// Connect to a Bonjour-discovered host (resolves its address first).
+  func connect(to host: Discovery.Host) {
+    guard phase == .home else { return }
+    error = nil
+    Task {
+      guard let address = await Discovery.resolve(host.endpoint) else {
+        self.error = "Couldn't resolve \(host.name) on the network."
+        return
+      }
+      self.connect(address: address, name: host.name)
+    }
+  }
+
+  func disconnect() {
+    endStream()
+  }
+
+  private func stateChanged(_ state: StreamClient.State, _ message: String, address: String) {
+    switch state {
+    case .connecting:
+      break
+    case .connected:
+      hostFingerprint = message
+      phase = .streaming
+      remember(RecentHost(name: hostName, address: address))
+      showHint = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.showHint = false }
+      startStats()
+      // Debugging aid: keep the HUD (and stats) up without hovering.
+      if pinHUD {
+        showStats = true
+        hudVisible = true
+      }
+    case .disconnected:
+      fail(message == "closed" ? nil : "Disconnected: \(message)")
+    case .failed:
+      fail(message)
+    }
+  }
+
+  private func fail(_ message: String?) {
+    endStream()
+    error = message
+  }
+
+  private func endStream() {
+    generation += 1
+    statsTimer?.invalidate()
+    statsTimer = nil
+    client?.stop()
+    client = nil
+    pointerLocked = false
+    hudVisible = false
+    displayPickerOpen = false
+    showHint = false
+    displays = []
+    phase = .home
+    window?.endStream()
+  }
+
+  // MARK: displays
+
+  func selectDisplay(_ id: UInt32) {
+    guard id != activeDisplay, displays.contains(where: { $0.id == id }) else { return }
+    activeDisplay = id  // optimistic; the host confirms with a new list
+    client?.selectDisplay(id)
+    if let d = activeDisplayInfo {
+      window?.fitToVideo(CGSize(width: Int(d.width), height: Int(d.height)))
+    }
+  }
+
+  func selectDisplay(index: Int) {
+    guard displays.indices.contains(index) else { return }
+    selectDisplay(displays[index].id)
+  }
+
+  // MARK: HUD
+
+  func revealHUD() {
+    hudHideWork?.cancel()
+    if !hudVisible { hudVisible = true }
+  }
+
+  /// Hide after a short grace period (cancelled if the pointer comes back).
+  func scheduleHideHUD(after delay: TimeInterval = 0.6) {
+    guard hudVisible, !displayPickerOpen, !pinHUD,
+      hudHideWork == nil || hudHideWork!.isCancelled
+    else { return }
+    let work = DispatchWorkItem { [weak self] in
+      self?.hudVisible = false
+      self?.hudHideWork = nil
+    }
+    hudHideWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+  }
+
+  func toggleHUD() {
+    hudHideWork?.cancel()
+    hudHideWork = nil
+    hudVisible.toggle()
+  }
+
+  func togglePointerLock() {
+    window?.streamView?.setPointerLock(!pointerLocked)
+  }
+
+  func pointerLockChanged(_ locked: Bool) {
+    pointerLocked = locked
+  }
+
+  func toggleFullScreen() {
+    window?.window?.toggleFullScreen(nil)
+  }
+
+  // MARK: stats
+
+  private func startStats() {
+    let log = ProcessInfo.processInfo.environment["CONTINUUM_LOG_STATS"] != nil
+    statsTimer?.invalidate()
+    statsTimer = Timer.scheduledTimer(withTimeInterval: log ? 1 : 0.5, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, let client = self.client else { return }
+        guard self.showStats || log else { return }
+        let text = client.statsText()
+        if log {
+          NSLog("continuum stats: %@", text.replacingOccurrences(of: "\n", with: " | "))
+        }
+        self.stats = text
+      }
+    }
+  }
+
+  // MARK: recents
+
+  private static let recentsKey = "recentHosts"
+
+  private func loadRecents() {
+    if let data = UserDefaults.standard.data(forKey: Self.recentsKey),
+      let list = try? JSONDecoder().decode([RecentHost].self, from: data)
+    {
+      recents = list
+    }
+  }
+
+  private func remember(_ host: RecentHost) {
+    recents.removeAll { $0.address == host.address }
+    recents.insert(host, at: 0)
+    recents = Array(recents.prefix(6))
+    if let data = try? JSONEncoder().encode(recents) {
+      UserDefaults.standard.set(data, forKey: Self.recentsKey)
+    }
+  }
+
+  func forget(_ host: RecentHost) {
+    recents.removeAll { $0 == host }
+    if let data = try? JSONEncoder().encode(recents) {
+      UserDefaults.standard.set(data, forKey: Self.recentsKey)
+    }
+  }
+}

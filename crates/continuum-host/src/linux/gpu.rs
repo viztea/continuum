@@ -349,7 +349,7 @@ pub struct NvImporter {
   cuda_device: *mut ffi::AVBufferRef,
   cuda_ctx: CuCtx,
   cuda_stream: CuStream,
-  frames: Option<((u32, u32, PixelLayout), *mut ffi::AVBufferRef)>,
+  frames: Vec<((u32, u32, PixelLayout), *mut ffi::AVBufferRef)>,
   vk: Vulkan,
   imported: Vec<Imported>,
   staging: Option<Staging>,
@@ -382,7 +382,7 @@ impl NvImporter {
         cuda_device,
         cuda_ctx: (*hw).cuda_ctx as CuCtx,
         cuda_stream: (*hw).stream as CuStream,
-        frames: None,
+        frames: Vec::new(),
         vk,
         imported: Vec::new(),
         staging: None,
@@ -395,16 +395,14 @@ impl NvImporter {
     &self.vk.modifiers
   }
 
+  /// One CUDA pool per frame geometry: each display keeps its own, so standby
+  /// frames from other displays never thrash the active one's pool (and the
+  /// encoder's frames context stays stable).
   fn frames(&mut self, w: u32, h: u32, layout: PixelLayout) -> Result<*mut ffi::AVBufferRef> {
-    if let Some((key, f)) = self.frames &&
-      key == (w, h, layout)
-    {
-      return Ok(f);
+    if let Some((_, f)) = self.frames.iter().find(|(k, _)| *k == (w, h, layout)) {
+      return Ok(*f);
     }
     unsafe {
-      if let Some((_, mut old)) = self.frames.take() {
-        ffi::av_buffer_unref(&mut old);
-      }
       let mut frames = ffi::av_hwframe_ctx_alloc(self.cuda_device);
       if frames.is_null() {
         bail!("av_hwframe_ctx_alloc failed");
@@ -419,7 +417,7 @@ impl NvImporter {
         return Err(e);
       }
       log::info!("zero-copy CUDA pool {w}x{h} {layout:?}");
-      self.frames = Some(((w, h, layout), frames));
+      self.frames.push(((w, h, layout), frames));
       Ok(frames)
     }
   }
@@ -524,7 +522,7 @@ impl NvImporter {
         }
       };
 
-      if self.imported.len() >= 8 {
+      if self.imported.len() >= 16 {
         let oldest = (0..self.imported.len())
           .min_by_key(|&i| self.imported[i].last_used)
           .unwrap();
@@ -801,7 +799,7 @@ impl Drop for NvImporter {
         self.vk.device.destroy_image(i.image, None);
         self.vk.device.free_memory(i.memory, None);
       }
-      if let Some((_, mut f)) = self.frames.take() {
+      for (_, mut f) in self.frames.drain(..) {
         ffi::av_buffer_unref(&mut f);
       }
       ffi::av_buffer_unref(&mut self.cuda_device);

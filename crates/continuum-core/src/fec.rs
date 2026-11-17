@@ -148,10 +148,15 @@ impl CompleteFrame {
 #[derive(Debug)]
 pub enum ReassemblyEvent {
   Frame(CompleteFrame),
-  /// Frame could not be reconstructed; decoding is blocked until a keyframe.
+  /// Frame could not be reconstructed. On keyframe-recovery streams decoding
+  /// is blocked until a keyframe; self-healing streams keep going.
   Lost(u32),
   /// Transitioned into "waiting for keyframe"; ask the host for one.
-  NeedKeyframe
+  NeedKeyframe,
+  /// Self-healing stream lost a frame: later frames are still delivered
+  /// (with damage that the next intra-refresh wave repairs). Ask the host to
+  /// make sure a full wave goes out.
+  NeedRefresh
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -188,6 +193,8 @@ pub struct Reassembler {
   ready: BTreeMap<u32, CompleteFrame>,
   next: Option<u32>,
   awaiting_keyframe: bool,
+  /// The stream (per its latest frames) heals by intra refresh.
+  self_healing: bool,
   decoder: Option<ReedSolomonDecoder>,
   /// Incomplete frames older than this are declared lost.
   pub timeout_us: u64,
@@ -204,6 +211,7 @@ impl Default for Reassembler {
       ready: BTreeMap::new(),
       next: None,
       awaiting_keyframe: true,
+      self_healing: false,
       decoder: None,
       timeout_us: 100_000,
       stats: ReassemblyStats::default()
@@ -232,6 +240,7 @@ impl Reassembler {
     if self.ready.contains_key(&s.frame_id) {
       return; // already reconstructed, surplus shard
     }
+    self.self_healing = frame_flags::is_refresh(s.flags);
 
     let k = s.data_shards as usize;
     let m = s.parity_shards as usize;
@@ -360,7 +369,11 @@ impl Reassembler {
     if self.ready.remove(&id).is_none() {
       self.stats.frames_lost += 1;
       out.push(ReassemblyEvent::Lost(id));
-      self.set_awaiting(out);
+      if self.self_healing && !self.awaiting_keyframe {
+        out.push(ReassemblyEvent::NeedRefresh);
+      } else {
+        self.set_awaiting(out);
+      }
     }
   }
 
@@ -527,6 +540,45 @@ mod tests {
         .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe))
     );
     assert_eq!(r.stats.frames_skipped, 1);
+    assert!(!r.awaiting_keyframe());
+  }
+
+  #[test]
+  fn self_healing_stream_keeps_delivering_after_loss() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, parity_ratio: 0.0, min_parity: 0 });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let refresh = frame_flags::REFRESH;
+    let mut push_all =
+      |r: &mut Reassembler, id: u32, flags: u8, skip_first: bool, ev: &mut Vec<_>| {
+        let mut v = Vec::new();
+        f.fragment(id, flags, 0, &payload(100, id as u8), |s| {
+          v.push(Owned {
+            frame_id: s.frame_id,
+            idx: s.shard_index,
+            k: s.data_shards,
+            m: s.parity_shards,
+            len: s.frame_len,
+            flags: s.flags,
+            payload: s.payload.to_vec()
+          })
+        })
+        .unwrap();
+        for s in v.iter().skip(skip_first as usize) {
+          r.push(&s.shard(), 0, ev);
+        }
+      };
+    push_all(&mut r, 0, frame_flags::KEYFRAME | refresh, false, &mut ev);
+    push_all(&mut r, 1, refresh, true, &mut ev); // incomplete → lost
+    push_all(&mut r, 2, refresh, false, &mut ev);
+    push_all(&mut r, 3, refresh, false, &mut ev);
+    assert_eq!(frames(&ev), vec![(0, false), (2, false), (3, false)]);
+    assert!(ev.iter().any(|e| matches!(e, ReassemblyEvent::NeedRefresh)));
+    assert!(
+      !ev
+        .iter()
+        .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe))
+    );
     assert!(!r.awaiting_keyframe());
   }
 

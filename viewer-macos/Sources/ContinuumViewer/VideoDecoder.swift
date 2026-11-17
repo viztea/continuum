@@ -17,6 +17,9 @@ final class VideoDecoder {
 
   deinit { invalidate() }
 
+  /// Has a session (i.e. has seen parameter sets and can decode P-frames).
+  var isConfigured: Bool { session != nil }
+
   func invalidate() {
     if let session {
       VTDecompressionSessionInvalidate(session)
@@ -106,8 +109,15 @@ final class VideoDecoder {
     let spec: [CFString: Any] = [
       kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true
     ]
+    // Output NV12 in the stream's own range: no conversion pass inside
+    // VideoToolbox; the Metal shader does YUV→RGB.
+    let fullRange =
+      (CMFormatDescriptionGetExtension(desc, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo)
+        as? Bool) ?? false
     let attrs: [CFString: Any] = [
-      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferPixelFormatTypeKey: fullRange
+        ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
       kCVPixelBufferMetalCompatibilityKey: true,
       kCVPixelBufferIOSurfacePropertiesKey: [String: Any](),
     ]

@@ -3,40 +3,54 @@ import QuartzCore
 
 /// Hosts the CAMetalLayer and forwards keyboard/mouse input to the host.
 ///
-/// Local hotkeys (⌃⌥⌘ + key): Q quit, F full screen, L pointer lock, S stats.
+/// Local hotkeys (⌃⌥⌘ + key): M controls, 1–9 display, S stats, L pointer
+/// lock, F full screen, D disconnect, Q quit.
 final class StreamView: NSView {
   var client: StreamClient?
+  weak var model: AppModel?
   let metalLayer = CAMetalLayer()
-  private(set) lazy var renderer = MetalRenderer(layer: metalLayer)
-  let overlay = NSTextField(labelWithString: "")
+  let renderer: MetalRenderer?
+
+  /// Set by the window controller; shows the local cursor while the HUD is up.
+  var hudVisible = false {
+    didSet { updateCursor() }
+  }
+
+  /// Height of the HUD region at the top: no input is forwarded under it
+  /// while it's showing.
+  private let hudZone: CGFloat = 64
+
+  /// Host cursor (metadata mode): drawn locally so it moves with zero latency.
+  private var remoteImage: (CGImage, CGPoint)?
+  private var remoteCursor: NSCursor?
+  private var remoteCursorScale: CGFloat = 0
+  private var remoteVisible = true
+
+  /// Keeps the panel at its maximum refresh while streaming (ProMotion would
+  /// otherwise lower it and delay presents by up to a frame).
+  private var refreshPin: CADisplayLink?
 
   private var keyMonitor: Any?
   private var tracking: NSTrackingArea?
   private var cursorHidden = false
-  private var pointerLocked = false
+  private var pointerInside = false
+  private(set) var pointerLocked = false
 
   override init(frame: NSRect) {
+    renderer = MetalRenderer(layer: metalLayer)
     super.init(frame: frame)
     wantsLayer = true
     layerContentsRedrawPolicy = .never
-
-    overlay.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-    overlay.textColor = .white
-    overlay.backgroundColor = NSColor.black.withAlphaComponent(0.55)
-    overlay.drawsBackground = true
-    overlay.maximumNumberOfLines = 0
-    overlay.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(overlay)
-    NSLayoutConstraint.activate([
-      overlay.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-      overlay.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-    ])
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
   deinit {
+    refreshPin?.invalidate()
+    renderer?.stop()
     if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+    if cursorHidden { NSCursor.unhide() }
+    if pointerLocked { CGAssociateMouseAndMouseCursorPosition(1) }
   }
 
   override func makeBackingLayer() -> CALayer { metalLayer }
@@ -56,6 +70,7 @@ final class StreamView: NSView {
   override func setFrameSize(_ newSize: NSSize) {
     super.setFrameSize(newSize)
     updateDrawableSize()
+    window?.invalidateCursorRects(for: self)
   }
 
   override func viewDidChangeBackingProperties() {
@@ -67,25 +82,43 @@ final class StreamView: NSView {
     super.viewDidMoveToWindow()
     updateDrawableSize()
     window?.acceptsMouseMovedEvents = true
-    if keyMonitor == nil {
+    pinRefreshRate()
+    if let window {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(occlusionChanged), name: NSWindow.didChangeOcclusionStateNotification,
+        object: window)
+      occlusionChanged()
+    }
+    if window != nil, keyMonitor == nil {
       keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
         [weak self] event in
         guard let self else { return event }
         return self.handleKey(event)
       }
+    } else if window == nil, let monitor = keyMonitor {
+      NSEvent.removeMonitor(monitor)
+      keyMonitor = nil
     }
-    NotificationCenter.default.addObserver(
-      self, selector: #selector(windowResignedKey), name: NSWindow.didResignKeyNotification,
-      object: window)
   }
 
-  @objc private func windowResignedKey() {
-    client?.releaseAll()
-    setPointerLock(false)
+  private func pinRefreshRate() {
+    refreshPin?.invalidate()
+    refreshPin = nil
+    guard let window else { return }
+    let maxFPS = Float(window.screen?.maximumFramesPerSecond ?? 60)
+    let link = displayLink(target: self, selector: #selector(refreshTick))
+    link.preferredFrameRateRange = CAFrameRateRange(
+      minimum: maxFPS, maximum: maxFPS, preferred: maxFPS)
+    link.add(to: .main, forMode: .common)
+    refreshPin = link
   }
 
-  func showStatus(_ text: String) {
-    overlay.stringValue = text
+  @objc private func refreshTick(_ link: CADisplayLink) {}
+
+  @objc private func occlusionChanged() {
+    // CONTINUUM_DEBUG_RENDER_HIDDEN keeps drawing off-screen (for screenshots).
+    let always = ProcessInfo.processInfo.environment["CONTINUUM_DEBUG_RENDER_HIDDEN"] != nil
+    renderer?.setVisible(always || (window?.occlusionState.contains(.visible) ?? false))
   }
 
   // MARK: keyboard
@@ -94,29 +127,19 @@ final class StreamView: NSView {
   /// the key-up of ⌘ combos, which views never receive).
   private func handleKey(_ event: NSEvent) -> NSEvent? {
     guard event.window === window, window?.isKeyWindow == true else { return event }
+    // Let text fields in popovers etc. work normally.
+    if let responder = window?.firstResponder, responder !== self, responder is NSText {
+      return event
+    }
 
     let hot: NSEvent.ModifierFlags = [.control, .option, .command]
     if event.type == .keyDown,
       event.modifierFlags.intersection(.deviceIndependentFlagsMask).isSuperset(of: hot)
     {
-      switch event.keyCode {
-      case 0x0C:  // Q
-        NSApp.terminate(nil)
-        return nil
-      case 0x03:  // F
-        window?.toggleFullScreen(nil)
-        return nil
-      case 0x25:  // L
-        setPointerLock(!pointerLocked)
-        return nil
-      case 0x01:  // S
-        overlay.isHidden.toggle()
-        return nil
-      default: break
-      }
+      if handleHotkey(event.keyCode) { return nil }
     }
 
-    guard let client else { return nil }
+    guard let client, model?.phase == .streaming else { return nil }
     switch event.type {
     case .keyDown:
       // The host compositor generates auto-repeat itself.
@@ -143,6 +166,27 @@ final class StreamView: NSView {
     return nil
   }
 
+  private func handleHotkey(_ keyCode: UInt16) -> Bool {
+    guard let model else { return false }
+    let digits: [UInt16: Int] = [
+      0x12: 0, 0x13: 1, 0x14: 2, 0x15: 3, 0x17: 4, 0x16: 5, 0x1A: 6, 0x1C: 7, 0x19: 8,
+    ]
+    if let index = digits[keyCode] {
+      model.selectDisplay(index: index)
+      return true
+    }
+    switch keyCode {
+    case 0x0C: NSApp.terminate(nil)  // Q
+    case 0x03: model.toggleFullScreen()  // F
+    case 0x25: setPointerLock(!pointerLocked)  // L
+    case 0x01: model.showStats.toggle()  // S
+    case 0x2E: model.toggleHUD()  // M
+    case 0x02: model.disconnect()  // D
+    default: return false
+    }
+    return true
+  }
+
   // MARK: pointer
 
   override func updateTrackingAreas() {
@@ -156,25 +200,87 @@ final class StreamView: NSView {
     tracking = area
   }
 
-  // The host cursor is embedded in the video; hide ours to avoid two cursors.
-  override func mouseEntered(with event: NSEvent) { setCursorHidden(true) }
-  override func mouseExited(with event: NSEvent) { if !pointerLocked { setCursorHidden(false) } }
-
-  private func setCursorHidden(_ hidden: Bool) {
-    guard hidden != cursorHidden else { return }
-    cursorHidden = hidden
-    if hidden { NSCursor.hide() } else { NSCursor.unhide() }
+  override func mouseEntered(with event: NSEvent) {
+    pointerInside = true
+    updateCursor()
   }
 
-  private func setPointerLock(_ locked: Bool) {
+  override func mouseExited(with event: NSEvent) {
+    pointerInside = false
+    updateCursor()
+  }
+
+  /// Cursor over the stream:
+  /// - host sends cursor metadata → show its shape as our own cursor (moves
+  ///   with the local pointer, no round trip), hidden when the host hides it;
+  /// - otherwise the cursor is baked into the video → hide ours.
+  /// The HUD always gets a normal arrow.
+  private func updateCursor() {
+    let streaming = model?.phase == .streaming
+    let local = remoteImage != nil && remoteVisible
+    let hide = pointerLocked || (pointerInside && !hudVisible && streaming && !local)
+    if hide != cursorHidden {
+      cursorHidden = hide
+      if hide { NSCursor.hide() } else { NSCursor.unhide() }
+    }
+    window?.invalidateCursorRects(for: self)
+  }
+
+  override func resetCursorRects() {
+    if let c = scaledRemoteCursor(), remoteVisible, !hudVisible, !pointerLocked {
+      addCursorRect(visibleRect, cursor: c)
+    }
+  }
+
+  func setRemoteCursor(_ image: CGImage, hotspot: CGPoint) {
+    remoteImage = (image, hotspot)
+    remoteCursor = nil  // rebuilt at the right scale on demand
+    updateCursor()
+  }
+
+  func setRemoteCursorVisible(_ visible: Bool) {
+    guard visible != remoteVisible else { return }
+    remoteVisible = visible
+    updateCursor()
+  }
+
+  /// The host cursor at the size the remote screen is drawn (host pixels →
+  /// our points), rebuilt when the window or video size changes.
+  private func scaledRemoteCursor() -> NSCursor? {
+    guard let (image, hot) = remoteImage, let renderer else { return nil }
+    let video = renderer.videoSize
+    guard video.width > 0 else { return nil }
+    let px = MetalRenderer.fitRect(
+      video: video, in: CGSize(width: bounds.width * backingScale, height: bounds.height * backingScale))
+    let scale = px.width / video.width / backingScale  // points per host pixel
+    if let c = remoteCursor, abs(scale - remoteCursorScale) < 0.001 { return c }
+    let size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+    let ns = NSImage(cgImage: image, size: size)
+    let c = NSCursor(image: ns, hotSpot: NSPoint(x: hot.x * scale, y: hot.y * scale))
+    remoteCursor = c
+    remoteCursorScale = scale
+    return c
+  }
+
+  func setPointerLock(_ locked: Bool) {
     guard locked != pointerLocked else { return }
     pointerLocked = locked
     CGAssociateMouseAndMouseCursorPosition(locked ? 0 : 1)
-    setCursorHidden(locked)
+    updateCursor()
+    model?.pointerLockChanged(locked)
+  }
+
+  private func distanceFromTop(_ event: NSEvent) -> CGFloat {
+    bounds.height - convert(event.locationInWindow, from: nil).y
+  }
+
+  /// True while the pointer is over the HUD area (input stays local).
+  private func overHUD(_ event: NSEvent) -> Bool {
+    hudVisible && distanceFromTop(event) <= hudZone
   }
 
   private func sendMotion(_ event: NSEvent) {
-    guard let client, let renderer else { return }
+    guard let client, let renderer, model?.phase == .streaming else { return }
     if pointerLocked {
       client.moveRel(Float(event.deltaX), Float(event.deltaY))
       return
@@ -193,18 +299,33 @@ final class StreamView: NSView {
     client.moveAbs(x, y)
   }
 
-  override func mouseMoved(with event: NSEvent) { sendMotion(event) }
+  override func mouseMoved(with event: NSEvent) {
+    if !pointerLocked, let model, model.phase == .streaming {
+      let top = distanceFromTop(event)
+      if top <= 2 {
+        model.revealHUD()
+      } else if model.hudVisible && top > hudZone + 24 {
+        model.scheduleHideHUD()
+      }
+    }
+    if !overHUD(event) { sendMotion(event) }
+  }
+
   override func mouseDragged(with event: NSEvent) { sendMotion(event) }
   override func rightMouseDragged(with event: NSEvent) { sendMotion(event) }
   override func otherMouseDragged(with event: NSEvent) { sendMotion(event) }
 
   override func mouseDown(with event: NSEvent) {
     window?.makeFirstResponder(self)
+    guard !overHUD(event) else { return }
     sendMotion(event)
     client?.button(1, down: true)
   }
   override func mouseUp(with event: NSEvent) { client?.button(1, down: false) }
-  override func rightMouseDown(with event: NSEvent) { client?.button(2, down: true) }
+  override func rightMouseDown(with event: NSEvent) {
+    guard !overHUD(event) else { return }
+    client?.button(2, down: true)
+  }
   override func rightMouseUp(with event: NSEvent) { client?.button(2, down: false) }
 
   private func otherButton(_ event: NSEvent) -> UInt8? {

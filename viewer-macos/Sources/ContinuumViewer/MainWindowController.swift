@@ -1,0 +1,202 @@
+import AppKit
+import Combine
+import SwiftUI
+
+/// One window, two faces: the home screen, and the edge-to-edge stream with
+/// floating SwiftUI overlays. There's no visible title bar in either; while
+/// streaming the title bar is removed from hit-testing entirely so the top
+/// edge belongs to the remote desktop.
+@MainActor
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+  let model: AppModel
+  private(set) var streamView: StreamView?
+  private var homeFrame: NSRect?
+  private var subscriptions = Set<AnyCancellable>()
+
+  init(model: AppModel) {
+    self.model = model
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.titlebarSeparatorStyle = .none
+    window.title = "Continuum"
+    window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1)
+    window.collectionBehavior.insert(.fullScreenPrimary)
+    window.minSize = NSSize(width: 480, height: 360)
+    window.center()
+    window.setFrameAutosaveName("ContinuumMain")
+    super.init(window: window)
+    window.delegate = self
+    model.window = self
+    showHome()
+
+    model.$hudVisible
+      .removeDuplicates()
+      .sink { [weak self] visible in self?.hudVisibilityChanged(visible) }
+      .store(in: &subscriptions)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+  // MARK: content
+
+  private func showHome() {
+    guard let window else { return }
+    window.contentView = NSHostingView(rootView: HomeView().environmentObject(model))
+    window.isMovableByWindowBackground = true
+    setTitlebarHidden(false)
+    window.contentResizeIncrements = NSSize(width: 1, height: 1)
+    if let frame = homeFrame {
+      window.setFrame(frame, display: true, animate: true)
+    }
+  }
+
+  /// Swap in the stream view; returns its renderer.
+  func beginStream() -> MetalRenderer? {
+    guard let window else { return nil }
+    if homeFrame == nil || model.phase == .connecting {
+      homeFrame = window.frame
+    }
+    let container = StreamContainer(model: model)
+    window.contentView = container
+    window.isMovableByWindowBackground = false
+    window.makeFirstResponder(container.streamView)
+    streamView = container.streamView
+    setTitlebarHidden(true)
+    return container.streamView.renderer
+  }
+
+  func endStream() {
+    streamView?.setPointerLock(false)
+    streamView = nil
+    if window?.styleMask.contains(.fullScreen) == true {
+      window?.toggleFullScreen(nil)
+    }
+    showHome()
+  }
+
+  /// Resize the window to the remote display's aspect ratio, as large as fits.
+  func fitToVideo(_ size: CGSize) {
+    guard let window, size.width > 0, size.height > 0,
+      !window.styleMask.contains(.fullScreen),
+      let screen = window.screen ?? NSScreen.main
+    else { return }
+    let visible = screen.visibleFrame
+    let maxW = visible.width * 0.88
+    let maxH = visible.height * 0.88
+    let scale = min(maxW / size.width, maxH / size.height, 1)
+    var content = NSSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+    // Prefer a 1:1 pixel mapping on Retina when the remote display fits.
+    let native = NSSize(
+      width: size.width / screen.backingScaleFactor, height: size.height / screen.backingScaleFactor)
+    if native.width <= maxW, native.height <= maxH, native.width >= 640 {
+      content = native
+    }
+    window.contentAspectRatio = size
+    let current = window.frame
+    var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: content))
+    frame.origin = NSPoint(x: current.midX - frame.width / 2, y: current.midY - frame.height / 2)
+    frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
+    frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
+    window.setFrame(frame, display: true, animate: true)
+  }
+
+  // MARK: chrome
+
+  /// Hiding the title bar container (not just making it transparent) stops
+  /// it from eating clicks along the top of the stream.
+  private func setTitlebarHidden(_ hidden: Bool) {
+    guard let window else { return }
+    for b in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+      window.standardWindowButton(b)?.isHidden = hidden
+    }
+    window.standardWindowButton(.closeButton)?.superview?.superview?.isHidden = hidden
+  }
+
+  private func hudVisibilityChanged(_ visible: Bool) {
+    guard model.phase != .home else { return }
+    setTitlebarHidden(!visible)
+    streamView?.hudVisible = visible
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    model.disconnect()
+    NSApp.terminate(nil)
+  }
+
+  func windowDidResignKey(_ notification: Notification) {
+    if model.phase == .streaming {
+      model.client?.releaseAll()
+      streamView?.setPointerLock(false)
+    }
+  }
+}
+
+/// Stream view plus its overlays. Overlays are separate, content-sized hosting
+/// views so everywhere else mouse input goes straight to the stream.
+final class StreamContainer: NSView {
+  let streamView = StreamView(frame: .zero)
+  private var subscriptions = Set<AnyCancellable>()
+
+  init(model: AppModel) {
+    super.init(frame: .zero)
+    wantsLayer = true
+    layer?.backgroundColor = NSColor.black.cgColor
+    streamView.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(streamView)
+
+    let hud = NSHostingView(rootView: StreamHUD().environmentObject(model))
+    let stats = PassthroughHostingView(rootView: StatsPanel().environmentObject(model))
+    let status = NSHostingView(rootView: StreamStatus().environmentObject(model))
+    let hint = PassthroughHostingView(rootView: StreamHint().environmentObject(model))
+    for v in [hint, hud, stats, status] as [NSView] {
+      v.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(v)
+    }
+    NSLayoutConstraint.activate([
+      streamView.leadingAnchor.constraint(equalTo: leadingAnchor),
+      streamView.trailingAnchor.constraint(equalTo: trailingAnchor),
+      streamView.topAnchor.constraint(equalTo: topAnchor),
+      streamView.bottomAnchor.constraint(equalTo: bottomAnchor),
+      hud.centerXAnchor.constraint(equalTo: centerXAnchor),
+      hud.topAnchor.constraint(equalTo: topAnchor),
+      stats.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      stats.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+      status.centerXAnchor.constraint(equalTo: centerXAnchor),
+      status.centerYAnchor.constraint(equalTo: centerYAnchor),
+      hint.centerXAnchor.constraint(equalTo: centerXAnchor),
+      hint.topAnchor.constraint(equalTo: topAnchor, constant: 18),
+    ])
+
+    streamView.model = model
+
+    // Overlays are removed from compositing entirely when they have nothing
+    // to show, leaving the Metal layer alone on screen (lets macOS present it
+    // without an extra composition pass, notably in full screen).
+    func bind(_ view: NSView, _ publisher: AnyPublisher<Bool, Never>, hideDelay: TimeInterval) {
+      publisher.removeDuplicates().sink { [weak view] show in
+        guard let view else { return }
+        if show {
+          view.isHidden = false
+        } else {
+          DispatchQueue.main.asyncAfter(deadline: .now() + hideDelay) { view.isHidden = true }
+        }
+      }.store(in: &subscriptions)
+    }
+    let streaming = model.$phase.map { $0 == .streaming }
+    bind(hud, model.$hudVisible.combineLatest(streaming).map { $0 && $1 }.eraseToAnyPublisher(), hideDelay: 0.35)
+    bind(stats, model.$showStats.combineLatest(streaming).map { $0 && $1 }.eraseToAnyPublisher(), hideDelay: 0)
+    bind(hint, model.$showHint.eraseToAnyPublisher(), hideDelay: 0.4)
+    bind(status, model.$phase.map { $0 == .connecting }.eraseToAnyPublisher(), hideDelay: 0)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+}
+
+/// Hosting view that never takes mouse events (informational overlays).
+final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}

@@ -26,6 +26,8 @@ typedef struct {
   uint8_t codec;
   bool keyframe;
   bool recovered;            // FEC reconstructed missing shards
+  bool refresh;              // self-healing stream (intra refresh): keep
+                             // decoding after a loss, damage heals by itself
   uint32_t frame_id;
   // Raw parameter-set NAL units (H.264: SPS, PPS; HEVC: VPS, SPS, PPS). Empty
   // on non-keyframes.
@@ -47,12 +49,41 @@ typedef struct {
   uint16_t fps;
 } CnStreamConfig;
 
+// One of the host's displays, in host desktop coordinates.
+typedef struct {
+  uint32_t id;
+  int32_t x;
+  int32_t y;
+  uint32_t width;
+  uint32_t height;
+  const char *name; // UTF-8; valid only during the callback
+} CnDisplay;
+
+typedef struct {
+  uint32_t serial;
+  uint16_t width;
+  uint16_t height;
+  uint16_t hot_x;
+  uint16_t hot_y;
+  const uint8_t *bgra; // premultiplied BGRA, top-down, width*4 bytes per row
+  size_t len;
+} CnCursorShape;
+
 typedef struct {
   void *ctx;
   void (*on_state)(void *ctx, int32_t state, const char *message);
   void (*on_config)(void *ctx, const CnStreamConfig *config);
   // Pointers inside `frame` are only valid during the call.
   void (*on_frame)(void *ctx, const CnFrame *frame);
+  // The host's displays and the one being streamed. Sent on connect and after
+  // every switch.
+  void (*on_displays)(void *ctx, const CnDisplay *displays, size_t count, uint32_t active);
+  // Host cursor drawn locally (the host captures without it). Shapes arrive
+  // only on change; `bgra` is valid only during the call.
+  void (*on_cursor_shape)(void *ctx, const CnCursorShape *shape);
+  // `visible` false = host hid the cursor or it's on another display. x/y are
+  // normalized to the streamed display.
+  void (*on_cursor_state)(void *ctx, uint32_t serial, bool visible, float x, float y);
 } CnCallbacks;
 
 typedef struct {
@@ -79,6 +110,8 @@ void cn_send_motion_rel(const CnClient *client, float dx, float dy);
 void cn_send_scroll(const CnClient *client, float dx, float dy, bool precise);
 void cn_release_all(const CnClient *client);
 void cn_request_keyframe(const CnClient *client);
+// Switch the streamed display (id from on_displays).
+void cn_select_display(const CnClient *client, uint32_t id);
 void cn_report_decode_time(const CnClient *client, uint64_t micros);
 void cn_get_stats(const CnClient *client, CnStats *out);
 uint64_t cn_now_us(void);

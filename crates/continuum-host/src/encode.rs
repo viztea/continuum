@@ -18,7 +18,15 @@ pub struct EncoderConfig {
   pub encoder: Option<String>,
   pub fps: u32,
   pub bitrate: u64,
-  pub vaapi_device: Option<String>
+  pub vaapi_device: Option<String>,
+  /// Recover from loss with periodic intra refresh (a wave every this many
+  /// frames) instead of keyframes, where the encoder supports it.
+  pub refresh_period: Option<u32>
+}
+
+/// Encoders whose FFmpeg wrappers implement periodic intra refresh.
+fn supports_intra_refresh(name: &str) -> bool {
+  name.ends_with("_nvenc") || name == "libx264" || name == "libx265"
 }
 
 /// First DRM render node driven by a VAAPI-capable kernel driver.
@@ -206,6 +214,10 @@ pub struct Encoder {
   hw: Option<HwFrames>,
   /// Frames arrive as hardware (CUDA) frames; no CPU conversion or upload.
   gpu_input: bool,
+  /// Identity of the hardware frames pool the encoder was opened with.
+  gpu_frames: usize,
+  /// Set when the stream heals by intra refresh (frames flagged REFRESH).
+  pub refresh_period: Option<u32>,
   pts: i64,
   packet: ff::Packet
 }
@@ -233,13 +245,13 @@ impl Encoder {
       match Self::open_named(name, cfg, width, height, layout, frame.gpu.as_ref()) {
         Ok(e) => {
           log::info!(
-            "encoder {name} {width}x{height}@{} {} Mbps{}",
+            "encoder {name} {width}x{height}@{} {} Mbps{}{}",
             cfg.fps,
             cfg.bitrate / 1_000_000,
-            if e.gpu_input {
-              " (zero-copy input)"
-            } else {
-              ""
+            if e.gpu_input { ", zero-copy input" } else { "" },
+            match e.refresh_period {
+              Some(p) => format!(", intra refresh every {p} frames"),
+              None => ", keyframe recovery".into()
             }
           );
           return Ok(e);
@@ -265,7 +277,11 @@ impl Encoder {
     let (enc_fmt, staging_fmt) = match family {
       // NVENC converts RGB→YUV on the GPU from the CUDA frame directly.
       Family::Nvenc if gpu.is_some() => (Pixel::CUDA, None),
-      Family::VideoToolbox if matches!(layout, PixelLayout::Bgra | PixelLayout::Bgrx) => {
+      // Only the HEVC VideoToolbox encoder takes BGRA directly.
+      Family::VideoToolbox
+        if name == "hevc_videotoolbox" &&
+          matches!(layout, PixelLayout::Bgra | PixelLayout::Bgrx) =>
+      {
         (Pixel::BGRA, None)
       }
       Family::Nvenc => (rgb, None),
@@ -284,7 +300,10 @@ impl Encoder {
     enc.set_frame_rate(Some(Rational::new(cfg.fps as i32, 1)));
     enc.set_bit_rate(cfg.bitrate as usize);
     enc.set_max_bit_rate(cfg.bitrate as usize);
-    enc.set_gop(cfg.fps * 3600);
+    let refresh_period = cfg.refresh_period.filter(|_| supports_intra_refresh(name));
+    // With intra refresh the "GOP" is the refresh period (the wrappers turn
+    // the real GOP infinite); otherwise effectively no periodic keyframes.
+    enc.set_gop(refresh_period.unwrap_or(cfg.fps * 3600));
     enc.set_max_b_frames(0);
     enc.set_colorspace(ff::color::Space::BT709);
     // VideoToolbox only takes RGB input as full range (and signals it in the
@@ -299,8 +318,9 @@ impl Encoder {
       let c = enc.as_mut_ptr();
       (*c).color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
       (*c).color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-      // ~2 frames of VBV: bounded per-frame size without starving IDRs.
-      (*c).rc_buffer_size = (cfg.bitrate / cfg.fps as u64 * 2) as i32;
+      // ~2 frames (at 60 fps) of VBV: bounded per-frame size without starving
+      // IDRs, even when the frame rate is high.
+      (*c).rc_buffer_size = (cfg.bitrate / cfg.fps.min(60) as u64 * 2) as i32;
     }
 
     let hw = if family == Family::Vaapi {
@@ -340,6 +360,9 @@ impl Encoder {
         opts.set("rc", "cbr");
         opts.set("forced-idr", "1");
         opts.set("rc-lookahead", "0");
+        if refresh_period.is_some() {
+          opts.set("intra-refresh", "1");
+        }
       }
       Family::Vaapi => {
         opts.set("async_depth", "1");
@@ -356,6 +379,13 @@ impl Encoder {
         );
         opts.set("tune", "zerolatency");
         opts.set("forced-idr", "1");
+        if let Some(p) = refresh_period {
+          match name {
+            "libx264" => opts.set("intra-refresh", "1"),
+            "libx265" => opts.set("x265-params", &format!("intra-refresh=1:keyint={p}")),
+            _ => {}
+          }
+        }
       }
     }
     let enc = enc.open_as_with(codec, opts)?;
@@ -379,6 +409,8 @@ impl Encoder {
       staging,
       hw,
       gpu_input: gpu.is_some(),
+      gpu_frames: gpu.map_or(0, frames_ctx_id),
+      refresh_period,
       pts: 0,
       packet: ff::Packet::empty()
     })
@@ -388,7 +420,10 @@ impl Encoder {
     f.width == self.width &&
       f.height == self.height &&
       f.layout == self.layout &&
-      f.gpu.is_some() == self.gpu_input
+      f.gpu.is_some() == self.gpu_input &&
+      f.gpu
+        .as_ref()
+        .is_none_or(|g| frames_ctx_id(g) == self.gpu_frames)
   }
 
   /// Encode one frame; `emit(data, is_keyframe)` is called for each packet
@@ -463,6 +498,14 @@ impl Encoder {
       }
     }
     Ok(())
+  }
+}
+
+/// Identity of a hardware frame's pool (its `AVHWFramesContext`).
+fn frames_ctx_id(f: &ff::frame::Video) -> usize {
+  unsafe {
+    let r = (*f.as_ptr()).hw_frames_ctx;
+    if r.is_null() { 0 } else { (*r).data as usize }
   }
 }
 

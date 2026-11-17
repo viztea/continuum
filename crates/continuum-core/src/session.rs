@@ -217,7 +217,7 @@ mod tests {
     let (mut v, mut h) = pair();
     let key = Control::Input(InputEvent::Key { usage: 4, down: true });
     let mut dg = Vec::new();
-    v.send_control(key, true, 0, &mut dg).unwrap();
+    v.send_control(key.clone(), true, 0, &mut dg).unwrap();
     // first transmission lost; retransmit after RTO
     let mut out = Vec::new();
     v.poll(1_000, &mut out).unwrap(); // only a ping

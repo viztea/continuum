@@ -26,6 +26,15 @@ enum SourceKind {
   Portal
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Recovery {
+  /// Periodic intra refresh: losses heal within one period without
+  /// keyframes (falls back to keyframes on encoders without support).
+  Refresh,
+  /// Freeze until a requested keyframe arrives.
+  Keyframe
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum CodecArg {
   H264,
@@ -51,7 +60,10 @@ struct Args {
   bind: SocketAddr,
   #[arg(long, value_enum, default_value_t = default_source())]
   source: SourceKind,
-  #[arg(long, value_enum, default_value_t = CodecArg::Hevc)]
+  /// H.264 is the default because it's the codec macOS can keep decoding
+  /// through packet loss (needed for intra-refresh recovery). HEVC compresses
+  /// better but recovers from loss with keyframes.
+  #[arg(long, value_enum, default_value_t = CodecArg::H264)]
   codec: CodecArg,
   /// FFmpeg encoder name (e.g. hevc_vaapi, hevc_nvenc, hevc_videotoolbox).
   /// Auto-selected when omitted.
@@ -61,7 +73,10 @@ struct Args {
   /// encode).
   #[arg(long)]
   vaapi_device: Option<String>,
-  #[arg(long, default_value_t = 60)]
+  /// Upper bound on encoded frames per second. Frames are encoded as soon as
+  /// the compositor delivers them, up to this rate. Set it at or above the
+  /// display refresh, or frames wait for a slot and latency goes up.
+  #[arg(long, default_value_t = 144)]
   fps: u32,
   #[arg(long, default_value_t = 40)]
   bitrate_mbps: u32,
@@ -90,6 +105,12 @@ struct Args {
   /// DMA-BUF → CUDA → NVENC path used on NVIDIA GPUs).
   #[arg(long)]
   no_zero_copy: bool,
+  /// How the stream recovers from packet loss.
+  #[arg(long, value_enum, default_value_t = Recovery::Refresh)]
+  recovery: Recovery,
+  /// Intra-refresh period in frames (one full wave of intra blocks).
+  #[arg(long, default_value_t = 30)]
+  refresh_period: u32,
   /// Name advertised on the LAN.
   #[arg(long)]
   name: Option<String>
@@ -111,6 +132,23 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
     return Err("width and height must be even and non-zero".into());
   }
   Ok((w, h))
+}
+
+/// Intra refresh only helps if the viewer's decoder conceals missing
+/// references. VideoToolbox does for H.264 but rejects every HEVC frame after
+/// a loss, so HEVC streams recover with keyframes instead.
+fn refresh_period(args: &Args) -> Option<u32> {
+  if args.recovery != Recovery::Refresh {
+    return None;
+  }
+  if !matches!(args.codec, CodecArg::H264) {
+    log::info!(
+      "intra-refresh recovery needs H.264 (macOS can't decode past a lost HEVC frame); using \
+       keyframe recovery"
+    );
+    return None;
+  }
+  Some(args.refresh_period.max(2))
 }
 
 pub fn config_dir() -> PathBuf {
@@ -154,7 +192,8 @@ fn main() -> Result<()> {
     encoder: args.encoder.clone(),
     fps: args.fps,
     bitrate,
-    vaapi_device: args.vaapi_device.clone()
+    vaapi_device: args.vaapi_device.clone(),
+    refresh_period: refresh_period(&args)
   };
   let server_cfg = server::ServerConfig {
     bind: args.bind,

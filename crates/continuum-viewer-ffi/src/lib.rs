@@ -11,13 +11,14 @@ use std::path::PathBuf;
 
 use client::{Client, Frame, Handler, State};
 use continuum_core::input::{InputEvent, MouseButton};
-use continuum_core::wire::StreamConfig;
+use continuum_core::wire::{DisplayList, StreamConfig};
 
 #[repr(C)]
 pub struct CnFrame {
   pub codec: u8,
   pub keyframe: bool,
   pub recovered: bool,
+  pub refresh: bool,
   pub frame_id: u32,
   pub param_sets: *const *const u8,
   pub param_set_sizes: *const usize,
@@ -38,12 +39,40 @@ pub struct CnStreamConfig {
 }
 
 #[repr(C)]
+pub struct CnDisplay {
+  pub id: u32,
+  pub x: i32,
+  pub y: i32,
+  pub width: u32,
+  pub height: u32,
+  /// UTF-8, NUL-terminated; valid only during the callback.
+  pub name: *const c_char
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CnCallbacks {
   pub ctx: *mut c_void,
   pub on_state: Option<extern "C" fn(ctx: *mut c_void, state: i32, message: *const c_char)>,
   pub on_config: Option<extern "C" fn(ctx: *mut c_void, config: *const CnStreamConfig)>,
-  pub on_frame: Option<extern "C" fn(ctx: *mut c_void, frame: *const CnFrame)>
+  pub on_frame: Option<extern "C" fn(ctx: *mut c_void, frame: *const CnFrame)>,
+  pub on_displays:
+    Option<extern "C" fn(ctx: *mut c_void, displays: *const CnDisplay, count: usize, active: u32)>,
+  pub on_cursor_shape: Option<extern "C" fn(ctx: *mut c_void, shape: *const CnCursorShape)>,
+  pub on_cursor_state:
+    Option<extern "C" fn(ctx: *mut c_void, serial: u32, visible: bool, x: f32, y: f32)>
+}
+
+#[repr(C)]
+pub struct CnCursorShape {
+  pub serial: u32,
+  pub width: u16,
+  pub height: u16,
+  pub hot_x: u16,
+  pub hot_y: u16,
+  /// Premultiplied BGRA, top-down, `width * 4` bytes per row.
+  pub bgra: *const u8,
+  pub len: usize
 }
 
 #[repr(C)]
@@ -89,6 +118,53 @@ impl Handler for FfiHandler {
     }
   }
 
+  fn displays(&mut self, list: &DisplayList) {
+    let Some(cb) = self.cbs.on_displays else {
+      return;
+    };
+    let names: Vec<CString> = list
+      .displays
+      .iter()
+      .map(|d| CString::new(d.name.replace('\0', " ")).unwrap_or_default())
+      .collect();
+    let items: Vec<CnDisplay> = list
+      .displays
+      .iter()
+      .zip(&names)
+      .map(|(d, n)| CnDisplay {
+        id: d.id,
+        x: d.x,
+        y: d.y,
+        width: d.width,
+        height: d.height,
+        name: n.as_ptr()
+      })
+      .collect();
+    cb(self.cbs.ctx, items.as_ptr(), items.len(), list.active);
+  }
+
+  fn cursor_shape(&mut self, s: &client::CursorShape) {
+    let Some(cb) = self.cbs.on_cursor_shape else {
+      return;
+    };
+    let shape = CnCursorShape {
+      serial: s.serial,
+      width: s.width,
+      height: s.height,
+      hot_x: s.hot_x,
+      hot_y: s.hot_y,
+      bgra: s.bgra.as_ptr(),
+      len: s.bgra.len()
+    };
+    cb(self.cbs.ctx, &shape);
+  }
+
+  fn cursor_state(&mut self, s: continuum_core::wire::CursorState) {
+    if let Some(cb) = self.cbs.on_cursor_state {
+      cb(self.cbs.ctx, s.serial, s.visible, s.x, s.y);
+    }
+  }
+
   fn frame(&mut self, f: &Frame<'_>) {
     let Some(cb) = self.cbs.on_frame else { return };
     self.ptrs.clear();
@@ -101,6 +177,7 @@ impl Handler for FfiHandler {
       codec: f.codec as u8,
       keyframe: f.keyframe,
       recovered: f.recovered,
+      refresh: f.refresh,
       frame_id: f.frame_id,
       param_sets: self.ptrs.as_ptr(),
       param_set_sizes: self.sizes.as_ptr(),
@@ -221,6 +298,12 @@ pub extern "C" fn cn_send_scroll(client: *const CnClient, dx: f32, dy: f32, prec
 #[unsafe(no_mangle)]
 pub extern "C" fn cn_release_all(client: *const CnClient) {
   with(client, |c| c.send_input(InputEvent::ReleaseAll));
+}
+
+/// Switch the streamed display to `id` (from `on_displays`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_select_display(client: *const CnClient, id: u32) {
+  with(client, |c| c.select_display(id));
 }
 
 #[unsafe(no_mangle)]
