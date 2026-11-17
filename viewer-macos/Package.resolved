@@ -1,0 +1,15 @@
+{
+  "originHash" : "1174001f4ffe5ef23f5be8cad50fbed25f5845bbdcaac352ca9da2dc29143625",
+  "pins" : [
+    {
+      "identity" : "settingskit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Aeastr/SettingsKit.git",
+      "state" : {
+        "revision" : "5a8f3d06c70f10c0fc5adecee87681142341d0b5",
+        "version" : "3.1.0"
+      }
+    }
+  ],
+  "version" : 3
+}

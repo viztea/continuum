@@ -3,15 +3,19 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private let model = AppModel()
-  private var windowController: MainWindowController?
+  private var home: HomeWindowController?
   private lazy var streamMenu = StreamMenu(model: model)
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     installMenu()
-    let wc = MainWindowController(model: model)
-    windowController = wc
-    wc.showWindow(nil)
-    NSApp.activate()
+    let home = HomeWindowController(model: model)
+    self.home = home
+    model.showMainWindow = { [weak home] in home?.show() }
+    home.show()
+    // CONTINUUM_OPEN_SETTINGS (testing): open Settings at launch.
+    if ProcessInfo.processInfo.environment["CONTINUUM_OPEN_SETTINGS"] != nil {
+      SettingsWindowController.shared.show()
+    }
 
     // `Continuum host[:port]` connects straight away.
     if let address = CommandLine.arguments.dropFirst().first(where: { !$0.hasPrefix("-") }) {
@@ -20,6 +24,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+  /// Clicking the Dock icon with no window open brings the main window back.
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+    if !hasVisibleWindows { home?.show() }
+    return true
+  }
 
   func applicationWillTerminate(_ notification: Notification) {
     model.disconnect()

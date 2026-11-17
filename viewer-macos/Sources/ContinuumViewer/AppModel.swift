@@ -43,6 +43,8 @@ final class AppModel: ObservableObject {
   @Published private(set) var pointerLocked = false
   @Published private(set) var recents: [RecentHost] = []
   @Published var showHint = false
+  /// The main window's "Connect to address" sheet is open.
+  @Published var askAddress = false
   /// Display picker popover is open: keep the HUD (its anchor) up.
   @Published var displayPickerOpen = false
   /// Clipboard sync on (remembered; defaults on).
@@ -54,7 +56,10 @@ final class AppModel: ObservableObject {
   private let pinHUD = ProcessInfo.processInfo.environment["CONTINUUM_DEBUG_HUD"] != nil
 
   let discovery = Discovery()
-  weak var window: MainWindowController?
+  /// The stream's window while connecting or streaming.
+  private(set) var streamWindow: StreamWindowController?
+  /// Brings the main window forward (set by the app delegate).
+  var showMainWindow: (() -> Void)?
   private(set) var client: StreamClient?
   private var generation = 0
   private var statsTimer: Timer?
@@ -97,7 +102,9 @@ final class AppModel: ObservableObject {
     generation += 1
     let gen = generation
 
-    guard let renderer = window?.beginStream() else {
+    let streamWindow = StreamWindowController(model: self, title: hostName)
+    self.streamWindow = streamWindow
+    guard let renderer = streamWindow.beginStream() else {
       fail("Metal is unavailable on this Mac.")
       return
     }
@@ -130,10 +137,10 @@ final class AppModel: ObservableObject {
     }
     client.onCursorShape = { [weak self] image, hot in
       NSLog("continuum: host cursor %dx%d hotspot %.0f,%.0f", image.width, image.height, hot.x, hot.y)
-      self?.window?.streamView?.setRemoteCursor(image, hotspot: hot)
+      self?.streamWindow?.streamView?.setRemoteCursor(image, hotspot: hot)
     }
     client.onCursorVisible = { [weak self] visible in
-      self?.window?.streamView?.setRemoteCursorVisible(visible)
+      self?.streamWindow?.streamView?.setRemoteCursorVisible(visible)
     }
     let sync = ClipboardSync { [weak client] kind, data in client?.sendClipboard(kind: kind, data) }
     clipboard = sync
@@ -142,7 +149,7 @@ final class AppModel: ObservableObject {
       sync?.apply(kind: kind, data: data)
     }
     self.client = client
-    window?.streamView?.client = client
+    streamWindow?.streamView?.client = client
     guard client.start() else {
       fail("Couldn't resolve \(dial).")
       return
@@ -177,7 +184,7 @@ final class AppModel: ObservableObject {
       showHint = true
       DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.showHint = false }
       startStats()
-      window?.reportViewerSize(immediately: true)
+      streamWindow?.reportViewerSize(immediately: true)
       client?.setAudio(enabled: !audioMuted)
       client?.setClipboardSync(clipboardSync)
       if clipboardSync { clipboard?.start() }
@@ -212,7 +219,10 @@ final class AppModel: ObservableObject {
     showHint = false
     displays = []
     phase = .home
-    window?.endStream()
+    let ending = streamWindow
+    streamWindow = nil
+    ending?.endStream()
+    showMainWindow?()
   }
 
   // MARK: displays
@@ -231,9 +241,9 @@ final class AppModel: ObservableObject {
   private func layoutForActiveDisplay(fit: Bool) {
     guard let d = activeDisplayInfo else { return }
     if d.isVirtual {
-      window?.followWindowSize()
+      streamWindow?.followWindowSize()
     } else if fit, d.width > 0 {
-      window?.fitToVideo(CGSize(width: Int(d.width), height: Int(d.height)))
+      streamWindow?.fitToVideo(CGSize(width: Int(d.width), height: Int(d.height)))
     }
   }
 
@@ -275,7 +285,7 @@ final class AppModel: ObservableObject {
   }
 
   func togglePointerLock() {
-    window?.streamView?.setPointerLock(!pointerLocked)
+    streamWindow?.streamView?.setPointerLock(!pointerLocked)
   }
 
   func pointerLockChanged(_ locked: Bool) {
@@ -317,7 +327,7 @@ final class AppModel: ObservableObject {
   }
 
   func toggleFullScreen() {
-    window?.toggleFullScreen()
+    streamWindow?.toggleFullScreen()
   }
 
   // MARK: stats

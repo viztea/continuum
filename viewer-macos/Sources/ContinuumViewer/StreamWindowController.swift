@@ -2,15 +2,14 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// One window, two faces: the home screen, and the edge-to-edge stream with
-/// floating SwiftUI overlays. There's no visible title bar in either; while
-/// streaming the title bar is removed from hit-testing entirely so the top
-/// edge belongs to the remote desktop.
+/// The stream's own window, one per connection: the remote desktop edge to
+/// edge with floating SwiftUI overlays. The title bar is removed from
+/// hit-testing while streaming so the top edge belongs to the remote desktop.
+/// Closing it disconnects; the main window stays.
 @MainActor
-final class MainWindowController: NSWindowController, NSWindowDelegate {
+final class StreamWindowController: NSWindowController, NSWindowDelegate {
   let model: AppModel
   private(set) var streamView: StreamView?
-  private var homeFrame: NSRect?
   private var subscriptions = Set<AnyCancellable>()
   private var sizeReport: DispatchWorkItem?
   private var lastReported: (UInt32, UInt32, Float, UInt16)?
@@ -25,25 +24,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     edgeSaved != nil || window?.styleMask.contains(.fullScreen) == true
   }
 
-  init(model: AppModel) {
+  init(model: AppModel, title: String) {
     self.model = model
     let window = StreamWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
+      contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
     window.titlebarAppearsTransparent = true
     window.titleVisibility = .hidden
     window.titlebarSeparatorStyle = .none
-    window.title = "Continuum"
-    window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1)
+    window.title = title
+    window.backgroundColor = .black
     window.collectionBehavior.insert(.fullScreenPrimary)
-    window.minSize = NSSize(width: 480, height: 360)
+    window.minSize = NSSize(width: 480, height: 300)
+    window.isReleasedWhenClosed = false
     window.center()
-    window.setFrameAutosaveName("ContinuumMain")
     super.init(window: window)
     window.delegate = self
-    model.window = self
-    showHome()
 
     model.$hudVisible
       .removeDuplicates()
@@ -90,23 +87,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
   // MARK: content
 
-  private func showHome() {
-    guard let window else { return }
-    window.contentView = NSHostingView(rootView: HomeView().environmentObject(model))
-    window.isMovableByWindowBackground = true
-    setTitlebarHidden(false)
-    window.contentResizeIncrements = NSSize(width: 1, height: 1)
-    if let frame = homeFrame {
-      window.setFrame(frame, display: true, animate: true)
-    }
-  }
-
-  /// Swap in the stream view; returns its renderer.
+  /// Show the window with the stream view; returns its renderer.
   func beginStream() -> MetalRenderer? {
     guard let window else { return nil }
-    if homeFrame == nil || model.phase == .connecting {
-      homeFrame = window.frame
-    }
     lastReported = nil
     setStreamWindowSize()
     let container = StreamContainer(model: model)
@@ -119,6 +102,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
       NSApp.presentationOptions = Self.streamingFullScreen
     }
     container.streamView.renderer?.setFullScreen(isFullScreen)
+    showWindow(nil)
+    window.makeKeyAndOrderFront(nil)
     // CONTINUUM_FULLSCREEN (testing): go full screen once streaming starts.
     if ProcessInfo.processInfo.environment["CONTINUUM_FULLSCREEN"] != nil, !isFullScreen {
       DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -129,22 +114,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     return container.streamView.renderer
   }
 
+  /// The stream ended: remember the window size and close it.
   func endStream() {
     sizeReport?.cancel()
     if let window, !isFullScreen, let view = window.contentView {
       UserDefaults.standard.set(NSStringFromSize(view.bounds.size), forKey: Self.streamSizeKey)
     }
     streamView?.setPointerLock(false)
+    streamView?.renderer?.stop()
     streamView = nil
+    keyTap.stop()
     exitEdgeFullScreen()
+    closing = true
     if window?.styleMask.contains(.fullScreen) == true {
+      // Leave the full-screen Space first; closing from it can leave a
+      // black Space behind.
       window?.toggleFullScreen(nil)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.close() }
+    } else {
+      close()
     }
-    showHome()
   }
 
-  /// Start a stream at the last stream window size (or a large 16:10 one),
-  /// not the home screen's: with a virtual display the host adopts it.
+  /// Closing because the stream ended (not the user closing the window).
+  private var closing = false
+
+  /// Start a stream at the last stream window size (or a large 16:10 one):
+  /// with a virtual display the host adopts it.
   private func setStreamWindowSize() {
     guard let window, !isFullScreen, let screen = window.screen ?? NSScreen.main else { return }
     let visible = screen.visibleFrame
@@ -157,11 +153,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     size.width = min(size.width, visible.width)
     size.height = min(size.height, visible.height)
     window.contentResizeIncrements = NSSize(width: 1, height: 1)
-    let current = window.frame
     var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-    frame.origin = NSPoint(x: current.midX - frame.width / 2, y: current.midY - frame.height / 2)
-    frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
-    frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
+    frame.origin = NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
     window.setFrame(frame, display: true, animate: false)
   }
 
@@ -274,7 +267,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     window.level = saved.level
     window.setFrame(saved.frame, display: true)
     NSApp.presentationOptions = []
-    setTitlebarHidden(model.phase != .home && !model.hudVisible)
+    setTitlebarHidden(!model.hudVisible)
     if let streamView { window.makeFirstResponder(streamView) }
     reportViewerSize(immediately: true)
     fullScreenChanged()
@@ -293,7 +286,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
   }
 
   private func hudVisibilityChanged(_ visible: Bool) {
-    guard model.phase != .home else { return }
     setTitlebarHidden(!visible)
     streamView?.hudVisible = visible
   }
@@ -309,14 +301,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     _ window: NSWindow,
     willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions = []
   ) -> NSApplication.PresentationOptions {
-    guard model.phase != .home else { return proposedOptions }
-    return proposedOptions.subtracting([.autoHideMenuBar, .autoHideDock])
+    proposedOptions.subtracting([.autoHideMenuBar, .autoHideDock])
       .union(Self.streamingFullScreen)
   }
 
   func windowWillClose(_ notification: Notification) {
-    model.disconnect()
-    NSApp.terminate(nil)
+    // The user closed the stream window: disconnect (the main window stays).
+    if !closing { model.disconnect() }
   }
 
   /// Tap system shortcuts only while streaming in the focused window, and

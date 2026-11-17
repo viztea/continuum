@@ -13,7 +13,12 @@ CONTINUUM_RUST_PROFILE="$profile" swift build -c "$profile"
 app=Continuum.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
-cp ".build/$profile/ContinuumViewer" "$app/Contents/MacOS/Continuum"
+# SwiftPM records the deployment target as the SDK version (sdk 14.0), and
+# macOS then gives the app its pre-Liquid Glass look (flat sidebars, borderless
+# toolbars). Record the SDK it was really built with; it still runs on 14.
+sdk="$(xcrun --show-sdk-version)"
+xcrun vtool -set-build-version macos 14.0 "$sdk" -replace \
+  -output "$app/Contents/MacOS/Continuum" ".build/$profile/ContinuumViewer"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

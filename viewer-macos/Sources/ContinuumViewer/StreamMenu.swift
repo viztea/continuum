@@ -58,7 +58,7 @@ final class StreamMenu: NSObject, NSMenuDelegate {
     menu.addItem(item("Mute Audio", "a", #selector(toggleAudio), on: model.audioMuted))
     menu.addItem(item("Sync Clipboard", "c", #selector(toggleClipboard), on: model.clipboardSync))
     menu.addItem(item("Reset Host Zoom", "0", #selector(resetZoom)))
-    let fullScreen = model.window?.isFullScreen == true
+    let fullScreen = model.streamWindow?.isFullScreen == true
     menu.addItem(
       item(fullScreen ? "Exit Full Screen" : "Enter Full Screen", "f", #selector(toggleFullScreen)))
   }
