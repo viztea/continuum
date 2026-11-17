@@ -317,7 +317,7 @@ final class AppModel: ObservableObject {
   }
 
   func toggleFullScreen() {
-    window?.window?.toggleFullScreen(nil)
+    window?.toggleFullScreen()
   }
 
   // MARK: stats

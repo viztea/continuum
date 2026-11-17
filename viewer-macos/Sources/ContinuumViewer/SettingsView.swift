@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
   @AppStorage("presentSmooth") private var presentSmooth = false
+  @AppStorage("nativeFullScreen") private var nativeFullScreen = false
   @AppStorage("captureSystemShortcuts") private var captureSystemShortcuts = false
   @AppStorage("preferLAN") private var preferLAN = true
   @AppStorage("audioMuted") private var audioMuted = false
@@ -19,6 +20,8 @@ struct SettingsView: View {
       Section("Stream") {
         toggle("Smooth presentation", $presentSmooth,
           help: "Present frames in step with the display's refresh. Smoother motion, up to one refresh more latency.")
+        toggle("Use macOS full screen", $nativeFullScreen,
+          help: "Full screen in its own Space (swipe between Spaces), below the notch. Off: edge to edge, covering the menu bar and notch strip.")
         toggle("Send system shortcuts to the host", $captureSystemShortcuts,
           help: "⌘Tab, ⌘Space, Mission Control and similar go to the remote desktop while the stream window is focused. Needs Accessibility permission.")
         toggle("Prefer the local network", $preferLAN,

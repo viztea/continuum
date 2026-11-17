@@ -17,10 +17,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
   /// Settings → "Send system shortcuts to the host".
   private let keyTap = SystemKeyTap()
   private static let streamSizeKey = "streamContentSize"
+  /// Edge-to-edge full screen: the window state to restore.
+  private var edgeSaved: (frame: NSRect, style: NSWindow.StyleMask, level: NSWindow.Level)?
+
+  /// Either full-screen mode is on.
+  var isFullScreen: Bool {
+    edgeSaved != nil || window?.styleMask.contains(.fullScreen) == true
+  }
 
   init(model: AppModel) {
     self.model = model
-    let window = NSWindow(
+    let window = StreamWindow(
       contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
@@ -52,6 +59,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in self?.updateKeyTap() }
+      .store(in: &subscriptions)
+    // Edge-to-edge full screen floats over the menu bar only while we're the
+    // active app; other apps can come in front after ⌘Tab.
+    NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+      .sink { [weak self] _ in
+        guard let self, self.edgeSaved != nil else { return }
+        self.window?.level = .normal
+      }
+      .store(in: &subscriptions)
+    NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+      .sink { [weak self] _ in
+        guard let self, self.edgeSaved != nil else { return }
+        self.window?.level = .mainMenu + 1
+        NSApp.presentationOptions = [.hideDock, .hideMenuBar]
+      }
       .store(in: &subscriptions)
   }
 
@@ -92,11 +114,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
   func endStream() {
     sizeReport?.cancel()
-    if let window, !window.styleMask.contains(.fullScreen), let view = window.contentView {
+    if let window, !isFullScreen, let view = window.contentView {
       UserDefaults.standard.set(NSStringFromSize(view.bounds.size), forKey: Self.streamSizeKey)
     }
     streamView?.setPointerLock(false)
     streamView = nil
+    exitEdgeFullScreen()
     if window?.styleMask.contains(.fullScreen) == true {
       window?.toggleFullScreen(nil)
     }
@@ -106,9 +129,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
   /// Start a stream at the last stream window size (or a large 16:10 one),
   /// not the home screen's: with a virtual display the host adopts it.
   private func setStreamWindowSize() {
-    guard let window, !window.styleMask.contains(.fullScreen),
-      let screen = window.screen ?? NSScreen.main
-    else { return }
+    guard let window, !isFullScreen, let screen = window.screen ?? NSScreen.main else { return }
     let visible = screen.visibleFrame
     var size = UserDefaults.standard.string(forKey: Self.streamSizeKey).map(NSSizeFromString)
       ?? .zero
@@ -161,8 +182,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
   /// Resize the window to the remote display's aspect ratio, as large as fits.
   func fitToVideo(_ size: CGSize) {
-    guard let window, size.width > 0, size.height > 0,
-      !window.styleMask.contains(.fullScreen),
+    guard let window, size.width > 0, size.height > 0, !isFullScreen,
       let screen = window.screen ?? NSScreen.main
     else { return }
     let visible = screen.visibleFrame
@@ -183,6 +203,49 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
     frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
     window.setFrame(frame, display: true, animate: true)
+  }
+
+  // MARK: full screen
+
+  /// ⌃⌥⌘F / HUD / Stream menu. Edge-to-edge by default; Settings can pick
+  /// macOS full screen (its own Space, but the window stays below the notch,
+  /// leaving a black band on notched MacBooks).
+  func toggleFullScreen() {
+    if edgeSaved != nil {
+      exitEdgeFullScreen()
+    } else if window?.styleMask.contains(.fullScreen) == true
+      || UserDefaults.standard.bool(forKey: "nativeFullScreen")
+    {
+      window?.toggleFullScreen(nil)
+    } else {
+      enterEdgeFullScreen()
+    }
+  }
+
+  /// Cover the whole screen, the menu-bar / notch strip included: borderless,
+  /// sized to `screen.frame`, with the menu bar and Dock hidden.
+  private func enterEdgeFullScreen() {
+    guard let window, edgeSaved == nil, let screen = window.screen ?? NSScreen.main else { return }
+    edgeSaved = (window.frame, window.styleMask, window.level)
+    NSApp.presentationOptions = [.hideDock, .hideMenuBar]
+    window.styleMask = [.borderless]
+    window.level = .mainMenu + 1
+    window.setFrame(screen.frame, display: true)
+    window.makeKeyAndOrderFront(nil)
+    if let streamView { window.makeFirstResponder(streamView) }
+    reportViewerSize(immediately: true)
+  }
+
+  private func exitEdgeFullScreen() {
+    guard let window, let saved = edgeSaved else { return }
+    edgeSaved = nil
+    window.styleMask = saved.style
+    window.level = saved.level
+    window.setFrame(saved.frame, display: true)
+    NSApp.presentationOptions = []
+    setTitlebarHidden(model.phase != .home && !model.hudVisible)
+    if let streamView { window.makeFirstResponder(streamView) }
+    reportViewerSize(immediately: true)
   }
 
   // MARK: chrome
@@ -312,4 +375,11 @@ final class StreamContainer: NSView {
 /// Hosting view that never takes mouse events (informational overlays).
 final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// A borderless window (edge-to-edge full screen) can't become key or main
+/// by default, which would cut off keyboard input to the stream.
+final class StreamWindow: NSWindow {
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { true }
 }

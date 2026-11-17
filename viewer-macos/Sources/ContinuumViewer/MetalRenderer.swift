@@ -24,6 +24,8 @@ final class MetalRenderer {
   private let lock = NSLock()
   private var targetSize = CGSize(width: 1, height: 1)
   private var lastVideoSize = CGSize.zero
+  /// Last (video, drawable) pair logged, to note the fit mode on changes.
+  private var loggedFit: (CGSize, CGSize)?
   private var visible = true
 
   private let pendingCond = NSCondition()
@@ -125,7 +127,11 @@ final class MetalRenderer {
     layer.displaySyncEnabled = false
     layer.maximumDrawableCount = 3
     layer.isOpaque = true
-    layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
+    // Desktop pixels are sRGB-encoded; the shader's BT.709 matrix only
+    // undoes the encoder's RGB→YUV, so the values it produces are sRGB.
+    // Tagging them BT.709 applied the wrong transfer curve (measured: a
+    // 16…240 grey ramp came out 4…239, mid-greys up to 11 levels dark).
+    layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
     layer.backgroundColor = CGColor(gray: 0, alpha: 1)
 
     do {
@@ -164,8 +170,22 @@ final class MetalRenderer {
   }
 
   /// Aspect-fit rectangle of the video inside the drawable, in pixels.
+  /// Where the video goes in a drawable of `bounds` pixels: aspect-fit, but
+  /// 1:1 (centred on whole pixels, thin black border) when the video is only
+  /// slightly smaller. The virtual display rounds its width down to a
+  /// multiple of 8 for KScreen, and stretching those few pixels would
+  /// resample every edge and soften text. At 1:1 every pixel samples exactly
+  /// a texel centre, so the bilinear filter changes nothing.
   static func fitRect(video: CGSize, in bounds: CGSize) -> CGRect {
     guard video.width > 0, video.height > 0 else { return CGRect(origin: .zero, size: bounds) }
+    let slackW = bounds.width - video.width
+    let slackH = bounds.height - video.height
+    let allowance = { (b: CGFloat) in max(16, (b * 0.02).rounded()) }
+    if slackW >= 0, slackH >= 0, slackW <= allowance(bounds.width), slackH <= allowance(bounds.height) {
+      return CGRect(
+        x: (slackW / 2).rounded(.down), y: (slackH / 2).rounded(.down),
+        width: video.width, height: video.height)
+    }
     let scale = min(bounds.width / video.width, bounds.height / video.height)
     let w = (video.width * scale).rounded()
     let h = (video.height * scale).rounded()
@@ -280,6 +300,13 @@ final class MetalRenderer {
     pass.colorAttachments[0].storeAction = .store
     guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
     let fit = Self.fitRect(video: video, in: size)
+    if loggedFit.map({ $0 != (video, size) }) ?? true {
+      loggedFit = (video, size)
+      let oneToOne = fit.size == video
+      NSLog(
+        "continuum: drawing %.0fx%.0f %@ in %.0fx%.0f", video.width, video.height,
+        oneToOne ? "1:1" : "scaled", size.width, size.height)
+    }
     enc.setViewport(
       MTLViewport(
         originX: fit.origin.x, originY: fit.origin.y, width: fit.width, height: fit.height,
