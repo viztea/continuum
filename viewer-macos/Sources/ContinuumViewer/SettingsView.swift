@@ -130,6 +130,13 @@ struct ContinuumSettings: SettingsContainer {
 private struct SettingsLayout: View {
   let context: SettingsPresentationContext
 
+  /// The selected group as the host resolves it: content looked up in the
+  /// host's live registry. A sidebar row's own configuration carries content
+  /// captured where the row was built, which showed an empty page.
+  private func live(_ group: SettingsGroupConfiguration) -> SettingsGroupConfiguration {
+    context.nodes.first { $0.id == group.id }.flatMap { context.groupConfiguration(for: $0) } ?? group
+  }
+
   var body: some View {
     NavigationSplitView {
       List(selection: context.selectedGroup) {
@@ -139,7 +146,7 @@ private struct SettingsLayout: View {
       .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
     } detail: {
       NavigationStack(path: context.navigationPath) {
-        if let group = context.selectedGroup.wrappedValue {
+        if let group = context.selectedGroup.wrappedValue.map(live) {
           Form { group.content }
             .formStyle(.grouped)
             .navigationTitle(group.title)
@@ -165,6 +172,13 @@ private struct SettingsLayout: View {
       {
         context.selectedGroup.wrappedValue = first
       }
+      // CONTINUUM_SETTINGS_PAGE=<title> (testing): select a page through a
+      // bare configuration, as a sidebar row does.
+      if let page = ProcessInfo.processInfo.environment["CONTINUUM_SETTINGS_PAGE"],
+        let node = context.nodes.first(where: { $0.title == page })
+      {
+        context.selectedGroup.wrappedValue = node.asGroupConfiguration()
+      }
     }
   }
 }
@@ -179,6 +193,7 @@ final class SettingsWindowController {
       let host = NSHostingController(rootView: ContinuumSettings())
       host.sceneBridgingOptions = [.toolbars, .title]
       let w = NSWindow(contentViewController: host)
+      w.title = "Settings"
       w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
       // A real toolbar and a transparent title bar: the split view's
       // sidebar then floats as glass under unified chrome (without a toolbar
