@@ -116,10 +116,13 @@ impl VirtualDisplay for KwinVirtual {
 impl KwinVirtual {
   /// Connect to KWin and start the manager thread. `None` (with a log
   /// message) when not on KDE or not allowed to use the protocol.
+  /// `move_windows`: put the desktop's windows on the virtual display while
+  /// it's streamed, and back afterwards.
   pub fn start(
-    pw_tx: pw::channel::Sender<PwCmd>, registry: DisplayRegistry, slot: FrameSlot, fps: u32
+    pw_tx: pw::channel::Sender<PwCmd>, registry: DisplayRegistry, slot: FrameSlot, fps: u32,
+    move_windows: bool
   ) -> Option<Arc<KwinVirtual>> {
-    match Self::try_start(pw_tx, registry, slot, fps) {
+    match Self::try_start(pw_tx, registry, slot, fps, move_windows) {
       Ok(k) => Some(Arc::new(k)),
       Err(e) => {
         log::info!("virtual display unavailable: {e:#}");
@@ -129,7 +132,8 @@ impl KwinVirtual {
   }
 
   fn try_start(
-    pw_tx: pw::channel::Sender<PwCmd>, registry: DisplayRegistry, slot: FrameSlot, fps: u32
+    pw_tx: pw::channel::Sender<PwCmd>, registry: DisplayRegistry, slot: FrameSlot, fps: u32,
+    move_windows: bool
   ) -> Result<KwinVirtual> {
     let conn = Connection::connect_to_env().context("no Wayland session")?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
@@ -206,9 +210,15 @@ impl KwinVirtual {
       geometry: geometry.clone(),
       refresh_hz: fps.clamp(30, 240),
       kscreen: in_path("kscreen-doctor"),
+      move_windows,
+      windows_moved: false,
       current: None,
       generation: 0
     };
+    if move_windows {
+      // A host that died mid-stream may have left its script loaded.
+      unload_window_script();
+    }
     std::thread::Builder::new()
       .name("kwin".into())
       .spawn(move || {
@@ -447,6 +457,9 @@ struct Manager {
   refresh_hz: u32,
   /// `kscreen-doctor` is available to set refresh rate and scale.
   kscreen: bool,
+  /// Move windows onto the virtual display while streaming, and back.
+  move_windows: bool,
+  windows_moved: bool,
   current: Option<Stream>,
   generation: u64
 }
@@ -703,6 +716,10 @@ impl Manager {
         c.cleaned = true;
         remove_stale_modes(&name, (w, h), hz);
       }
+      // Once the output has its final size, bring the desktop onto it.
+      if self.move_windows && !self.windows_moved {
+        self.windows_moved = move_windows_to(&name);
+      }
       return;
     }
     if !kscreen || now < c.next_apply || c.apply_attempts >= 6 {
@@ -744,6 +761,11 @@ impl Manager {
   }
 
   fn close_current(&mut self) {
+    // Put windows back on their monitors before the output disappears
+    // (KWin would otherwise pile them onto one).
+    if std::mem::take(&mut self.windows_moved) {
+      restore_windows();
+    }
     if let Some(s) = self.current.take() {
       s.proxy.close();
     }
@@ -848,6 +870,135 @@ fn kscreen_doctor(args: &[String]) {
     ),
     Err(e) => log::warn!("running kscreen-doctor: {e}")
   }
+}
+
+// ---------------------------------------------------------------- windows
+
+const WINDOW_SCRIPT: &str = "continuum-move-windows";
+/// Global shortcut the script registers; invoking it puts windows back.
+const RESTORE_SHORTCUT: &str = "Continuum: restore windows";
+
+/// `busctl --user call ...`; stdout on success.
+fn busctl(args: &[&str]) -> Option<String> {
+  let out = std::process::Command::new("busctl")
+    .arg("--user")
+    .arg("call")
+    .args(args)
+    .output()
+    .ok()?;
+  if !out.status.success() {
+    log::warn!(
+      "busctl call {}: {}",
+      args.join(" "),
+      String::from_utf8_lossy(&out.stderr).trim()
+    );
+    return None;
+  }
+  Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// KWin script: remember each normal window's monitor, move it to `output`,
+/// and register a shortcut that moves the ones we moved back.
+fn window_script(output: &str) -> String {
+  let target = serde_json::to_string(output).unwrap_or_else(|_| "\"\"".into());
+  format!(
+    r#"const target = workspace.screens.find(o => o.name === {target});
+const orig = {{}};
+if (target) {{
+  for (const w of workspace.windowList()) {{
+    if (!w.normalWindow || w.skipTaskbar || w.output === target) continue;
+    orig[String(w.internalId)] = w.output.name;
+    workspace.sendClientToScreen(w, target);
+  }}
+}}
+registerShortcut({shortcut}, "Continuum: put windows back after streaming", "", function () {{
+  for (const w of workspace.windowList()) {{
+    const name = orig[String(w.internalId)];
+    if (!name) continue;
+    const out = workspace.screens.find(o => o.name === name);
+    if (out && w.output !== out) workspace.sendClientToScreen(w, out);
+  }}
+}});
+"#,
+    shortcut = serde_json::to_string(RESTORE_SHORTCUT).unwrap()
+  )
+}
+
+/// Move the desktop's windows onto `output` (the virtual display).
+fn move_windows_to(output: &str) -> bool {
+  let dir = std::env::var_os("XDG_RUNTIME_DIR")
+    .map(PathBuf::from)
+    .unwrap_or_else(std::env::temp_dir);
+  let path = dir.join(format!("{WINDOW_SCRIPT}.js"));
+  if let Err(e) = std::fs::write(&path, window_script(output)) {
+    log::warn!("writing {}: {e}", path.display());
+    return false;
+  }
+  unload_window_script();
+  let path = path.to_string_lossy();
+  let Some(reply) = busctl(&[
+    "org.kde.KWin",
+    "/Scripting",
+    "org.kde.kwin.Scripting",
+    "loadScript",
+    "ss",
+    &path,
+    WINDOW_SCRIPT
+  ]) else {
+    return false;
+  };
+  // "i <id>"
+  let Some(id) = reply
+    .split_whitespace()
+    .nth(1)
+    .and_then(|s| s.parse::<i32>().ok())
+    .filter(|&id| id >= 0)
+  else {
+    log::warn!("KWin didn't load the window script ({})", reply.trim());
+    return false;
+  };
+  let ok = busctl(&[
+    "org.kde.KWin",
+    &format!("/Scripting/Script{id}"),
+    "org.kde.kwin.Script",
+    "run"
+  ])
+  .is_some();
+  if ok {
+    log::info!("moved the desktop's windows to {output}");
+  }
+  ok
+}
+
+/// Put windows back where they were (and drop the script).
+fn restore_windows() {
+  busctl(&[
+    "org.kde.kglobalaccel",
+    "/component/kwin",
+    "org.kde.kglobalaccel.Component",
+    "invokeShortcut",
+    "s",
+    RESTORE_SHORTCUT
+  ]);
+  // The shortcut runs asynchronously inside KWin.
+  std::thread::sleep(Duration::from_millis(300));
+  unload_window_script();
+  log::info!("moved windows back to their monitors");
+}
+
+fn unload_window_script() {
+  let _ = std::process::Command::new("busctl")
+    .args([
+      "--user",
+      "call",
+      "org.kde.KWin",
+      "/Scripting",
+      "org.kde.kwin.Scripting",
+      "unloadScript",
+      "s",
+      WINDOW_SCRIPT
+    ])
+    .output();
 }
 
 /// The virtual display's list entry while no output exists.

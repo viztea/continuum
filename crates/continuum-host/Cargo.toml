@@ -29,6 +29,8 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 serde_json = "1"
+reis = "0.7"
+enumflags2 = "0.7"
 continuum-core = { workspace = true, features = ["opus"] }
 
 [target.'cfg(target_os = "linux")'.build-dependencies]

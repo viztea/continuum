@@ -2,7 +2,7 @@
 //! fingerprint in TXT so viewers can show/verify it before connecting.
 
 use anyhow::Result;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 
 pub const SERVICE_TYPE: &str = "_continuum._udp.local.";
 
@@ -23,6 +23,13 @@ fn hostname() -> Option<String> {
 
 pub fn advertise(name: &str, port: u16, fingerprint: &str) -> Result<ServiceDaemon> {
   let daemon = ServiceDaemon::new()?;
+  // Don't advertise VPN addresses (Tailscale, WireGuard, ...): a viewer on
+  // the same LAN would otherwise sometimes resolve the host to its VPN
+  // address and take the slower, jitterier path.
+  for name in vpn_interfaces() {
+    log::debug!("mDNS: not advertising on {name}");
+    let _ = daemon.disable_interface(IfKind::Name(name));
+  }
   let host = format!(
     "{}.local.",
     hostname().unwrap_or_else(|| "continuum".into())
@@ -32,4 +39,16 @@ pub fn advertise(name: &str, port: u16, fingerprint: &str) -> Result<ServiceDaem
   daemon.register(info)?;
   log::info!("advertising \"{name}\" as {SERVICE_TYPE} on port {port}");
   Ok(daemon)
+}
+
+/// Network interfaces that are VPN tunnels, by name.
+fn vpn_interfaces() -> Vec<String> {
+  const PREFIXES: [&str; 6] = ["tailscale", "wg", "tun", "zt", "utun", "ts"];
+  let Ok(dir) = std::fs::read_dir("/sys/class/net") else {
+    return Vec::new();
+  };
+  dir
+    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+    .filter(|n| PREFIXES.iter().any(|p| n.starts_with(p)))
+    .collect()
 }

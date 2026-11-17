@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::remote_desktop::{
-  Axis, DeviceType, KeyState, NotifyPointerAxisOptions, RemoteDesktop, SelectDevicesOptions,
-  StartOptions
+  Axis, ConnectToEISOptions, DeviceType, KeyState, NotifyPointerAxisOptions, RemoteDesktop,
+  SelectDevicesOptions, StartOptions
 };
 use ashpd::desktop::screencast::{
   CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType
@@ -41,6 +41,7 @@ use crate::capture::{
 };
 use crate::input::keymap::{button_to_evdev, hid_to_evdev};
 use crate::input::{Held, InputSink, WheelAccumulator};
+use crate::linux::eis::Eis;
 use crate::linux::gpu::{DmaBuf, NvImporter};
 use crate::linux::kwin::KwinVirtual;
 
@@ -78,10 +79,14 @@ struct Portal {
   session: Session<RemoteDesktop>,
   streams: Vec<PortalStream>,
   fd: OwnedFd,
-  cursor_metadata: bool
+  cursor_metadata: bool,
+  /// libei socket (`ConnectToEIS`), when asked for and supported.
+  eis_fd: Option<OwnedFd>
 }
 
-async fn open_portal(restore_token: Option<String>) -> Result<(Portal, Option<String>)> {
+async fn open_portal(
+  restore_token: Option<String>, libei: bool
+) -> Result<(Portal, Option<String>)> {
   let remote = RemoteDesktop::new()
     .await
     .context("RemoteDesktop portal unavailable")?;
@@ -128,6 +133,22 @@ async fn open_portal(restore_token: Option<String>) -> Result<(Portal, Option<St
     .start(&session, None, StartOptions::default())
     .await?
     .response()?;
+  // libei input must be requested before any Notify* call (afterwards the
+  // portal routes input only through EIS).
+  let eis_fd = if libei {
+    match remote
+      .connect_to_eis(&session, ConnectToEISOptions::default())
+      .await
+    {
+      Ok(fd) => Some(fd),
+      Err(e) => {
+        log::info!("libei unavailable ({e}); using portal input calls");
+        None
+      }
+    }
+  } else {
+    None
+  };
   let streams: Vec<PortalStream> = started
     .streams()
     .iter()
@@ -170,14 +191,22 @@ async fn open_portal(restore_token: Option<String>) -> Result<(Portal, Option<St
   }
   let cursor_metadata = cursor == CursorMode::METADATA;
   Ok((
-    Portal { remote, session, streams, fd, cursor_metadata },
+    Portal {
+      remote,
+      session,
+      streams,
+      fd,
+      cursor_metadata,
+      eis_fd
+    },
     token
   ))
 }
 
 /// `audio_bitrate`: capture the default output as Opus at this rate.
 pub fn start(
-  fps: u32, zero_copy: bool, virtual_display: bool, audio_bitrate: Option<i32>, clipboard: bool
+  fps: u32, zero_copy: bool, virtual_display: bool, audio_bitrate: Option<i32>, clipboard: bool,
+  move_windows: bool, libei: bool
 ) -> Result<(Source, Box<dyn InputSink>)> {
   let rt = tokio::runtime::Builder::new_current_thread()
     .enable_all()
@@ -187,7 +216,7 @@ pub fn start(
     .ok()
     .map(|s| s.trim().to_owned());
 
-  let (portal, new_token) = rt.block_on(open_portal(token))?;
+  let (portal, new_token) = rt.block_on(open_portal(token, libei))?;
   if let Some(t) = new_token {
     let _ = std::fs::create_dir_all(crate::config_dir());
     if let Err(e) = std::fs::write(&token_path, t) {
@@ -230,7 +259,7 @@ pub fn start(
       })?;
   }
   let kwin = if virtual_display {
-    KwinVirtual::start(pw_tx, registry.clone(), slot.clone(), fps)
+    KwinVirtual::start(pw_tx, registry.clone(), slot.clone(), fps, move_windows)
   } else {
     None
   };
@@ -242,8 +271,19 @@ pub fn start(
     targets: portal
       .streams
       .iter()
-      .map(|s| (s.node_id, s.size.0 as f64, s.size.1 as f64))
+      .map(|s| Target {
+        node: s.node_id,
+        x: s.position.0 as f64,
+        y: s.position.1 as f64,
+        w: s.size.0 as f64,
+        h: s.size.1 as f64
+      })
       .collect(),
+    eis: portal.eis_fd.and_then(|fd| {
+      Eis::start(fd)
+        .map_err(|e| log::warn!("libei: {e:#}; using portal input calls"))
+        .ok()
+    }),
     slot: slot.clone(),
     kwin: kwin.clone(),
     held: Held::default(),
@@ -839,14 +879,26 @@ fn pipewire_loop(
 
 // ---------------------------------------------------------------- input
 
-/// Injects input via RemoteDesktop D-Bus calls. TODO: switch to libei
+struct Target {
+  node: u32,
+  x: f64,
+  y: f64,
+  w: f64,
+  h: f64
+}
+
+/// Injects input via libei when the portal grants it, otherwise through
+/// RemoteDesktop D-Bus calls. TODO: switch to libei
 /// (`ConnectToEIS` + `reis`) to skip a D-Bus round trip per event.
 struct PortalInput {
   rt: tokio::runtime::Runtime,
   remote: RemoteDesktop,
   session: Session<RemoteDesktop>,
-  /// Per display: PipeWire node (the portal's stream id) and logical size.
-  targets: Vec<(u32, f64, f64)>,
+  /// Per display: PipeWire node (the portal's stream id) and logical
+  /// position and size in the compositor.
+  targets: Vec<Target>,
+  /// libei input (preferred when connected).
+  eis: Option<Eis>,
   slot: FrameSlot,
   /// Places the pointer on the KWin virtual display (not a portal stream).
   kwin: Option<Arc<KwinVirtual>>,
@@ -863,7 +915,40 @@ fn state(down: bool) -> KeyState {
 }
 
 impl PortalInput {
+  /// libei: straight to the compositor. False if EIS can't take it.
+  fn inject_eis(&self, eis: &Eis, ev: InputEvent, wheel: (i32, i32)) -> bool {
+    match ev {
+      InputEvent::Key { usage, down } => {
+        hid_to_evdev(usage).is_none_or(|code| eis.key(code as u32, down))
+      }
+      InputEvent::Button { button, down } => eis.button(button_to_evdev(button) as u32, down),
+      InputEvent::MoveAbs { x, y } => {
+        let active = self.slot.active();
+        if active == VIRTUAL_DISPLAY_ID {
+          return false; // positioned through KWin (fake input), see inject()
+        }
+        let Some(t) = self.targets.get(active as usize) else {
+          return true;
+        };
+        let gx = t.x + (x as f64).clamp(0.0, 1.0) * (t.w - 0.5);
+        let gy = t.y + (y as f64).clamp(0.0, 1.0) * (t.h - 0.5);
+        eis.motion_abs(gx as f32, gy as f32)
+      }
+      InputEvent::MoveRel { dx, dy } => eis.motion_rel(dx, dy),
+      InputEvent::Scroll { dx, dy, precise: true } => eis.scroll(dx, dy),
+      InputEvent::Scroll { precise: false, .. } => {
+        wheel == (0, 0) || eis.scroll_discrete(wheel.0 * 120, wheel.1 * 120)
+      }
+      InputEvent::ReleaseAll => true
+    }
+  }
+
   async fn inject(&self, ev: InputEvent, wheel: (i32, i32)) -> ashpd::Result<()> {
+    if let Some(eis) = self.eis.as_ref().filter(|e| e.alive()) &&
+      self.inject_eis(eis, ev, wheel)
+    {
+      return Ok(());
+    }
     let (r, s) = (&self.remote, &self.session);
     match ev {
       InputEvent::Key { usage, down } => {
@@ -890,12 +975,12 @@ impl PortalInput {
           }
           return Ok(());
         }
-        let Some(&(node, w, h)) = self.targets.get(active as usize) else {
+        let Some(t) = self.targets.get(active as usize) else {
           return Ok(());
         };
-        let x = (x as f64).clamp(0.0, 1.0) * w;
-        let y = (y as f64).clamp(0.0, 1.0) * h;
-        r.notify_pointer_motion_absolute(s, node, x, y, Default::default())
+        let x = (x as f64).clamp(0.0, 1.0) * t.w;
+        let y = (y as f64).clamp(0.0, 1.0) * t.h;
+        r.notify_pointer_motion_absolute(s, t.node, x, y, Default::default())
           .await?;
       }
       InputEvent::MoveRel { dx, dy } => {

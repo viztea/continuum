@@ -143,9 +143,21 @@ struct Args {
   /// virtual-display and pointer protocols, then exit.
   #[arg(long)]
   install_desktop_file: bool,
+  /// Install and start a systemd user service running this binary with the
+  /// other flags given here, started with the graphical session and
+  /// restarted if it exits. Then exit.
+  #[arg(long)]
+  install_service: bool,
   /// Don't stream the host's audio output.
   #[arg(long)]
   no_audio: bool,
+  /// Leave windows where they are when streaming the virtual display
+  /// (default: move them onto it while streaming, and back afterwards).
+  #[arg(long)]
+  no_move_windows: bool,
+  /// Inject input through the portal's D-Bus calls instead of libei.
+  #[arg(long)]
+  no_libei: bool,
   /// Don't sync the clipboard with the viewer.
   #[arg(long)]
   no_clipboard: bool,
@@ -235,9 +247,77 @@ pub fn config_dir() -> PathBuf {
     .join("continuum")
 }
 
+/// Write `~/.config/systemd/user/continuum-host.service` for this binary
+/// (with the flags passed alongside `--install-service`) and enable it.
+#[cfg(target_os = "linux")]
+fn install_service() -> Result<()> {
+  let exe = std::env::current_exe()?.canonicalize()?;
+  let flags: Vec<String> = std::env::args()
+    .skip(1)
+    .filter(|a| a != "--install-service")
+    .map(|a| {
+      if a.contains(char::is_whitespace) {
+        format!("\"{a}\"")
+      } else {
+        a
+      }
+    })
+    .collect();
+  let dir = dirs::config_dir()
+    .context("no config directory")?
+    .join("systemd/user");
+  std::fs::create_dir_all(&dir)?;
+  let path = dir.join("continuum-host.service");
+  let unit = [
+    "[Unit]".to_string(),
+    "Description=Continuum remote desktop host".into(),
+    "# Needs the Wayland session (portal, PipeWire, KWin).".into(),
+    "PartOf=graphical-session.target".into(),
+    // plasma-workspace.target: KWin and the KDE portal are up (ignored
+    // elsewhere).
+    "After=graphical-session.target plasma-workspace.target".into(),
+    String::new(),
+    "[Service]".into(),
+    format!("ExecStart={} {}", exe.display(), flags.join(" ")),
+    "Restart=on-failure".into(),
+    "RestartSec=3".into(),
+    String::new(),
+    "[Install]".into(),
+    "WantedBy=graphical-session.target".into(),
+    String::new()
+  ];
+  std::fs::write(&path, unit.join("\n"))?;
+  let run = |args: &[&str]| {
+    let ok = std::process::Command::new("systemctl")
+      .arg("--user")
+      .args(args)
+      .status()
+      .is_ok_and(|s| s.success());
+    if !ok {
+      log::warn!("systemctl --user {} failed", args.join(" "));
+    }
+  };
+  run(&["daemon-reload"]);
+  run(&["enable", "--now", "continuum-host.service"]);
+  println!(
+    "installed {}\nLogs: journalctl --user -u continuum-host -f",
+    path.display()
+  );
+  Ok(())
+}
+
 fn main() -> Result<()> {
   env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
   let args = Args::parse();
+  if args.install_service {
+    #[cfg(target_os = "linux")]
+    {
+      install_service()?;
+      return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("--install-service is for Linux (systemd)");
+  }
   if args.install_desktop_file {
     #[cfg(target_os = "linux")]
     {
@@ -276,7 +356,9 @@ fn main() -> Result<()> {
         !args.no_zero_copy && nvenc_ok && nvidia,
         !args.no_virtual_display,
         (!args.no_audio).then_some(args.audio_kbps.clamp(16, 510) as i32 * 1000),
-        !args.no_clipboard
+        !args.no_clipboard,
+        !args.no_move_windows,
+        !args.no_libei
       )?
     }
     #[cfg(not(target_os = "linux"))]
