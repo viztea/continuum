@@ -752,10 +752,20 @@ struct Stats {
   /// Bitrate the encoder runs at (adaptive), and the FEC parity ratio.
   target_bps: u64,
   fec: f32,
+  /// New frames: capture → encode start (sum, sum of squares, max, count).
+  /// Its spread is uneven frame pacing, which shows as judder.
+  wait: (u64, u64, u64, u32),
   since: Option<Instant>
 }
 
 impl Stats {
+  fn waited(&mut self, us: u64) {
+    self.wait.0 += us;
+    self.wait.1 += us * us;
+    self.wait.2 = self.wait.2.max(us);
+    self.wait.3 += 1;
+  }
+
   fn record(&mut self, bytes: usize, key: bool, encode_us: u64, first_part_us: u64, parts: u32) {
     self.frames += 1;
     self.bytes += bytes as u64;
@@ -770,7 +780,8 @@ impl Stats {
       let n = self.frames.max(1) as f64;
       log::info!(
         "{:.1} fps, {:.1} Mbps, encode avg {:.2} ms / max {:.2} ms, first part after {:.2} ms, \
-         {:.1} parts/frame, {} keyframes, target {:.1} Mbps, FEC {:.0}%",
+         {:.1} parts/frame, {} keyframes, target {:.1} Mbps, FEC {:.0}%, new frames wait {:.2} ± \
+         {:.2} ms (max {:.2})",
         self.frames as f64 / secs,
         self.bytes as f64 * 8.0 / secs / 1e6,
         self.encode_us as f64 / n / 1000.0,
@@ -779,10 +790,23 @@ impl Stats {
         self.parts as f64 / n,
         self.keyframes,
         self.target_bps as f64 / 1e6,
-        self.fec * 100.0
+        self.fec * 100.0,
+        self.wait_avg_ms(),
+        self.wait_sd_ms(),
+        self.wait.2 as f64 / 1000.0
       );
       *self = Self::default();
     }
+  }
+
+  fn wait_avg_ms(&self) -> f64 {
+    self.wait.0 as f64 / self.wait.3.max(1) as f64 / 1000.0
+  }
+
+  fn wait_sd_ms(&self) -> f64 {
+    let n = self.wait.3.max(1) as f64;
+    let mean = self.wait.0 as f64 / n;
+    ((self.wait.1 as f64 / n - mean * mean).max(0.0)).sqrt() / 1000.0
   }
 }
 
@@ -805,8 +829,25 @@ fn video_loop(
   // `fps`, but always encode the newest frame once its slot comes due so the
   // end of a burst (then a static screen) isn't left stale.
   let interval = Duration::from_secs_f64(1.0 / enc_cfg.fps as f64);
+  // Re-encodes of the last frame (tail, refinement, refresh waves) are due at
+  // `next_due`; a new frame at `fresh_due`, which only new frames move, so a
+  // re-encode never pushes a new frame back. Uneven delays there show as
+  // judder (a 60 Hz viewer misses a refresh, then catches up).
   let mut next_due = Instant::now();
+  let mut fresh_due = Instant::now();
   let mut pending = false;
+  // When the last new frame arrived, and the usual gap between them: the
+  // tail starts only once a gap is clearly longer (motion stopped), never
+  // between the frames of continuous motion.
+  let mut last_fresh_at: Option<Instant> = None;
+  let mut fresh_gap = interval;
+  // The source's frame rate while things move (gaps under 40 ms only, so
+  // pauses don't count). Rate control budgets bitrate / fps per frame: told
+  // 144 fps while a 60 Hz desktop sends 60, each frame got a 144th of the
+  // bitrate and most of it went unused (text visibly softer).
+  let mut motion_gap = interval;
+  let mut rc_fps = enc_cfg.fps;
+  let mut rc_checked = Instant::now();
   // Frames still owed for a requested refresh wave. While > 0 the last frame
   // is re-encoded even if the screen is static, so a damaged picture heals.
   let mut refresh_left: u32 = 0;
@@ -852,7 +893,9 @@ fn video_loop(
 
   loop {
     let tail = tail_until.is_some_and(|t| Instant::now() < t);
-    let wait = if pending || refresh_left > 0 || refine_left > 0 || tail {
+    let wait = if pending {
+      fresh_due.saturating_duration_since(Instant::now())
+    } else if refresh_left > 0 || refine_left > 0 || tail {
       next_due.saturating_duration_since(Instant::now())
     } else {
       Duration::from_millis(20)
@@ -865,6 +908,15 @@ fn video_loop(
     };
     let fresh = source.slot.take(wait.max(Duration::from_micros(200)));
     if let Some((f, d)) = fresh {
+      let at = Instant::now();
+      if let Some(t) = last_fresh_at {
+        let gap = at.duration_since(t).min(Duration::from_millis(100));
+        fresh_gap = fresh_gap.mul_f32(0.875) + gap.mul_f32(0.125);
+        if gap < Duration::from_millis(40) {
+          motion_gap = motion_gap.mul_f32(0.9) + gap.mul_f32(0.1);
+        }
+      }
+      last_fresh_at = Some(at);
       pending = true;
       add_damage(&mut damage, &d);
       if !cfg.idle_tail.is_zero() {
@@ -1020,15 +1072,28 @@ fn video_loop(
         );
       }
     }
-    let flush = (refresh_left > 0 || refine_left > 0 || tail_until.is_some_and(|t| now < t)) &&
-      now >= next_due;
-    if !force_key && !recovered && !flush && (!pending || now < next_due) {
+    let tail_now = tail_until.is_some_and(|t| now < t) &&
+      last_fresh_at.is_none_or(|t| now.duration_since(t) >= fresh_gap.mul_f32(1.5));
+    let flush = (refresh_left > 0 || refine_left > 0 || tail_now) && now >= next_due;
+    let fresh_ready = pending && now >= fresh_due;
+    if !force_key && !recovered && !flush && !fresh_ready {
       continue;
     }
+    if pending {
+      stats.waited(now_us().saturating_sub(frame.capture_us));
+    }
     refresh_left = refresh_left.saturating_sub(1);
-    pending = false;
     // Allow 10% early so frame timing jitter doesn't halve the rate.
-    next_due = (next_due + interval).max(now + interval.mul_f32(0.9));
+    // Re-encodes go at the rate rate control expects, so they don't
+    // overspend the bitrate.
+    let fill = Duration::from_secs_f64(1.0 / rc_fps as f64).max(interval);
+    if pending {
+      fresh_due = now + interval.mul_f32(0.9);
+      next_due = now + fill;
+    } else {
+      next_due = (next_due + fill).max(now + fill.mul_f32(0.9));
+    }
+    pending = false;
 
     if encoder.as_ref().is_none_or(|e| !e.matches(frame)) {
       drop(encoder.take()); // release the hardware session before opening a new one
@@ -1053,6 +1118,8 @@ fn video_loop(
       encoder = Some(e);
       encoder_base = frame_id;
       applied_bps = enc_cfg.bitrate;
+      rc_fps = enc_cfg.fps;
+      rc_checked = now - Duration::from_secs(1);
       force_key = true;
     }
     let want = shared.target_bps.load(Ordering::Relaxed);
@@ -1066,6 +1133,18 @@ fn video_loop(
       Some(r) if refine_left > 0 => (want as f64 * r.boost as f64) as u64,
       _ => want
     };
+    // Follow the source's frame rate (re-checked each second; changes of
+    // over 15% only).
+    if now.duration_since(rc_checked) >= Duration::from_secs(1) {
+      rc_checked = now;
+      let want_fps = ((1.0 / motion_gap.as_secs_f64()).round() as u32).clamp(24, enc_cfg.fps);
+      if want_fps.abs_diff(rc_fps) * 100 > rc_fps * 15 &&
+        encoder.as_mut().unwrap().set_frame_rate(want_fps)
+      {
+        log::info!("rate control at {want_fps} fps (the source's frame rate)");
+        rc_fps = want_fps;
+      }
+    }
     if target != applied_bps {
       let enc = encoder.as_mut().unwrap();
       if enc.set_bitrate(target) {

@@ -435,7 +435,16 @@ fn run() -> Result<()> {
 
   let (source, input_sink): (capture::Source, Box<dyn input::InputSink>) = match args.source {
     SourceKind::Testpattern => (
-      capture::testpattern::start(args.size.0, args.size.1, args.fps),
+      capture::testpattern::start(
+        args.size.0,
+        args.size.1,
+        // CONTINUUM_TESTPATTERN_FPS: draw at a different rate than the
+        // encode cap (e.g. 60 vs 144), as a real 60 Hz display does.
+        std::env::var("CONTINUUM_TESTPATTERN_FPS")
+          .ok()
+          .and_then(|v| v.parse().ok())
+          .unwrap_or(args.fps)
+      ),
       Box::new(input::LogSink::default())
     ),
     #[cfg(target_os = "linux")]

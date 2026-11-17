@@ -1011,6 +1011,8 @@ impl PortalInput {
       }
       InputEvent::MoveRel { dx, dy } => eis.motion_rel(dx, dy),
       InputEvent::Scroll { dx, dy, precise: true } => eis.scroll(dx, dy),
+      // Whole notches: sent as fractions (high-resolution wheel), some apps
+      // count every small step as a full notch and scroll far too fast.
       InputEvent::Scroll { precise: false, .. } => {
         wheel == (0, 0) || eis.scroll_discrete(wheel.0 * 120, wheel.1 * 120)
       }

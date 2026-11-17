@@ -782,11 +782,50 @@ impl VideoEncoder for NvencEncoder {
     if bps == self.bitrate {
       return true;
     }
+    self.reconfigure(bps, self.fps)
+  }
+
+  fn set_frame_rate(&mut self, fps: u32) -> bool {
+    if fps == self.fps {
+      return true;
+    }
+    self.reconfigure(self.bitrate, fps)
+  }
+
+  fn region_qp(&self) -> bool {
+    self.region_qp
+  }
+
+  fn last_qp(&self) -> Option<u32> {
+    self.last_qp
+  }
+
+  fn invalidate(&mut self, from: u64, to: u64) -> bool {
+    self.invalidate_refs(from, to)
+  }
+
+  fn encode(
+    &mut self, frame: &Frame, force_keyframe: bool, hint: Option<&QpHint<'_>>,
+    emit: &mut dyn FnMut(EncodedPart<'_>)
+  ) -> Result<()> {
+    self.push()?;
+    let r = unsafe { self.encode_inner(frame, force_keyframe, hint, emit) };
+    self.pop();
+    r.context("direct NVENC")
+  }
+}
+
+impl NvencEncoder {
+  /// Change the bitrate and the frame rate rate control budgets for (bits
+  /// per frame = bitrate / fps) live, without a keyframe.
+  fn reconfigure(&mut self, bps: u64, fps: u32) -> bool {
     let rc = &mut self.config.rcParams;
     rc.averageBitRate = bps as u32;
     rc.maxBitRate = bps as u32;
-    rc.vbvBufferSize = vbv_size(bps, self.fps);
+    rc.vbvBufferSize = vbv_size(bps, fps);
     rc.vbvInitialDelay = rc.vbvBufferSize;
+    self.init.frameRateNum = fps;
+    self.init.frameRateDen = 1;
     self.init.encodeConfig = &mut *self.config;
     let mut p = NV_ENC_RECONFIGURE_PARAMS {
       version: RECONFIGURE_PARAMS_VER,
@@ -806,10 +845,11 @@ impl VideoEncoder for NvencEncoder {
     match r {
       Ok(SUCCESS) => {
         self.bitrate = bps;
+        self.fps = fps;
         true
       }
       Ok(status) => {
-        log::warn!("nvEncReconfigureEncoder({bps} bps): {status}");
+        log::warn!("nvEncReconfigureEncoder({bps} bps, {fps} fps): {status}");
         false
       }
       Err(e) => {
@@ -819,15 +859,7 @@ impl VideoEncoder for NvencEncoder {
     }
   }
 
-  fn region_qp(&self) -> bool {
-    self.region_qp
-  }
-
-  fn last_qp(&self) -> Option<u32> {
-    self.last_qp
-  }
-
-  fn invalidate(&mut self, from: u64, to: u64) -> bool {
+  fn invalidate_refs(&mut self, from: u64, to: u64) -> bool {
     // Only the newest DPB_FRAMES frames can be references; if the loss is
     // older than that, nothing usable is left.
     if !self.rfi || to < from || to - from >= DPB_FRAMES as u64 || to >= self.frame_count {
@@ -855,16 +887,6 @@ impl VideoEncoder for NvencEncoder {
     }
     self.pop();
     ok
-  }
-
-  fn encode(
-    &mut self, frame: &Frame, force_keyframe: bool, hint: Option<&QpHint<'_>>,
-    emit: &mut dyn FnMut(EncodedPart<'_>)
-  ) -> Result<()> {
-    self.push()?;
-    let r = unsafe { self.encode_inner(frame, force_keyframe, hint, emit) };
-    self.pop();
-    r.context("direct NVENC")
   }
 }
 

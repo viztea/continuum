@@ -181,6 +181,11 @@ pub trait VideoEncoder: Send {
   fn set_bitrate(&mut self, _bps: u64) -> bool {
     false
   }
+  /// Change the frame rate rate control budgets for (bits per frame =
+  /// bitrate / fps) live. Returns false if this encoder can't.
+  fn set_frame_rate(&mut self, _fps: u32) -> bool {
+    false
+  }
   /// Takes [`QpHint`]s.
   fn region_qp(&self) -> bool {
     false
