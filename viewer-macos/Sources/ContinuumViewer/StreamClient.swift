@@ -47,6 +47,8 @@ final class StreamClient {
   deinit { stop() }
 
   func start() -> Bool {
+    // Settings: "Exact pixels when the screen is still" (default on).
+    let lossless = UserDefaults.standard.object(forKey: "losslessTiles") as? Bool ?? true
     let callbacks = CnCallbacks(
       ctx: Unmanaged.passUnretained(self).toOpaque(),
       on_state: { ctx, state, message in
@@ -55,9 +57,11 @@ final class StreamClient {
         let s = State(rawValue: state) ?? .failed
         DispatchQueue.main.async { me.onState?(s, text) }
       },
-      on_config: { _, config in
-        guard let c = config?.pointee else { return }
+      on_config: { ctx, config in
+        guard let ctx, let c = config?.pointee else { return }
         NSLog("continuum: stream \(c.width)x\(c.height)@\(c.fps) codec \(c.codec)")
+        let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+        me.renderer.resetTiles(width: Int(c.width), height: Int(c.height))
       },
       on_frame: { ctx, frame in
         guard let ctx, let frame else { return }
@@ -99,7 +103,25 @@ final class StreamClient {
         let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
         let bytes = Data(bytes: data, count: len)
         DispatchQueue.main.async { me.onClipboard?(kind, bytes) }
-      })
+      },
+      on_tile: !lossless
+        ? nil
+        : { ctx, x, y, w, h, bgra in
+          guard let ctx, let bgra else { return }
+          let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+          me.renderer.setTile(x: Int(x), y: Int(y), width: Int(w), height: Int(h), bgra: bgra)
+        },
+      on_drop_tiles: !lossless
+        ? nil
+        : { ctx, tiles, count in
+          guard let ctx else { return }
+          let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+          if let tiles {
+            me.renderer.dropTiles(UnsafeBufferPointer(start: tiles, count: count * 2))
+          } else {
+            me.renderer.dropTiles(nil)
+          }
+        })
     raw = address.withCString { cn_client_connect($0, nil, callbacks) }
     return raw != nil
   }

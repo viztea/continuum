@@ -9,6 +9,9 @@
 //! connecting. `CONTINUUM_PROBE_CURSOR=1` prints the host cursor position
 //! updates. `CONTINUUM_PROBE_SIZE=<w>x<h>@<scale>[,<w>x<h>@<scale> after 4 s]`
 //! reports a viewer size (the host sizes its virtual display to it).
+//! `CONTINUUM_PROBE_TILES=<dir>` asks for lossless tiles, assembles them into
+//! a picture, and saves it (`tiles-<n>.ppm`, invalid tiles magenta) each time
+//! a frame invalidates tiles, i.e. the settled state just before a change.
 
 use std::fs::File;
 use std::io::Write;
@@ -22,7 +25,55 @@ use continuum_viewer::client::{Client, Frame, Handler, State};
 
 struct Probe {
   out: Option<File>,
-  frames: Arc<Mutex<(u32, u32, u64)>> // frames, keyframes, latency sum
+  frames: Arc<Mutex<(u32, u32, u64)>>, // frames, keyframes, latency sum
+  tiles: Option<Canvas>
+}
+
+/// Lossless tiles assembled into the stream's picture.
+struct Canvas {
+  dir: PathBuf,
+  width: usize,
+  height: usize,
+  bgra: Vec<u8>,
+  valid: Vec<bool>,
+  cols: usize,
+  /// Tiles received since the last save.
+  fresh: u32,
+  saved: u32
+}
+
+impl Canvas {
+  fn save(&mut self) {
+    if self.fresh == 0 || self.width == 0 {
+      return;
+    }
+    let mut ppm = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+    let mut valid_tiles = 0;
+    for y in 0..self.height {
+      for x in 0..self.width {
+        let t = (y / 64) * self.cols + x / 64;
+        let p = &self.bgra[(y * self.width + x) * 4..];
+        if self.valid[t] {
+          ppm.extend_from_slice(&[p[2], p[1], p[0]]);
+        } else {
+          ppm.extend_from_slice(&[255, 0, 255]);
+        }
+      }
+    }
+    for v in &self.valid {
+      valid_tiles += *v as u32;
+    }
+    let path = self.dir.join(format!("tiles-{}.ppm", self.saved));
+    std::fs::write(&path, ppm).unwrap();
+    eprintln!(
+      "saved {} ({valid_tiles}/{} tiles valid, {} new)",
+      path.display(),
+      self.valid.len(),
+      self.fresh
+    );
+    self.saved += 1;
+    self.fresh = 0;
+  }
 }
 
 impl Handler for Probe {
@@ -52,6 +103,50 @@ impl Handler for Probe {
     }
   }
 
+  fn stream_config(&mut self, c: continuum_core::wire::StreamConfig) {
+    if let Some(t) = &mut self.tiles {
+      t.save();
+      t.width = c.width as usize;
+      t.height = c.height as usize;
+      t.cols = t.width.div_ceil(64);
+      t.bgra = vec![0; t.width * t.height * 4];
+      t.valid = vec![false; t.cols * t.height.div_ceil(64)];
+    }
+  }
+
+  fn wants_tiles(&self) -> bool {
+    self.tiles.is_some()
+  }
+
+  fn tile(&mut self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8]) {
+    let Some(t) = &mut self.tiles else { return };
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    if x + w > t.width || y + h > t.height {
+      return;
+    }
+    for row in 0..h {
+      let dst = ((y + row) * t.width + x) * 4;
+      t.bgra[dst..dst + w * 4].copy_from_slice(&bgra[row * w * 4..(row + 1) * w * 4]);
+    }
+    t.valid[(y / 64) * t.cols + x / 64] = true;
+    t.fresh += 1;
+  }
+
+  fn drop_tiles(&mut self, list: Option<&[(u8, u8)]>) {
+    let Some(t) = &mut self.tiles else { return };
+    t.save();
+    match list {
+      None => t.valid.fill(false),
+      Some(l) => {
+        for &(c, r) in l {
+          if let Some(v) = t.valid.get_mut(r as usize * t.cols + c as usize) {
+            *v = false;
+          }
+        }
+      }
+    }
+  }
+
   fn frame(&mut self, f: &Frame<'_>) {
     let mut s = self.frames.lock().unwrap();
     s.0 += 1;
@@ -77,7 +172,24 @@ fn main() -> anyhow::Result<()> {
   let client = Client::connect(
     &addr,
     &PathBuf::from(&dir),
-    Probe { out, frames: frames.clone() }
+    Probe {
+      out,
+      frames: frames.clone(),
+      tiles: std::env::var_os("CONTINUUM_PROBE_TILES").map(|d| {
+        let dir = PathBuf::from(d);
+        std::fs::create_dir_all(&dir).unwrap();
+        Canvas {
+          dir,
+          width: 0,
+          height: 0,
+          bgra: Vec::new(),
+          valid: Vec::new(),
+          cols: 0,
+          fresh: 0,
+          saved: 0
+        }
+      })
+    }
   )?;
   let start = Instant::now();
   let parse_size = |s: &str| -> Option<(u32, u32, f32)> {

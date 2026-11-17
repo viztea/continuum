@@ -29,8 +29,24 @@ final class MetalRenderer {
   private var visible = true
 
   private let pendingCond = NSCondition()
-  private var pending: (CVPixelBuffer, UInt64)?
+  /// Frame to present, its capture time, and whether it's a redraw of the
+  /// last frame (tiles changed) rather than a new one.
+  private var pending: (CVPixelBuffer, UInt64, Bool)?
+  private var lastFrame: CVPixelBuffer?
   private var running = true
+
+  /// Lossless tiles drawn over the video: exact pixels (stream size, BGRA)
+  /// and one byte per 64 px tile, nonzero where they're valid. The CPU
+  /// mask is copied to the GPU before each draw, so a tile dropped before a
+  /// frame is gone by the time that frame shows.
+  private static let tileSize = 64
+  private let tileLock = NSLock()
+  private var overlay: MTLTexture
+  private var maskTexture: MTLTexture
+  private var mask: [UInt8] = [0]
+  private var maskCols = 1
+  private var maskRows = 1
+  private var maskChanged = false
 
   /// Called on the render thread after each present with the frame's host
   /// capture time (local clock, 0 if unknown).
@@ -46,9 +62,79 @@ final class MetalRenderer {
   /// Hand over a decoded frame; replaces any frame not yet presented.
   func submit(_ pixelBuffer: CVPixelBuffer, captureLocalUs: UInt64) {
     pendingCond.lock()
-    pending = (pixelBuffer, captureLocalUs)
+    pending = (pixelBuffer, captureLocalUs, false)
+    lastFrame = pixelBuffer
     pendingCond.signal()
     pendingCond.unlock()
+  }
+
+  /// Draw the last frame again (tiles changed on a still screen, where no
+  /// new frame would come to show them).
+  private func redraw() {
+    pendingCond.lock()
+    if pending == nil, let last = lastFrame {
+      pending = (last, 0, true)
+      pendingCond.signal()
+    }
+    pendingCond.unlock()
+  }
+
+  private func makeTexture(_ format: MTLPixelFormat, _ w: Int, _ h: Int) -> MTLTexture {
+    let d = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: format, width: max(w, 1), height: max(h, 1), mipmapped: false)
+    d.usage = .shaderRead
+    d.storageMode = device.hasUnifiedMemory ? .shared : .managed
+    return device.makeTexture(descriptor: d)!
+  }
+
+  /// New stream: tiles for a `width`×`height` picture, none valid yet.
+  func resetTiles(width: Int, height: Int) {
+    let cols = (width + Self.tileSize - 1) / Self.tileSize
+    let rows = (height + Self.tileSize - 1) / Self.tileSize
+    let overlay = makeTexture(.bgra8Unorm, width, height)
+    let maskTexture = makeTexture(.r8Uint, cols, rows)
+    tileLock.lock()
+    self.overlay = overlay
+    self.maskTexture = maskTexture
+    mask = [UInt8](repeating: 0, count: max(cols * rows, 1))
+    maskCols = max(cols, 1)
+    maskRows = max(rows, 1)
+    maskChanged = true
+    tileLock.unlock()
+  }
+
+  /// Exact pixels for a region (network thread); shown from the next draw.
+  func setTile(x: Int, y: Int, width: Int, height: Int, bgra: UnsafePointer<UInt8>) {
+    tileLock.lock()
+    let col = x / Self.tileSize
+    let row = y / Self.tileSize
+    guard x + width <= overlay.width, y + height <= overlay.height, col < maskCols, row < maskRows
+    else {
+      tileLock.unlock()
+      return
+    }
+    overlay.replace(
+      region: MTLRegionMake2D(x, y, width, height), mipmapLevel: 0, withBytes: bgra,
+      bytesPerRow: width * 4)
+    mask[row * maskCols + col] = 1
+    maskChanged = true
+    tileLock.unlock()
+    redraw()
+  }
+
+  /// Stop drawing tiles: (column, row) byte pairs, or all (nil).
+  func dropTiles(_ tiles: UnsafeBufferPointer<UInt8>?) {
+    tileLock.lock()
+    if let tiles {
+      for i in stride(from: 0, to: tiles.count - 1, by: 2) {
+        let (c, r) = (Int(tiles[i]), Int(tiles[i + 1]))
+        if c < maskCols, r < maskRows { mask[r * maskCols + c] = 0 }
+      }
+    } else {
+      mask = [UInt8](repeating: 0, count: mask.count)
+    }
+    maskChanged = true
+    tileLock.unlock()
   }
 
   /// While the window is fully hidden, frames are dropped instead of waiting
@@ -70,7 +156,7 @@ final class MetalRenderer {
     while true {
       pendingCond.lock()
       while pending == nil && running { pendingCond.wait() }
-      guard running, let (pb, capture) = pending else {
+      guard running, let (pb, capture, isRedraw) = pending else {
         pendingCond.unlock()
         return
       }
@@ -82,7 +168,7 @@ final class MetalRenderer {
       lock.unlock()
       if show {
         present(pb)
-        onPresented?(capture)
+        if !isRedraw { onPresented?(capture) }
       }
     }
   }
@@ -98,19 +184,34 @@ final class MetalRenderer {
       o.uv = float2(p.x, 1.0 - p.y);
       return o;
     }
+    // Lossless tiles: where the tile under this pixel is valid, its exact
+    // pixels replace the video.
+    float4 tiled(float4 video, float2 uv, texture2d<float> overlay, texture2d<uint> mask) {
+      uint2 px = uint2(uv * float2(overlay.get_width(), overlay.get_height()));
+      uint2 t = px / 64;
+      if (t.x < mask.get_width() && t.y < mask.get_height() && mask.read(t).r != 0) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        return float4(overlay.sample(s, uv).rgb, 1.0);
+      }
+      return video;
+    }
     // Biplanar 4:2:0: plane 0 = Y (r8), plane 1 = CbCr (rg8). `m` maps
     // (Y, Cb, Cr, 1) to RGB including range expansion.
     fragment float4 fyuv(VOut in [[stage_in]],
                          texture2d<float> luma [[texture(0)]],
                          texture2d<float> chroma [[texture(1)]],
+                         texture2d<float> overlay [[texture(2)]],
+                         texture2d<uint> mask [[texture(3)]],
                          constant float4x4 &m [[buffer(0)]]) {
       constexpr sampler s(filter::linear, address::clamp_to_edge);
       float4 yuv = float4(luma.sample(s, in.uv).r, chroma.sample(s, in.uv).rg, 1.0);
-      return float4(saturate((m * yuv).rgb), 1.0);
+      return tiled(float4(saturate((m * yuv).rgb), 1.0), in.uv, overlay, mask);
     }
-    fragment float4 frgb(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    fragment float4 frgb(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                         texture2d<float> overlay [[texture(2)]],
+                         texture2d<uint> mask [[texture(3)]]) {
       constexpr sampler s(filter::linear, address::clamp_to_edge);
-      return tex.sample(s, in.uv);
+      return tiled(tex.sample(s, in.uv), in.uv, overlay, mask);
     }
     """
 
@@ -120,6 +221,20 @@ final class MetalRenderer {
     self.layer = layer
     self.device = device
     self.queue = queue
+    func placeholder(_ format: MTLPixelFormat) -> MTLTexture? {
+      let d = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: format, width: 1, height: 1, mipmapped: false)
+      d.usage = .shaderRead
+      return device.makeTexture(descriptor: d)
+    }
+    guard let overlay = placeholder(.bgra8Unorm), let maskTexture = placeholder(.r8Uint) else {
+      return nil
+    }
+    // A 1×1 mask of zero: no tiles until the stream's size is known.
+    maskTexture.replace(
+      region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: [UInt8(0)], bytesPerRow: 1)
+    self.overlay = overlay
+    self.maskTexture = maskTexture
     layer.device = device
     layer.pixelFormat = .bgra8Unorm
     layer.framebufferOnly = true
@@ -311,6 +426,17 @@ final class MetalRenderer {
       MTLViewport(
         originX: fit.origin.x, originY: fit.origin.y, width: fit.width, height: fit.height,
         znear: 0, zfar: 1))
+    tileLock.lock()
+    if maskChanged {
+      maskChanged = false
+      maskTexture.replace(
+        region: MTLRegionMake2D(0, 0, maskCols, maskRows), mipmapLevel: 0, withBytes: mask,
+        bytesPerRow: maskCols)
+    }
+    let tileTextures = (overlay, maskTexture)
+    tileLock.unlock()
+    enc.setFragmentTexture(tileTextures.0, index: 2)
+    enc.setFragmentTexture(tileTextures.1, index: 3)
     if yuv {
       var m = Self.yuvMatrix(for: pixelBuffer)
       enc.setRenderPipelineState(yuvPipeline)

@@ -66,7 +66,16 @@ pub struct CnCallbacks {
   pub on_cursor_state:
     Option<extern "C" fn(ctx: *mut c_void, serial: u32, visible: bool, x: f32, y: f32)>,
   /// The host clipboard changed: `kind` 1 = UTF-8 text (not NUL-terminated).
-  pub on_clipboard: Option<extern "C" fn(ctx: *mut c_void, kind: u8, data: *const u8, len: usize)>
+  pub on_clipboard: Option<extern "C" fn(ctx: *mut c_void, kind: u8, data: *const u8, len: usize)>,
+  /// Lossless tile: exact BGRA pixels (tightly packed) for the `w`×`h`
+  /// region at (`x`, `y`) of the stream; draw them instead of the video
+  /// there until dropped. Set to ask the host for tiles.
+  pub on_tile:
+    Option<extern "C" fn(ctx: *mut c_void, x: u32, y: u32, w: u32, h: u32, bgra: *const u8)>,
+  /// Stop drawing tiles: `count` (column, row) byte pairs of 64 px tiles,
+  /// or all of them when `tiles` is NULL. Comes before the frame that
+  /// changes them.
+  pub on_drop_tiles: Option<extern "C" fn(ctx: *mut c_void, tiles: *const u8, count: usize)>
 }
 
 #[repr(C)]
@@ -184,6 +193,29 @@ impl Handler for FfiHandler {
   fn clipboard(&mut self, kind: u8, data: &[u8]) {
     if let Some(cb) = self.cbs.on_clipboard {
       cb(self.cbs.ctx, kind, data.as_ptr(), data.len());
+    }
+  }
+
+  fn wants_tiles(&self) -> bool {
+    self.cbs.on_tile.is_some() && self.cbs.on_drop_tiles.is_some()
+  }
+
+  fn tile(&mut self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8]) {
+    if let Some(cb) = self.cbs.on_tile {
+      cb(self.cbs.ctx, x, y, w, h, bgra.as_ptr());
+    }
+  }
+
+  fn drop_tiles(&mut self, tiles: Option<&[(u8, u8)]>) {
+    let Some(cb) = self.cbs.on_drop_tiles else {
+      return;
+    };
+    match tiles {
+      None => cb(self.cbs.ctx, std::ptr::null(), 0),
+      Some(list) => {
+        let flat: Vec<u8> = list.iter().flat_map(|&(c, r)| [c, r]).collect();
+        cb(self.cbs.ctx, flat.as_ptr(), list.len());
+      }
     }
   }
 

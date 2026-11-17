@@ -8,6 +8,7 @@ struct SettingsView: View {
   @AppStorage("preferLAN") private var preferLAN = true
   @AppStorage("audioMuted") private var audioMuted = false
   @AppStorage("clipboardSync") private var clipboardSync = true
+  @AppStorage("losslessTiles") private var losslessTiles = true
 
   private static let shortcuts: [(String, String)] = [
     ("M", "Controls"), ("1–9", "Display"), ("S", "Stats"), ("L", "Pointer lock"),
@@ -28,6 +29,8 @@ struct SettingsView: View {
           help: "When a host is reachable both directly and over a VPN such as Tailscale, connect directly.")
         Toggle("Mute host audio", isOn: $audioMuted)
         Toggle("Sync clipboard (text and images)", isOn: $clipboardSync)
+        toggle("Exact pixels when the screen is still", $losslessTiles,
+          help: "Once a region stops changing, the host sends its exact pixels, drawn over the video until it changes again. Uses some extra bandwidth after each change. Applies from the next connection.")
       }
       Section("Shortcuts") {
         ForEach(Self.shortcuts, id: \.0) { key, action in

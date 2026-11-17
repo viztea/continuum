@@ -87,6 +87,14 @@ typedef struct {
   void (*on_cursor_state)(void *ctx, uint32_t serial, bool visible, float x, float y);
   // Host clipboard changed: kind 1 = UTF-8 text (not NUL-terminated), 2 = PNG.
   void (*on_clipboard)(void *ctx, uint8_t kind, const uint8_t *data, size_t len);
+  // Lossless tile: exact BGRA pixels (tightly packed, valid only during the
+  // call) for the w x h region at (x, y) of the stream. Draw them instead of
+  // the video there until dropped. Set (with on_drop_tiles) to ask the host
+  // for tiles.
+  void (*on_tile)(void *ctx, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *bgra);
+  // Stop drawing tiles: `count` (column, row) byte pairs of 64 px tiles, or
+  // all of them when `tiles` is NULL. Comes before the frame that changes them.
+  void (*on_drop_tiles)(void *ctx, const uint8_t *tiles, size_t count);
 } CnCallbacks;
 
 typedef struct {

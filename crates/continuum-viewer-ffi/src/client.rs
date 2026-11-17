@@ -3,6 +3,7 @@
 //! One background thread receives and reassembles; input is sent directly
 //! from the caller's thread (no queue hop) under a short session lock.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,8 @@ use continuum_core::fec::{CompleteFrame, Reassembler, ReassemblyEvent};
 use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
-  Codec, Control, CursorShapeChunk, CursorState, DisplayList, Feedback, StreamConfig, frame_flags,
-  kind
+  Codec, Control, CursorShapeChunk, CursorState, DisplayList, Feedback, StreamConfig, TileChunk,
+  frame_flags, kind, tiles
 };
 use continuum_core::{net, now_us};
 
@@ -62,6 +63,17 @@ pub trait Handler: Send + 'static {
   /// `KIND_PNG`).
   fn clipboard(&mut self, _kind: u8, _data: &[u8]) {}
   fn frame(&mut self, frame: &Frame<'_>);
+  /// Draws lossless tiles (the host only sends them to viewers that do).
+  fn wants_tiles(&self) -> bool {
+    false
+  }
+  /// Exact pixels for the `w`×`h` region at (`x`, `y`) of the stream:
+  /// tightly packed BGRA. Draw them instead of the video there until
+  /// [`drop_tiles`](Self::drop_tiles) says otherwise.
+  fn tile(&mut self, _x: u32, _y: u32, _w: u32, _h: u32, _bgra: &[u8]) {}
+  /// Stop drawing these tiles (column, row of [`tiles::SIZE`] px tiles);
+  /// `None`: all of them. Called before the frame that changes them.
+  fn drop_tiles(&mut self, _tiles: Option<&[(u8, u8)]>) {}
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -391,6 +403,9 @@ impl Ctx {
     let mut events = Vec::new();
     let mut ready = Vec::new();
     let mut cursor = CursorAssembler::default();
+    let mut tile_in = TileAssembler::default();
+    let mut tiles_ready: Vec<(TileChunk, Vec<u8>)> = Vec::new();
+    let wants_tiles = handler.wants_tiles();
     let mut clip_in = ClipboardAssembler::default();
     let mut reasm = Reassembler::default();
     let mut au = AccessUnit::default();
@@ -414,6 +429,7 @@ impl Ctx {
       let mut cursor_state = None;
       let mut clipboard_in = None;
       let mut disconnected = false;
+      let mut ready_drop_all = false;
 
       {
         let mut guard = self.inner.session.lock().unwrap();
@@ -425,6 +441,15 @@ impl Ctx {
               if !confirmed {
                 confirmed = true;
                 handler.state(State::Connected, &host_fp);
+                if wants_tiles {
+                  let mut dg = Vec::new();
+                  if session
+                    .send_control(Control::LosslessTiles { enabled: true }, true, now, &mut dg)
+                    .is_ok()
+                  {
+                    replies.push(dg);
+                  }
+                }
               }
               match incoming {
                 Some(Incoming::Video(shard)) => {
@@ -458,6 +483,11 @@ impl Ctx {
                   }
                 }
                 Some(Incoming::Control(Control::CursorState(s))) => cursor_state = Some(s),
+                Some(Incoming::Control(Control::Tile(t))) if wants_tiles => {
+                  if let Some(done) = tile_in.push(t, now) {
+                    tiles_ready.push(done);
+                  }
+                }
                 Some(Incoming::Control(Control::TargetBitrate { bps })) => {
                   self.inner.target_bps.store(bps, Ordering::Relaxed);
                 }
@@ -577,7 +607,15 @@ impl Ctx {
               fb.record(&f, capture_local_us);
               ready.push((f, capture_local_us));
             }
-            ReassemblyEvent::Lost(id) => log::debug!("frame {id} lost"),
+            ReassemblyEvent::Lost(id) => {
+              log::debug!("frame {id} lost");
+              // It may have changed tiles we draw: drop them all, and any
+              // tile older than it that's still in flight.
+              if wants_tiles {
+                tile_in.lost(id);
+                ready_drop_all = true;
+              }
+            }
             ReassemblyEvent::NeedKeyframe |
             ReassemblyEvent::NeedRefresh |
             ReassemblyEvent::NeedInvalidate(_) => {}
@@ -586,8 +624,43 @@ impl Ctx {
       }
 
       // Outside the session lock: decoding must never block input sends.
+      if ready_drop_all {
+        handler.drop_tiles(None);
+      }
+      if config.is_some() && wants_tiles {
+        // New stream (size, display): no tile applies any more.
+        tile_in.reset();
+        handler.drop_tiles(None);
+      }
       for (f, capture_local_us) in ready.drain(..) {
-        deliver(handler, &f, capture_local_us, &mut au);
+        let mut data = &f.data[..];
+        if f.flags & frame_flags::TILES != 0 {
+          match tiles::decode(data) {
+            Ok((inv, rest)) => {
+              data = rest;
+              if wants_tiles {
+                log::debug!("frame {}: drop tiles {inv:?}", f.frame_id);
+                match &inv {
+                  tiles::Invalidate::All => handler.drop_tiles(None),
+                  tiles::Invalidate::Tiles(list) => handler.drop_tiles(Some(list))
+                }
+                tile_in.invalidated(&inv, f.frame_id);
+              }
+            }
+            Err(e) => {
+              log::warn!("frame {}: bad tile list: {e}", f.frame_id);
+              continue;
+            }
+          }
+        }
+        deliver(handler, &f, data, capture_local_us, &mut au);
+      }
+      for (t, bgra) in tiles_ready.drain(..) {
+        if tile_in.current(&t) {
+          log::trace!("tile ({}, {}) of frame {}", t.col, t.row, t.frame_id);
+          let (x, y) = (t.col as u32 * tiles::SIZE, t.row as u32 * tiles::SIZE);
+          handler.tile(x, y, t.width as u32, t.height as u32, &bgra);
+        }
       }
       if let Some(l) = displays {
         handler.displays(&l);
@@ -608,6 +681,99 @@ impl Ctx {
         return Ok("host closed the session".into());
       }
     }
+  }
+}
+
+/// Reassembles lossless tiles and decides which may still be drawn: a tile
+/// shows the content of its frame, so it's stale if a later frame changed
+/// it (an invalidation strictly after its frame) or if a frame since it was
+/// lost.
+#[derive(Default)]
+struct TileAssembler {
+  /// (frame, col, row) → (bytes, received, first chunk time).
+  partial: HashMap<(u32, u8, u8), (Vec<u8>, usize, u64)>,
+  /// Per tile: the last frame that changed it.
+  changed_at: HashMap<(u8, u8), u32>,
+  /// Every tile changed at this frame (an `All` invalidation or a loss).
+  all_changed_at: Option<u32>
+}
+
+/// Frame `a` is at or after frame `b` (ids wrap).
+fn at_or_after(a: u32, b: u32) -> bool {
+  a.wrapping_sub(b) as i32 >= 0
+}
+
+impl TileAssembler {
+  /// Add a chunk; returns the tile and its pixels (BGRA) once complete.
+  fn push(&mut self, t: TileChunk, now: u64) -> Option<(TileChunk, Vec<u8>)> {
+    // Forget tiles that never completed (lost chunks).
+    self
+      .partial
+      .retain(|_, (_, _, t0)| now.saturating_sub(*t0) < 2_000_000);
+    if !self.current(&t) {
+      return None;
+    }
+    let key = (t.frame_id, t.col, t.row);
+    let entry = self
+      .partial
+      .entry(key)
+      .or_insert_with(|| (vec![0; t.total as usize], 0, now));
+    if entry.0.len() != t.total as usize {
+      return None;
+    }
+    let end = t.offset as usize + t.data.len();
+    entry.0[t.offset as usize..end].copy_from_slice(&t.data);
+    entry.1 += t.data.len();
+    if entry.1 < t.total as usize {
+      return None;
+    }
+    let (data, ..) = self.partial.remove(&key)?;
+    let px = t.width as usize * t.height as usize;
+    let bgr = match zstd::bulk::decompress(&data, px * 3) {
+      Ok(b) if b.len() == px * 3 => b,
+      Ok(_) | Err(_) => {
+        log::warn!("bad lossless tile ({}, {})", t.col, t.row);
+        return None;
+      }
+    };
+    let mut bgra = Vec::with_capacity(px * 4);
+    for p in bgr.chunks_exact(3) {
+      bgra.extend_from_slice(&[p[0], p[1], p[2], 255]);
+    }
+    Some((t, bgra))
+  }
+
+  /// No frame after the tile's has changed it (as far as we know).
+  fn current(&self, t: &TileChunk) -> bool {
+    let after = |at: u32| at_or_after(at, t.frame_id) && at != t.frame_id;
+    !self.all_changed_at.is_some_and(after) &&
+      !self
+        .changed_at
+        .get(&(t.col, t.row))
+        .copied()
+        .is_some_and(after)
+  }
+
+  fn invalidated(&mut self, inv: &tiles::Invalidate, frame_id: u32) {
+    match inv {
+      tiles::Invalidate::All => self.all_changed_at = Some(frame_id),
+      tiles::Invalidate::Tiles(list) => {
+        for &t in list {
+          self.changed_at.insert(t, frame_id);
+        }
+      }
+    }
+  }
+
+  /// Frame `id` was lost: it may have changed any tile.
+  fn lost(&mut self, id: u32) {
+    if self.all_changed_at.is_none_or(|a| at_or_after(id, a)) {
+      self.all_changed_at = Some(id);
+    }
+  }
+
+  fn reset(&mut self) {
+    *self = Self::default();
   }
 }
 
@@ -672,6 +838,43 @@ impl CursorAssembler {
 mod tests {
   use super::*;
 
+  fn tile_chunk(frame_id: u32, col: u8, data: &[u8], offset: usize, total: usize) -> TileChunk {
+    TileChunk {
+      frame_id,
+      col,
+      row: 0,
+      width: 2,
+      height: 1,
+      total: total as u32,
+      offset: offset as u32,
+      data: data.to_vec()
+    }
+  }
+
+  #[test]
+  fn tiles_assemble_and_go_stale() {
+    let z = zstd::bulk::compress(&[1, 2, 3, 4, 5, 6], 1).unwrap();
+    let (a, b) = z.split_at(z.len() / 2);
+    let mut t = TileAssembler::default();
+    assert!(t.push(tile_chunk(10, 0, b, a.len(), z.len()), 0).is_none());
+    let (chunk, bgra) = t.push(tile_chunk(10, 0, a, 0, z.len()), 0).unwrap();
+    assert_eq!(bgra, [1, 2, 3, 255, 4, 5, 6, 255]);
+    assert!(t.current(&chunk));
+    // changed at its own frame: still the same content
+    t.invalidated(&tiles::Invalidate::Tiles(vec![(0, 0)]), 10);
+    assert!(t.current(&chunk));
+    // changed later: stale, and a late arrival of an old copy is ignored
+    t.invalidated(&tiles::Invalidate::Tiles(vec![(0, 0)]), 11);
+    assert!(!t.current(&chunk));
+    assert!(t.push(tile_chunk(10, 0, &z, 0, z.len()), 0).is_none());
+    // other tiles unaffected; a loss makes everything older stale
+    assert!(t.current(&tile_chunk(10, 1, &z, 0, z.len())));
+    t.lost(12);
+    assert!(!t.current(&tile_chunk(11, 1, &z, 0, z.len())));
+    assert!(t.current(&tile_chunk(12, 1, &z, 0, z.len())));
+    assert!(t.push(tile_chunk(13, 1, &z, 0, z.len()), 0).is_some());
+  }
+
   #[test]
   fn cursor_chunks_assemble_in_any_order() {
     let mut a = CursorAssembler::default();
@@ -718,13 +921,14 @@ fn test_drop_schedule() -> Option<(u64, u64)> {
 }
 
 fn deliver(
-  handler: &mut impl Handler, f: &CompleteFrame, capture_local_us: Option<u64>, au: &mut AccessUnit
+  handler: &mut impl Handler, f: &CompleteFrame, data: &[u8], capture_local_us: Option<u64>,
+  au: &mut AccessUnit
 ) {
   let Some(codec) = frame_flags::codec(f.flags) else {
     log::warn!("frame {} has no codec", f.frame_id);
     return;
   };
-  AccessUnit::convert(codec, &f.data, au);
+  AccessUnit::convert(codec, data, au);
   handler.frame(&Frame {
     codec,
     keyframe: f.is_keyframe(),
