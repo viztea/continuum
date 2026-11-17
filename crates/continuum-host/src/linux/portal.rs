@@ -29,7 +29,7 @@ use continuum_core::wire::DisplayInfo;
 use pipewire as pw;
 use pw::spa;
 use pw::spa::buffer::DataType;
-use pw::spa::buffer::meta::MetaCursor;
+use pw::spa::buffer::meta::{MetaCursor, MetaVideoDamage};
 use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use pw::spa::param::video::{VideoFlags, VideoFormat, VideoInfoRaw};
 use pw::spa::pod::{ChoiceValue, Pod, Property, PropertyFlags, Value};
@@ -37,7 +37,8 @@ use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle};
 
 use crate::capture::cursor::{CursorFeed, CursorPos, to_bgra};
 use crate::capture::{
-  DisplayRegistry, Frame, FrameSlot, PixelLayout, Source, VIRTUAL_DISPLAY_ID, VirtualDisplay
+  Damage, DisplayRegistry, Frame, FrameSlot, PixelLayout, Rect, Source, VIRTUAL_DISPLAY_ID,
+  VirtualDisplay, add_damage
 };
 use crate::input::keymap::{button_to_evdev, hid_to_evdev};
 use crate::input::{Held, InputSink, WheelAccumulator};
@@ -337,7 +338,11 @@ struct StreamData {
   /// "cursor-only update, no new picture".
   dmabuf_sizes_reported: bool,
   /// (frames, import time sum us, window start us) for periodic stats.
-  window: (u64, u64, u64)
+  window: (u64, u64, u64),
+  /// Damage of buffers since the last published frame (None: unknown).
+  damage: Damage,
+  /// Logged whether the compositor reports damage.
+  damage_logged: bool
 }
 
 fn serialize(obj: spa::pod::Object) -> Result<Vec<u8>> {
@@ -458,6 +463,53 @@ fn cursor_meta_object() -> spa::pod::Object {
       ),
     ]
   }
+}
+
+/// Ask for damage rects (what changed since the previous buffer) on each
+/// buffer. KWin sends up to 15, or their bounding box.
+fn damage_meta_object() -> spa::pod::Object {
+  use spa::sys::*;
+  let size = |n: i32| n * std::mem::size_of::<spa_meta_region>() as i32;
+  spa::pod::Object {
+    type_: SPA_TYPE_OBJECT_ParamMeta,
+    id: SPA_PARAM_Meta,
+    properties: vec![
+      prop(SPA_PARAM_META_type, Value::Id(Id(SPA_META_VideoDamage))),
+      prop(
+        SPA_PARAM_META_size,
+        Value::Choice(ChoiceValue::Int(choice(ChoiceEnum::Range {
+          default: size(16),
+          min: size(1),
+          max: size(16)
+        })))
+      ),
+    ]
+  }
+}
+
+/// Damage gathered for the frame being published; resets the gathering.
+/// A new picture with no rects at all is treated as unknown.
+fn take_damage(d: &mut Damage) -> Damage {
+  std::mem::replace(d, Some(Vec::new())).filter(|v| !v.is_empty())
+}
+
+/// A buffer's damage rects; `None` when the compositor didn't send any.
+fn read_damage(buffer: &pw::buffer::Buffer<'_>) -> Damage {
+  let meta = buffer.find_meta::<MetaVideoDamage>()?;
+  Some(
+    meta
+      .iter()
+      .map(|r| {
+        let (p, s) = (r.position(), r.size());
+        Rect {
+          x: p.x.max(0) as u32,
+          y: p.y.max(0) as u32,
+          w: s.width,
+          h: s.height
+        }
+      })
+      .collect()
+  )
 }
 
 /// Pull cursor position/shape from a buffer's metadata into the feed.
@@ -604,7 +656,9 @@ fn open_stream(
     window: (0, 0, 0),
     cursor: ctx.cursor.clone(),
     cursor_has_image: true,
-    dmabuf_sizes_reported: false
+    dmabuf_sizes_reported: false,
+    damage: None,
+    damage_logged: false
   };
   let listener = stream
     .add_local_listener_with_user_data(data)
@@ -638,7 +692,7 @@ fn open_stream(
           "shared memory".into()
         }
       );
-      let mut params = vec![buffers_object(ud.dmabuf)];
+      let mut params = vec![buffers_object(ud.dmabuf), damage_meta_object()];
       if ud.cursor.is_some() {
         params.push(cursor_meta_object());
       }
@@ -651,6 +705,20 @@ fn open_stream(
       if ud.cursor.is_some() && ud.slot.active() == ud.display {
         read_cursor(&buffer, ud);
       }
+      // Collect damage from every buffer, also ones not published, so the
+      // next published frame covers all change since the last one.
+      let damage = read_damage(&buffer);
+      if !ud.damage_logged && ud.slot.active() == ud.display {
+        ud.damage_logged = true;
+        match &damage {
+          Some(_) => log::info!("display {}: compositor reports damage", ud.display),
+          None => log::info!(
+            "display {}: no damage info; whole frames count as changed",
+            ud.display
+          )
+        }
+      }
+      add_damage(&mut ud.damage, &damage);
       let Some(layout) = ud.layout else { return };
       // Inactive displays only refresh their standby frame now and then.
       let now = now_us();
@@ -736,7 +804,8 @@ fn open_stream(
                 layout,
                 capture_us: t0,
                 data: Vec::new(),
-                gpu: Some(frame)
+                gpu: Some(frame),
+                damage: take_damage(&mut ud.damage)
               }
             );
           }
@@ -776,7 +845,8 @@ fn open_stream(
           layout,
           capture_us: now,
           data: buf,
-          gpu: None
+          gpu: None,
+          damage: take_damage(&mut ud.damage)
         }
       );
     })

@@ -10,7 +10,7 @@ use continuum_core::wire::Codec;
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::{self as ff, Dictionary, Rational, ffi};
 
-use crate::capture::{Frame, PixelLayout};
+use crate::capture::{Frame, PixelLayout, Rect};
 
 #[derive(Clone, Debug)]
 pub struct EncoderConfig {
@@ -46,7 +46,95 @@ pub struct EncoderConfig {
   #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
   pub aq_spatial: bool,
   #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-  pub aq_temporal: bool
+  pub aq_temporal: bool,
+  /// Accept per-region QP offsets ([`QpHint`]). Direct NVENC.
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub region_qp: bool
+}
+
+/// Side of a [`RegionMask`] cell in pixels. Divides the encoders' block
+/// sizes (16 px H.264 macroblocks, 32 px HEVC coding tree blocks).
+pub const MASK_CELL: u32 = 16;
+
+/// Which parts of a frame changed, on a 16 px grid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionMask {
+  cols: u32,
+  rows: u32,
+  cells: Vec<bool>
+}
+
+impl RegionMask {
+  /// An empty mask for a `w`×`h` frame.
+  pub fn new(w: u32, h: u32) -> Self {
+    let (cols, rows) = (w.div_ceil(MASK_CELL), h.div_ceil(MASK_CELL));
+    Self {
+      cols,
+      rows,
+      cells: vec![false; (cols * rows) as usize]
+    }
+  }
+
+  /// Covers a `w`×`h` frame.
+  pub fn fits(&self, w: u32, h: u32) -> bool {
+    self.cols == w.div_ceil(MASK_CELL) && self.rows == h.div_ceil(MASK_CELL)
+  }
+
+  pub fn clear(&mut self) {
+    self.cells.fill(false);
+  }
+
+  pub fn fill(&mut self) {
+    self.cells.fill(true);
+  }
+
+  pub fn add(&mut self, r: Rect) {
+    if r.w == 0 || r.h == 0 {
+      return;
+    }
+    let c0 = (r.x / MASK_CELL).min(self.cols);
+    let c1 = (r.x + r.w).div_ceil(MASK_CELL).min(self.cols);
+    let r0 = (r.y / MASK_CELL).min(self.rows);
+    let r1 = (r.y + r.h).div_ceil(MASK_CELL).min(self.rows);
+    for row in r0..r1 {
+      let base = (row * self.cols) as usize;
+      self.cells[base + c0 as usize..base + c1 as usize].fill(true);
+    }
+  }
+
+  pub fn union(&mut self, o: &RegionMask) {
+    for (a, b) in self.cells.iter_mut().zip(&o.cells) {
+      *a |= *b;
+    }
+  }
+
+  pub fn is_empty(&self) -> bool {
+    !self.cells.contains(&true)
+  }
+
+  /// Fraction of the frame marked.
+  pub fn coverage(&self) -> f32 {
+    self.cells.iter().filter(|&&c| c).count() as f32 / self.cells.len().max(1) as f32
+  }
+
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  /// Is any cell under the `block`-px square at pixel (`x`, `y`) marked?
+  pub fn touches(&self, x: u32, y: u32, block: u32) -> bool {
+    let c0 = x / MASK_CELL;
+    let c1 = (x + block).div_ceil(MASK_CELL).min(self.cols);
+    let r0 = y / MASK_CELL;
+    let r1 = (y + block).div_ceil(MASK_CELL).min(self.rows);
+    (r0..r1).any(|r| (c0..c1).any(|c| self.cells[(r * self.cols + c) as usize]))
+  }
+}
+
+/// Per-region quality for one picture: a QP offset for blocks touching the
+/// mask, another for the rest (negative = sharper).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct QpHint<'a> {
+  pub mask: &'a RegionMask,
+  pub inside: i8,
+  pub outside: i8
 }
 
 /// A piece of an encoded frame, handed out as soon as it exists.
@@ -77,10 +165,19 @@ pub trait VideoEncoder: Send {
   fn set_bitrate(&mut self, _bps: u64) -> bool {
     false
   }
+  /// Takes [`QpHint`]s.
+  fn region_qp(&self) -> bool {
+    false
+  }
+  /// Average QP of the last encoded frame, where known.
+  fn last_qp(&self) -> Option<u32> {
+    None
+  }
   /// Encode `frame`, calling `emit` for each part as it becomes available
-  /// (the last one flagged).
+  /// (the last one flagged). `hint` shifts quality between regions.
   fn encode(
-    &mut self, frame: &Frame, force_keyframe: bool, emit: &mut dyn FnMut(EncodedPart<'_>)
+    &mut self, frame: &Frame, force_keyframe: bool, hint: Option<&QpHint<'_>>,
+    emit: &mut dyn FnMut(EncodedPart<'_>)
   ) -> Result<()>;
 }
 
@@ -111,7 +208,8 @@ impl VideoEncoder for Encoder {
   }
 
   fn encode(
-    &mut self, frame: &Frame, force_keyframe: bool, emit: &mut dyn FnMut(EncodedPart<'_>)
+    &mut self, frame: &Frame, force_keyframe: bool, _hint: Option<&QpHint<'_>>,
+    emit: &mut dyn FnMut(EncodedPart<'_>)
   ) -> Result<()> {
     // FFmpeg hands out whole frames: one part each.
     self.encode_packets(frame, force_keyframe, |data, keyframe| {
@@ -613,5 +711,30 @@ fn copy_packed(src: &Frame, dst: &mut ff::frame::Video) {
   for y in 0..src.height as usize {
     out[y * dst_stride..y * dst_stride + row]
       .copy_from_slice(&src.data[y * src.stride..y * src.stride + row]);
+  }
+}
+
+#[cfg(test)]
+mod region_tests {
+  use super::*;
+
+  #[test]
+  fn mask_marks_cells_and_blocks() {
+    let mut m = RegionMask::new(100, 40); // 7×3 cells
+    assert!(m.is_empty());
+    m.add(Rect { x: 17, y: 0, w: 2, h: 1 });
+    assert!(!m.touches(0, 0, 16));
+    assert!(m.touches(16, 0, 16));
+    assert!(m.touches(0, 0, 32)); // a 32 px block spans cells 0 and 1
+    assert!(!m.touches(32, 0, 32));
+    // rects past the edge are clipped
+    m.add(Rect { x: 90, y: 30, w: 500, h: 500 });
+    assert!(m.touches(96, 32, 16));
+    assert!(m.touches(96, 32, 32));
+    let mut n = RegionMask::new(100, 40);
+    n.union(&m);
+    assert_eq!(n, m);
+    n.fill();
+    assert_eq!(n.coverage(), 1.0);
   }
 }

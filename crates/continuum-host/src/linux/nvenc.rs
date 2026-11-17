@@ -33,7 +33,7 @@ use ffmpeg_next::ffi;
 use sys::*;
 
 use crate::capture::{Frame, PixelLayout};
-use crate::encode::{EncodedPart, EncoderConfig, VideoEncoder};
+use crate::encode::{EncodedPart, EncoderConfig, QpHint, VideoEncoder};
 use crate::linux::gpu::Cuda;
 
 const API_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
@@ -230,7 +230,13 @@ pub struct NvencEncoder {
   subframe: bool,
   frame_count: u64,
   /// Log the readback progression for the first few frames (diagnostics).
-  trace_frames: u32
+  trace_frames: u32,
+  /// Per-block QP offsets enabled (`qpMapMode` DELTA); the block side in
+  /// pixels (H.264 macroblock 16, HEVC CTB 32) and the map's storage.
+  region_qp: bool,
+  qp_block: u32,
+  qp_map: Vec<i8>,
+  last_qp: Option<u32>
 }
 
 // Used only from the video thread.
@@ -306,7 +312,11 @@ impl NvencEncoder {
         slices: cfg.slices.max(1),
         subframe: false,
         frame_count: 0,
-        trace_frames: 3
+        trace_frames: 3,
+        region_qp: cfg.region_qp,
+        qp_block: if cfg.codec == Codec::Hevc { 32 } else { 16 },
+        qp_map: Vec::new(),
+        last_qp: None
       };
       enc.push()?;
       let r = enc.init(cfg, codec);
@@ -457,6 +467,10 @@ impl NvencEncoder {
       if cfg.aq_temporal {
         rc.set_enableTemporalAQ(1);
       }
+      if self.region_qp {
+        // Per-block offsets on top of rate control's QP (QpHint).
+        rc.qpMapMode = _NV_ENC_QP_MAP_MODE_NV_ENC_QP_MAP_DELTA;
+      }
 
       let slice_mode = 3; // fixed number of slices per picture
       let slice_data = self.slices;
@@ -495,6 +509,8 @@ impl NvencEncoder {
           // are invalidated.
           h.maxNumRefFramesInDPB = DPB_FRAMES;
         }
+        // Fixed 32×32 CTBs (the only size NVENC supports) for the QP map.
+        h.maxCUSize = _NV_ENC_HEVC_CUSIZE_NV_ENC_HEVC_CUSIZE_32x32;
         if self.yuv444 {
           // NVENC converts the RGB input to full-resolution 4:4:4 itself.
           h.set_chromaFormatIDC(3);
@@ -596,8 +612,25 @@ impl NvencEncoder {
     }
   }
 
+  /// Fill `qp_map` from `hint`: one offset per block, raster order.
+  fn build_qp_map(&mut self, hint: &QpHint<'_>) {
+    let b = self.qp_block;
+    let (cols, rows) = (self.width.div_ceil(b), self.height.div_ceil(b));
+    self.qp_map.clear();
+    for r in 0..rows {
+      for c in 0..cols {
+        self.qp_map.push(if hint.mask.touches(c * b, r * b, b) {
+          hint.inside
+        } else {
+          hint.outside
+        });
+      }
+    }
+  }
+
   unsafe fn encode_inner(
-    &mut self, frame: &Frame, force_keyframe: bool, emit: &mut dyn FnMut(EncodedPart<'_>)
+    &mut self, frame: &Frame, force_keyframe: bool, hint: Option<&QpHint<'_>>,
+    emit: &mut dyn FnMut(EncodedPart<'_>)
   ) -> Result<()> {
     unsafe {
       let gpu = frame
@@ -638,6 +671,13 @@ impl NvencEncoder {
         pictureStruct: _NV_ENC_PIC_STRUCT_NV_ENC_PIC_STRUCT_FRAME,
         ..Default::default()
       };
+      if self.region_qp &&
+        let Some(h) = hint
+      {
+        self.build_qp_map(h);
+        pic.qpDeltaMap = self.qp_map.as_mut_ptr();
+        pic.qpDeltaMapSize = self.qp_map.len() as u32;
+      }
       self.frame_count += 1;
       let r = check(
         nv!(self.api, nvEncEncodePicture(self.encoder, &mut pic)),
@@ -687,6 +727,7 @@ impl NvencEncoder {
         let size = lock.bitstreamSizeInBytes as usize;
         let done = blocking || lock.numSlices >= self.slices;
         if done {
+          self.last_qp = Some(lock.frameAvgQP);
           self.note_qp(lock.frameAvgQP);
         }
         if trace {
@@ -778,6 +819,14 @@ impl VideoEncoder for NvencEncoder {
     }
   }
 
+  fn region_qp(&self) -> bool {
+    self.region_qp
+  }
+
+  fn last_qp(&self) -> Option<u32> {
+    self.last_qp
+  }
+
   fn invalidate(&mut self, from: u64, to: u64) -> bool {
     // Only the newest DPB_FRAMES frames can be references; if the loss is
     // older than that, nothing usable is left.
@@ -809,10 +858,11 @@ impl VideoEncoder for NvencEncoder {
   }
 
   fn encode(
-    &mut self, frame: &Frame, force_keyframe: bool, emit: &mut dyn FnMut(EncodedPart<'_>)
+    &mut self, frame: &Frame, force_keyframe: bool, hint: Option<&QpHint<'_>>,
+    emit: &mut dyn FnMut(EncodedPart<'_>)
   ) -> Result<()> {
     self.push()?;
-    let r = unsafe { self.encode_inner(frame, force_keyframe, emit) };
+    let r = unsafe { self.encode_inner(frame, force_keyframe, hint, emit) };
     self.pop();
     r.context("direct NVENC")
   }

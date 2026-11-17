@@ -28,9 +28,10 @@ use crate::capture::audio::EncodedAudio;
 use crate::capture::clipboard::Content;
 use crate::capture::cursor::{CursorFeed, CursorPos};
 use crate::capture::{
-  DisplayRegistry, Frame, FrameSlot, Source, StreamHooks, VIRTUAL_DISPLAY_ID, VirtualDisplay
+  Damage, DisplayRegistry, Frame, FrameSlot, Source, StreamHooks, VIRTUAL_DISPLAY_ID,
+  VirtualDisplay, add_damage
 };
-use crate::encode::{EncodedPart, EncoderConfig, VideoEncoder, open_encoder};
+use crate::encode::{EncodedPart, EncoderConfig, QpHint, RegionMask, VideoEncoder, open_encoder};
 use crate::input::{InputSink, SinkCmd};
 use crate::trust::TrustStore;
 
@@ -42,8 +43,26 @@ pub struct ServerConfig {
   /// Keep encoding the last frame this long after the screen stops changing.
   pub idle_tail: Duration,
   /// Adaptive bitrate (None: fixed at the configured bitrate).
-  pub abr: Option<Sensitivity>
+  pub abr: Option<Sensitivity>,
+  /// QP offsets per frame: (blocks that changed, blocks that didn't).
+  pub damage_qp: Option<(i8, i8)>,
+  /// Sharpen what changed once the screen settles.
+  pub refine: Option<Refine>
 }
+
+/// Static refinement: once nothing has changed for `after`, re-encode the
+/// last frame `frames` times with `delta` on everything that changed since
+/// the last refinement, at `boost` × the bitrate.
+#[derive(Clone, Copy, Debug)]
+pub struct Refine {
+  pub after: Duration,
+  pub frames: u32,
+  pub delta: i8,
+  pub boost: f32
+}
+
+/// No refinement for this long after adaptive bitrate cuts (congestion).
+const REFINE_AFTER_CUT: Duration = Duration::from_secs(2);
 
 const PEER_TIMEOUT_US: u64 = 5_000_000;
 const SOCKET_BUFFER: usize = 8 << 20;
@@ -781,17 +800,35 @@ fn video_loop(
   // Frame id of the current encoder's first frame (encode index 0), to map
   // the viewer's lost frame ids onto encoder timestamps for invalidation.
   let mut encoder_base: u32 = 0;
+  // Change since the last encoded frame (None: unknown, all of it), that
+  // change on the region grid, and everything changed since the last
+  // refinement.
+  let mut damage: Damage = None;
+  let mut changed = RegionMask::default();
+  let mut dirty = RegionMask::default();
+  let mut last_change = Instant::now();
+  // Refinement frames still to encode, and what they've cost so far.
+  let mut refine_left: u32 = 0;
+  let mut refine_cost = (0usize, 0.0f32);
+  // Bitrate the controller last asked for; a cut means congestion.
+  let mut prev_want = enc_cfg.bitrate;
+  let mut last_cut: Option<Instant> = None;
+  let trace_qp = std::env::var_os("CONTINUUM_TRACE_QP").is_some();
 
   loop {
     let tail = tail_until.is_some_and(|t| Instant::now() < t);
-    let wait = if pending || refresh_left > 0 || tail {
+    let wait = if pending || refresh_left > 0 || refine_left > 0 || tail {
       next_due.saturating_duration_since(Instant::now())
     } else {
       Duration::from_millis(20)
     };
     let fresh = source.slot.take(wait.max(Duration::from_micros(200)));
-    if let Some(f) = fresh {
+    if let Some((f, d)) = fresh {
       pending = true;
+      add_damage(&mut damage, &d);
+      last_change = Instant::now();
+      // New change interrupts refinement; the area stays dirty.
+      refine_left = 0;
       if !cfg.idle_tail.is_zero() {
         tail_until = Some(Instant::now() + cfg.idle_tail);
       }
@@ -803,6 +840,11 @@ fn video_loop(
       continue;
     };
     let Some(frame) = &last else { continue };
+    if !dirty.fits(frame.width, frame.height) {
+      dirty = RegionMask::new(frame.width, frame.height);
+      dirty.fill();
+      changed = RegionMask::new(frame.width, frame.height);
+    }
 
     // A static desktop produces no new frames; re-encode the last one when the
     // viewer needs a keyframe so it can recover.
@@ -836,7 +878,19 @@ fn video_loop(
       }
     }
     let now = Instant::now();
-    let flush = (refresh_left > 0 || tail_until.is_some_and(|t| now < t)) && now >= next_due;
+    if let Some(r) = cfg.refine &&
+      refine_left == 0 &&
+      !pending &&
+      !dirty.is_empty() &&
+      now.duration_since(last_change) >= r.after &&
+      last_cut.is_none_or(|t| now.duration_since(t) >= REFINE_AFTER_CUT) &&
+      encoder.as_ref().is_some_and(|e| e.region_qp())
+    {
+      refine_left = r.frames;
+      refine_cost = (0, dirty.coverage());
+    }
+    let flush = (refresh_left > 0 || refine_left > 0 || tail_until.is_some_and(|t| now < t)) &&
+      now >= next_due;
     if !force_key && !recovered && !flush && (!pending || now < next_due) {
       continue;
     }
@@ -871,10 +925,20 @@ fn video_loop(
       force_key = true;
     }
     let want = shared.target_bps.load(Ordering::Relaxed);
-    if want != applied_bps {
+    if want < prev_want {
+      last_cut = Some(now);
+      refine_left = 0;
+    }
+    prev_want = want;
+    // Refinement frames get a short burst of extra bitrate.
+    let target = match cfg.refine {
+      Some(r) if refine_left > 0 => (want as f64 * r.boost as f64) as u64,
+      _ => want
+    };
+    if target != applied_bps {
       let enc = encoder.as_mut().unwrap();
-      if enc.set_bitrate(want) {
-        applied_bps = want;
+      if enc.set_bitrate(target) {
+        applied_bps = target;
       } else if !abr_unsupported_logged {
         abr_unsupported_logged = true;
         log::info!("this encoder can't change bitrate live; adaptive bitrate is off");
@@ -892,14 +956,41 @@ fn video_loop(
       0
     };
 
+    // Where this frame changed, and where to spend its bits.
+    match &damage {
+      Some(rects) if !force_key && !recovered => {
+        changed.clear();
+        for r in rects {
+          changed.add(*r);
+        }
+      }
+      _ => changed.fill()
+    }
+    dirty.union(&changed);
+    let refining = refine_left > 0 && !force_key && !recovered;
+    let calm = cfg.damage_qp.map_or(0, |d| d.1);
+    let hint = match (cfg.refine, cfg.damage_qp) {
+      (Some(r), _) if refining => Some(QpHint { mask: &dirty, inside: r.delta, outside: calm }),
+      (_, Some((inside, outside))) if damage.is_some() && !force_key && !recovered => {
+        Some(QpHint { mask: &changed, inside, outside })
+      }
+      _ => None
+    };
+    let coverage = changed.coverage();
+    let unknown = damage.is_none();
+
     // Parts go out the moment the encoder produces them (one per slice with
     // direct NVENC), so transmission overlaps the rest of the encode.
     let t0 = now_us();
+    let mut encoded = 0usize;
     let mut part: u8 = 0;
     let mut frame_bytes = 0usize;
     let mut first_part_us = 0u64;
     let mut fec_err = None;
-    enc.encode(frame, force_key, &mut |p: EncodedPart<'_>| {
+    enc.encode(frame, force_key, hint.as_ref(), &mut |p: EncodedPart<
+      '_
+    >| {
+      encoded += p.data.len();
       if part == 0 {
         first_part_us = now_us() - t0;
       }
@@ -961,6 +1052,45 @@ fn video_loop(
     })?;
     if let Some(e) = fec_err {
       return Err(e.into());
+    }
+    damage = Some(Vec::new());
+    let qp = enc.last_qp();
+    if trace_qp {
+      log::info!(
+        "frame {}: {} B, QP {}, {}, changed {:.0}%{}",
+        frame_id.wrapping_sub(1),
+        encoded,
+        qp.map_or("?".into(), |q| q.to_string()),
+        if force_key {
+          "keyframe"
+        } else if refining {
+          "refine"
+        } else if hint.is_some() {
+          "region QP"
+        } else {
+          "plain"
+        },
+        coverage * 100.0,
+        if unknown { " (unknown)" } else { "" }
+      );
+    }
+    if refining {
+      refine_left -= 1;
+      refine_cost.0 += encoded;
+      if refine_left == 0 {
+        log::log!(
+          if trace_qp {
+            log::Level::Info
+          } else {
+            log::Level::Debug
+          },
+          "refined {:.0}% of the screen: {} KiB, last QP {}",
+          refine_cost.1 * 100.0,
+          refine_cost.0 / 1024,
+          qp.map_or("?".into(), |q| q.to_string())
+        );
+        dirty.clear();
+      }
     }
   }
 }

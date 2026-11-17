@@ -166,6 +166,27 @@ struct Args {
   /// Direct NVENC adaptive quantization.
   #[arg(long, value_enum, default_value_t = Aq::Off)]
   aq: Aq,
+  /// Per-frame QP offsets from the compositor's damage, as
+  /// "CHANGED,UNCHANGED" (e.g. "-4,4": sharper where the screen changed),
+  /// or "off". Measured worse than refinement alone; experimental. Direct
+  /// NVENC.
+  #[arg(long, default_value = "off", value_parser = parse_damage_qp, allow_hyphen_values = true)]
+  damage_qp: DamageQp,
+  /// Static refinement: this long after the screen stops changing,
+  /// re-encode what changed since the last refinement at higher quality.
+  /// 0 = off. Direct NVENC.
+  #[arg(long, default_value_t = 100)]
+  refine_ms: u32,
+  /// QP offset for refinement frames.
+  #[arg(long, default_value_t = -12, allow_hyphen_values = true)]
+  refine_delta: i8,
+  /// Refinement frames per settle.
+  #[arg(long, default_value_t = 2)]
+  refine_frames: u32,
+  /// Bitrate multiplier while refining (skipped for 2 s after adaptive
+  /// bitrate cuts).
+  #[arg(long, default_value_t = 2.0)]
+  refine_boost: f32,
   /// Use FFmpeg's NVENC wrapper instead of driving NVENC directly (no
   /// per-slice sending).
   #[arg(long)]
@@ -445,7 +466,8 @@ fn main() -> Result<()> {
     nvenc_preset: args.nvenc_preset,
     min_qp: args.min_qp,
     aq_spatial: args.aq != Aq::Off,
-    aq_temporal: args.aq == Aq::Temporal
+    aq_temporal: args.aq == Aq::Temporal,
+    region_qp: args.damage_qp.0.is_some() || args.refine_ms > 0
   };
   let server_cfg = server::ServerConfig {
     bind: args.bind,
@@ -456,6 +478,13 @@ fn main() -> Result<()> {
       .pace_mbps
       .map(|m| m as u64 * 1_000_000)
       .unwrap_or((bitrate * 4).max(200_000_000)),
+    damage_qp: args.damage_qp.0,
+    refine: (args.refine_ms > 0).then(|| server::Refine {
+      after: std::time::Duration::from_millis(args.refine_ms as u64),
+      frames: args.refine_frames.max(1),
+      delta: args.refine_delta,
+      boost: args.refine_boost.clamp(1.0, 4.0)
+    }),
     abr: match args.abr {
       AbrArg::Sensitive => Some(continuum_core::abr::Sensitivity::Sensitive),
       AbrArg::Relaxed => Some(continuum_core::abr::Sensitivity::Relaxed),
@@ -480,4 +509,25 @@ fn main() -> Result<()> {
     source,
     input_sink
   )
+}
+
+/// `--damage-qp`: "off" or "CHANGED,UNCHANGED" QP offsets.
+#[derive(Clone, Copy, Debug)]
+struct DamageQp(Option<(i8, i8)>);
+
+fn parse_damage_qp(s: &str) -> Result<DamageQp, String> {
+  if s == "off" {
+    return Ok(DamageQp(None));
+  }
+  let (a, b) = s
+    .split_once(',')
+    .ok_or("expected \"off\" or \"CHANGED,UNCHANGED\", e.g. \"-4,4\"")?;
+  let q = |v: &str| -> Result<i8, String> {
+    let v: i8 = v.trim().parse().map_err(|e| format!("{v}: {e}"))?;
+    if !(-51..=51).contains(&v) {
+      return Err(format!("{v}: QP offsets are -51..51"));
+    }
+    Ok(v)
+  };
+  Ok(DamageQp(Some((q(a)?, q(b)?))))
 }

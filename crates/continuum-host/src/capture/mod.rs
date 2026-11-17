@@ -23,6 +23,44 @@ pub enum PixelLayout {
   Rgbx
 }
 
+/// A changed area of a frame, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+  pub x: u32,
+  pub y: u32,
+  pub w: u32,
+  pub h: u32
+}
+
+impl Rect {
+  pub fn bounds(self, o: Rect) -> Rect {
+    let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+    let r = (self.x + self.w).max(o.x + o.w);
+    let b = (self.y + self.h).max(o.y + o.h);
+    Rect { x, y, w: r - x, h: b - y }
+  }
+}
+
+/// What changed since the previous frame; `None` when unknown (all of it).
+pub type Damage = Option<Vec<Rect>>;
+
+/// Most rects kept while merging damage; beyond that, their bounding box.
+const MAX_DAMAGE_RECTS: usize = 64;
+
+/// Add `more` to `into`. Unknown damage stays unknown.
+pub fn add_damage(into: &mut Damage, more: &Damage) {
+  match (into.as_mut(), more) {
+    (Some(v), Some(m)) => {
+      v.extend_from_slice(m);
+      if v.len() > MAX_DAMAGE_RECTS {
+        let b = v.iter().copied().reduce(Rect::bounds);
+        *v = b.into_iter().collect();
+      }
+    }
+    _ => *into = None
+  }
+}
+
 pub struct Frame {
   pub width: u32,
   pub height: u32,
@@ -33,7 +71,9 @@ pub struct Frame {
   /// Packed pixels in CPU memory (empty when `gpu` is set).
   pub data: Vec<u8>,
   /// Zero-copy path: a hardware frame (e.g. CUDA) the encoder takes as-is.
-  pub gpu: Option<ffmpeg_next::frame::Video>
+  pub gpu: Option<ffmpeg_next::frame::Video>,
+  /// What changed since the previous frame the source produced.
+  pub damage: Damage
 }
 
 // SAFETY: the hardware frame is a refcounted handle; it is only read (encoded)
@@ -47,7 +87,9 @@ pub const STANDBY_INTERVAL_US: u64 = 500_000;
 
 struct Entry {
   frame: Arc<Frame>,
-  fresh: bool
+  fresh: bool,
+  /// Change since the consumer last took this display's frame.
+  damage: Damage
 }
 
 #[derive(Default)]
@@ -91,8 +133,17 @@ impl FrameSlot {
   pub fn publish(&self, display: u32, frame: Frame) {
     let (m, cv) = &*self.inner;
     let mut g = m.lock().unwrap();
-    let entry = Entry { frame: Arc::new(frame), fresh: true };
-    if let Some(old) = g.frames.insert(display, entry) &&
+    let old = g.frames.remove(&display);
+    let mut damage = frame.damage.clone();
+    if let Some(o) = old.as_ref().filter(|o| o.fresh) {
+      // The replaced frame was never taken: its change still counts.
+      let mut d = o.damage.clone();
+      add_damage(&mut d, &damage);
+      damage = d;
+    }
+    let entry = Entry { frame: Arc::new(frame), fresh: true, damage };
+    g.frames.insert(display, entry);
+    if let Some(old) = old &&
       let Ok(f) = Arc::try_unwrap(old.frame) &&
       g.free.len() < 4
     {
@@ -110,12 +161,14 @@ impl FrameSlot {
     g.active = display;
     if let Some(e) = g.frames.get_mut(&display) {
       e.fresh = true;
+      e.damage = None; // the viewer was showing another display
     }
     cv.notify_one();
   }
 
-  /// Wait up to `timeout` for a new frame of the active display.
-  pub fn take(&self, timeout: Duration) -> Option<Arc<Frame>> {
+  /// Wait up to `timeout` for a new frame of the active display, with what
+  /// changed since the last one taken.
+  pub fn take(&self, timeout: Duration) -> Option<(Arc<Frame>, Damage)> {
     let (m, cv) = &*self.inner;
     let g = m.lock().unwrap();
     let (mut g, _) = cv
@@ -126,7 +179,8 @@ impl FrameSlot {
     let active = g.active;
     let e = g.frames.get_mut(&active).filter(|e| e.fresh)?;
     e.fresh = false;
-    Some(e.frame.clone())
+    let damage = std::mem::replace(&mut e.damage, Some(Vec::new()));
+    Some((e.frame.clone(), damage))
   }
 
   /// Return a consumed frame; its buffer is reused if nothing else holds it.
@@ -257,8 +311,37 @@ mod tests {
       layout: PixelLayout::Bgra,
       capture_us: 0,
       data: vec![0; 4],
-      gpu: None
+      gpu: None,
+      damage: Some(vec![Rect { x: w, y: 0, w: 1, h: 1 }])
     }
+  }
+
+  #[test]
+  fn damage_accumulates_until_taken() {
+    let slot = FrameSlot::new(0);
+    slot.publish(0, frame(1));
+    slot.publish(0, frame(2));
+    let (f, d) = slot.take(Duration::ZERO).unwrap();
+    assert_eq!(f.width, 2);
+    assert_eq!(d.unwrap().len(), 2);
+    slot.publish(0, frame(3));
+    assert_eq!(slot.take(Duration::ZERO).unwrap().1.unwrap().len(), 1);
+    // switching back: the viewer saw something else, so all of it changed
+    slot.select(0);
+    assert!(slot.take(Duration::ZERO).unwrap().1.is_none());
+  }
+
+  #[test]
+  fn many_rects_collapse_to_bounds() {
+    let mut d: Damage = Some(Vec::new());
+    for i in 0..(MAX_DAMAGE_RECTS as u32 + 1) {
+      add_damage(&mut d, &Some(vec![Rect { x: i, y: i, w: 1, h: 1 }]));
+    }
+    let n = MAX_DAMAGE_RECTS as u32 + 1;
+    assert_eq!(d.unwrap(), vec![Rect { x: 0, y: 0, w: n, h: n }]);
+    let mut d: Damage = Some(Vec::new());
+    add_damage(&mut d, &None);
+    assert!(d.is_none());
   }
 
   #[test]
@@ -267,7 +350,7 @@ mod tests {
     slot.publish(1, frame(11));
     assert!(slot.take(Duration::ZERO).is_none());
     slot.publish(0, frame(10));
-    assert_eq!(slot.take(Duration::ZERO).unwrap().width, 10);
+    assert_eq!(slot.take(Duration::ZERO).unwrap().0.width, 10);
     assert!(slot.take(Duration::ZERO).is_none());
   }
 
@@ -276,12 +359,12 @@ mod tests {
     let slot = FrameSlot::new(0);
     slot.publish(0, frame(10));
     slot.publish(1, frame(11));
-    assert_eq!(slot.take(Duration::ZERO).unwrap().width, 10);
+    assert_eq!(slot.take(Duration::ZERO).unwrap().0.width, 10);
     slot.select(1);
-    assert_eq!(slot.take(Duration::ZERO).unwrap().width, 11);
+    assert_eq!(slot.take(Duration::ZERO).unwrap().0.width, 11);
     // back to a display that was already consumed and is static
     slot.select(0);
-    assert_eq!(slot.take(Duration::ZERO).unwrap().width, 10);
+    assert_eq!(slot.take(Duration::ZERO).unwrap().0.width, 10);
   }
 
   fn info(id: u32, is_virtual: bool) -> DisplayInfo {

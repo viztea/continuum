@@ -75,7 +75,8 @@ fn run(slot: FrameSlot, sizes: &[(u32, u32)], fps: u32) {
         layout: PixelLayout::Bgra,
         capture_us: now_us(),
         data,
-        gpu: None
+        gpu: None,
+        damage: None
       }
     );
     n += 1;
