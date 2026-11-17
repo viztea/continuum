@@ -1,0 +1,579 @@
+//! Frame ⇄ shards with Reed-Solomon (Leopard GF(2^16), up to 32768 shards).
+//!
+//! A frame of `L` bytes becomes `K = ceil(L / S)` data shards of `S` bytes
+//! (last one zero-padded) plus `M` parity shards. Any `K` of the `K + M`
+//! reconstruct the frame.
+
+use std::collections::BTreeMap;
+
+use reed_solomon_simd::{ReedSolomonDecoder, ReedSolomonEncoder};
+use thiserror::Error;
+
+use crate::wire::{VideoShard, frame_flags};
+
+pub const MAX_DATA_SHARDS: usize = 16384;
+
+#[derive(Debug, Error)]
+pub enum FecError {
+  #[error("frame too large ({0} bytes)")]
+  FrameTooLarge(usize),
+  #[error("reed-solomon: {0}")]
+  Rs(#[from] reed_solomon_simd::Error)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FecConfig {
+  /// Bytes per shard (even).
+  pub shard_bytes: usize,
+  /// Parity shards as a fraction of data shards.
+  pub parity_ratio: f32,
+  /// At least this many parity shards per frame.
+  pub min_parity: u16
+}
+
+impl Default for FecConfig {
+  fn default() -> Self {
+    Self {
+      shard_bytes: crate::wire::shard_bytes_for(crate::wire::DEFAULT_MAX_DATAGRAM),
+      parity_ratio: 0.10,
+      min_parity: 1
+    }
+  }
+}
+
+impl FecConfig {
+  pub fn parity_for(&self, data_shards: usize) -> usize {
+    ((data_shards as f32 * self.parity_ratio).ceil() as usize).max(self.min_parity as usize)
+  }
+}
+
+pub struct Fragmenter {
+  pub cfg: FecConfig,
+  encoder: Option<ReedSolomonEncoder>,
+  tail: Vec<u8>
+}
+
+impl Fragmenter {
+  pub fn new(cfg: FecConfig) -> Self {
+    assert!(cfg.shard_bytes >= 2 && cfg.shard_bytes % 2 == 0);
+    Self { cfg, encoder: None, tail: Vec::new() }
+  }
+
+  /// Split `frame` into shards, calling `emit` for each (data shards first,
+  /// then parity).
+  pub fn fragment(
+    &mut self, frame_id: u32, flags: u8, capture_us: u64, frame: &[u8],
+    mut emit: impl FnMut(&VideoShard<'_>)
+  ) -> Result<(), FecError> {
+    let s = self.cfg.shard_bytes;
+    let k = frame.len().div_ceil(s).max(1);
+    if k > MAX_DATA_SHARDS {
+      return Err(FecError::FrameTooLarge(frame.len()));
+    }
+    let m = self.cfg.parity_for(k);
+    let base = VideoShard {
+      frame_id,
+      shard_index: 0,
+      data_shards: k as u16,
+      parity_shards: m as u16,
+      frame_len: frame.len() as u32,
+      flags,
+      capture_us,
+      payload: &[]
+    };
+
+    // Zero-padded copy of the final partial shard.
+    let full = frame.len() / s;
+    self.tail.clear();
+    if full < k {
+      self.tail.extend_from_slice(&frame[full * s..]);
+      self.tail.resize(s, 0);
+    }
+    let tail = &self.tail;
+    let shard = |i: usize| -> &[u8] {
+      if i < full {
+        &frame[i * s..(i + 1) * s]
+      } else {
+        tail
+      }
+    };
+
+    for i in 0..k {
+      emit(&VideoShard { shard_index: i as u16, payload: shard(i), ..base });
+    }
+    if m == 0 {
+      return Ok(());
+    }
+
+    let enc = match &mut self.encoder {
+      Some(e) => {
+        e.reset(k, m, s)?;
+        e
+      }
+      None => self.encoder.insert(ReedSolomonEncoder::new(k, m, s)?)
+    };
+    for i in 0..k {
+      enc.add_original_shard(shard(i))?;
+    }
+    let res = enc.encode()?;
+    for (j, p) in res.recovery_iter().enumerate() {
+      emit(&VideoShard { shard_index: (k + j) as u16, payload: p, ..base });
+    }
+    Ok(())
+  }
+}
+
+// ---------------------------------------------------------------- reassembly
+
+#[derive(Debug)]
+pub struct CompleteFrame {
+  pub frame_id: u32,
+  pub flags: u8,
+  pub capture_us: u64,
+  /// Local clock when the first shard arrived / when the frame became
+  /// decodable.
+  pub first_shard_us: u64,
+  pub completed_us: u64,
+  /// FEC had to reconstruct missing data shards.
+  pub recovered: bool,
+  pub data: Vec<u8>
+}
+
+impl CompleteFrame {
+  pub fn is_keyframe(&self) -> bool {
+    self.flags & frame_flags::KEYFRAME != 0
+  }
+}
+
+#[derive(Debug)]
+pub enum ReassemblyEvent {
+  Frame(CompleteFrame),
+  /// Frame could not be reconstructed; decoding is blocked until a keyframe.
+  Lost(u32),
+  /// Transitioned into "waiting for keyframe"; ask the host for one.
+  NeedKeyframe
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReassemblyStats {
+  pub shards_received: u32,
+  pub frames_delivered: u32,
+  pub frames_recovered: u32,
+  pub frames_lost: u32,
+  pub frames_skipped: u32
+}
+
+struct Partial {
+  k: usize,
+  m: usize,
+  shard_bytes: usize,
+  frame_len: usize,
+  flags: u8,
+  capture_us: u64,
+  first_us: u64,
+  buf: Vec<u8>,
+  have: Vec<bool>,
+  n_data: usize,
+  parity: Vec<(usize, Vec<u8>)>
+}
+
+impl Partial {
+  fn decodable(&self) -> bool {
+    self.n_data + self.parity.len() >= self.k
+  }
+}
+
+pub struct Reassembler {
+  partial: BTreeMap<u32, Partial>,
+  ready: BTreeMap<u32, CompleteFrame>,
+  next: Option<u32>,
+  awaiting_keyframe: bool,
+  decoder: Option<ReedSolomonDecoder>,
+  /// Incomplete frames older than this are declared lost.
+  pub timeout_us: u64,
+  pub stats: ReassemblyStats
+}
+
+/// Frames this far ahead of the delivery cursor mean the stream restarted.
+const MAX_AHEAD: u32 = 1024;
+
+impl Default for Reassembler {
+  fn default() -> Self {
+    Self {
+      partial: BTreeMap::new(),
+      ready: BTreeMap::new(),
+      next: None,
+      awaiting_keyframe: true,
+      decoder: None,
+      timeout_us: 100_000,
+      stats: ReassemblyStats::default()
+    }
+  }
+}
+
+impl Reassembler {
+  pub fn awaiting_keyframe(&self) -> bool {
+    self.awaiting_keyframe
+  }
+
+  pub fn push(&mut self, s: &VideoShard<'_>, now_us: u64, out: &mut Vec<ReassemblyEvent>) {
+    self.stats.shards_received += 1;
+    let next = *self.next.get_or_insert(s.frame_id);
+    if s.frame_id < next {
+      return; // late shard for a frame already delivered/lost
+    }
+    if s.frame_id - next > MAX_AHEAD {
+      log::warn!("frame id jumped {} → {}; resetting", next, s.frame_id);
+      self.partial.clear();
+      self.ready.clear();
+      self.next = Some(s.frame_id);
+      self.set_awaiting(out);
+    }
+    if self.ready.contains_key(&s.frame_id) {
+      return; // already reconstructed, surplus shard
+    }
+
+    let k = s.data_shards as usize;
+    let m = s.parity_shards as usize;
+    let sb = s.payload.len();
+    if sb == 0 || sb % 2 != 0 || k > MAX_DATA_SHARDS || s.frame_len as usize > k * sb {
+      return;
+    }
+    let p = self.partial.entry(s.frame_id).or_insert_with(|| Partial {
+      k,
+      m,
+      shard_bytes: sb,
+      frame_len: s.frame_len as usize,
+      flags: s.flags,
+      capture_us: s.capture_us,
+      first_us: now_us,
+      buf: vec![0; k * sb],
+      have: vec![false; k],
+      n_data: 0,
+      parity: Vec::new()
+    });
+    if p.k != k || p.m != m || p.shard_bytes != sb || p.frame_len != s.frame_len as usize {
+      return; // inconsistent with earlier shards of this frame
+    }
+    let idx = s.shard_index as usize;
+    if idx < k {
+      if p.have[idx] {
+        return;
+      }
+      p.have[idx] = true;
+      p.n_data += 1;
+      p.buf[idx * sb..(idx + 1) * sb].copy_from_slice(s.payload);
+    } else {
+      if p.parity.iter().any(|(i, _)| *i == idx - k) {
+        return;
+      }
+      p.parity.push((idx - k, s.payload.to_vec()));
+    }
+
+    if p.decodable() {
+      let p = self.partial.remove(&s.frame_id).unwrap();
+      match self.finish(s.frame_id, p, now_us) {
+        Some(f) => {
+          self.ready.insert(s.frame_id, f);
+        }
+        None => log::warn!("FEC decode failed for frame {}", s.frame_id)
+      }
+    }
+    self.drain(out);
+  }
+
+  /// Call periodically (every few ms) to time out stalled frames.
+  pub fn tick(&mut self, now_us: u64, out: &mut Vec<ReassemblyEvent>) {
+    let Some(next) = self.next else { return };
+    let stale = self
+      .partial
+      .iter()
+      .filter(|(_, p)| now_us.saturating_sub(p.first_us) > self.timeout_us)
+      .map(|(id, _)| *id)
+      .next_back();
+    if let Some(id) = stale {
+      for lost in next..=id {
+        self.mark_lost(lost, out);
+      }
+      self.next = Some(id + 1);
+      self.drain(out);
+    }
+  }
+
+  fn finish(&mut self, id: u32, mut p: Partial, now_us: u64) -> Option<CompleteFrame> {
+    let recovered = p.n_data < p.k;
+    if recovered {
+      let dec = match &mut self.decoder {
+        Some(d) => {
+          d.reset(p.k, p.m, p.shard_bytes).ok()?;
+          d
+        }
+        None => self
+          .decoder
+          .insert(ReedSolomonDecoder::new(p.k, p.m, p.shard_bytes).ok()?)
+      };
+      let sb = p.shard_bytes;
+      for i in (0..p.k).filter(|&i| p.have[i]) {
+        dec
+          .add_original_shard(i, &p.buf[i * sb..(i + 1) * sb])
+          .ok()?;
+      }
+      for (i, shard) in &p.parity {
+        dec.add_recovery_shard(*i, shard).ok()?;
+      }
+      let res = dec.decode().ok()?;
+      for (i, shard) in res.restored_original_iter() {
+        p.buf[i * sb..(i + 1) * sb].copy_from_slice(shard);
+      }
+      self.stats.frames_recovered += 1;
+    }
+    p.buf.truncate(p.frame_len);
+    Some(CompleteFrame {
+      frame_id: id,
+      flags: p.flags,
+      capture_us: p.capture_us,
+      first_shard_us: p.first_us,
+      completed_us: now_us,
+      recovered,
+      data: p.buf
+    })
+  }
+
+  fn set_awaiting(&mut self, out: &mut Vec<ReassemblyEvent>) {
+    if !self.awaiting_keyframe {
+      self.awaiting_keyframe = true;
+      out.push(ReassemblyEvent::NeedKeyframe);
+    }
+  }
+
+  fn mark_lost(&mut self, id: u32, out: &mut Vec<ReassemblyEvent>) {
+    match self.partial.remove(&id) {
+      Some(p) => log::debug!(
+        "frame {id} lost: {}/{} data + {}/{} parity received",
+        p.n_data,
+        p.k,
+        p.parity.len(),
+        p.m
+      ),
+      None => log::debug!("frame {id} lost: no shards received")
+    }
+    if self.ready.remove(&id).is_none() {
+      self.stats.frames_lost += 1;
+      out.push(ReassemblyEvent::Lost(id));
+      self.set_awaiting(out);
+    }
+  }
+
+  /// Deliver ready frames in order. A newer ready frame means every older
+  /// incomplete frame is lost (shards are sent in frame order).
+  fn drain(&mut self, out: &mut Vec<ReassemblyEvent>) {
+    while let Some(next) = self.next {
+      if let Some(f) = self.ready.remove(&next) {
+        self.next = Some(next + 1);
+        if self.awaiting_keyframe {
+          if !f.is_keyframe() {
+            self.stats.frames_skipped += 1;
+            continue;
+          }
+          self.awaiting_keyframe = false;
+        }
+        self.stats.frames_delivered += 1;
+        out.push(ReassemblyEvent::Frame(f));
+      } else if let Some((&first_ready, _)) = self.ready.first_key_value() {
+        for lost in next..first_ready {
+          self.mark_lost(lost, out);
+        }
+        self.next = Some(first_ready);
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  struct Owned {
+    frame_id: u32,
+    idx: u16,
+    k: u16,
+    m: u16,
+    len: u32,
+    flags: u8,
+    payload: Vec<u8>
+  }
+
+  impl Owned {
+    fn shard(&self) -> VideoShard<'_> {
+      VideoShard {
+        frame_id: self.frame_id,
+        shard_index: self.idx,
+        data_shards: self.k,
+        parity_shards: self.m,
+        frame_len: self.len,
+        flags: self.flags,
+        capture_us: 0,
+        payload: &self.payload
+      }
+    }
+  }
+
+  fn frag(f: &mut Fragmenter, id: u32, key: bool, data: &[u8]) -> Vec<Owned> {
+    let mut v = Vec::new();
+    let flags = if key { frame_flags::KEYFRAME } else { 0 };
+    f.fragment(id, flags, 0, data, |s| {
+      v.push(Owned {
+        frame_id: s.frame_id,
+        idx: s.shard_index,
+        k: s.data_shards,
+        m: s.parity_shards,
+        len: s.frame_len,
+        flags: s.flags,
+        payload: s.payload.to_vec()
+      })
+    })
+    .unwrap();
+    v
+  }
+
+  fn payload(n: usize, seed: u8) -> Vec<u8> {
+    (0..n)
+      .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+      .collect()
+  }
+
+  fn frames(ev: &[ReassemblyEvent]) -> Vec<(u32, bool)> {
+    ev.iter()
+      .filter_map(|e| match e {
+        ReassemblyEvent::Frame(f) => Some((f.frame_id, f.recovered)),
+        _ => None
+      })
+      .collect()
+  }
+
+  #[test]
+  fn clean_delivery() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 100, ..Default::default() });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let data = payload(950, 1);
+    for s in frag(&mut f, 0, true, &data) {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    let ReassemblyEvent::Frame(fr) = &ev[0] else {
+      panic!("{ev:?}")
+    };
+    assert_eq!(fr.data, data);
+    assert!(!fr.recovered);
+  }
+
+  #[test]
+  fn recovers_lost_data_shards() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 64, parity_ratio: 0.25, min_parity: 1 });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let data = payload(64 * 40 + 13, 7);
+    let shards = frag(&mut f, 0, true, &data);
+    assert_eq!(shards.len(), 41 + 11);
+    // drop 11 data shards: exactly the parity budget
+    for s in shards.iter().filter(|s| !(5..16).contains(&s.idx)) {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    let ReassemblyEvent::Frame(fr) = &ev[0] else {
+      panic!("{ev:?}")
+    };
+    assert!(fr.recovered);
+    assert_eq!(fr.data, data);
+  }
+
+  #[test]
+  fn single_tiny_frame_from_parity() {
+    let mut f = Fragmenter::new(FecConfig::default());
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let shards = frag(&mut f, 0, true, &[42]);
+    assert_eq!(shards.len(), 2);
+    r.push(&shards[1].shard(), 0, &mut ev);
+    let ReassemblyEvent::Frame(fr) = &ev[0] else {
+      panic!("{ev:?}")
+    };
+    assert_eq!(fr.data, vec![42]);
+  }
+
+  #[test]
+  fn loss_blocks_until_keyframe() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, parity_ratio: 0.0, min_parity: 0 });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let f0 = frag(&mut f, 0, true, &payload(100, 0));
+    let f1 = frag(&mut f, 1, false, &payload(100, 1));
+    let f2 = frag(&mut f, 2, false, &payload(100, 2));
+    let f3 = frag(&mut f, 3, true, &payload(100, 3));
+    for s in &f0 {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    for s in f1.iter().skip(1) {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    for s in f2.iter().chain(&f3) {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    assert_eq!(frames(&ev), vec![(0, false), (3, false)]);
+    assert!(ev.iter().any(|e| matches!(e, ReassemblyEvent::Lost(1))));
+    assert!(
+      ev.iter()
+        .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe))
+    );
+    assert_eq!(r.stats.frames_skipped, 1);
+    assert!(!r.awaiting_keyframe());
+  }
+
+  #[test]
+  fn newer_frame_completing_declares_older_lost() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, ..Default::default() });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let f0 = frag(&mut f, 0, true, &payload(64, 0));
+    let f1 = frag(&mut f, 1, false, &payload(64, 1));
+    r.push(&f0[0].shard(), 0, &mut ev);
+    for s in &f1 {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    assert!(frames(&ev).is_empty());
+    assert_eq!(r.stats.frames_lost, 1);
+  }
+
+  #[test]
+  fn timeout_declares_loss() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, ..Default::default() });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let f0 = frag(&mut f, 0, true, &payload(200, 0));
+    r.push(&f0[0].shard(), 0, &mut ev);
+    r.tick(50_000, &mut ev);
+    assert!(ev.is_empty());
+    r.tick(200_000, &mut ev);
+    assert!(matches!(ev[0], ReassemblyEvent::Lost(0)));
+  }
+
+  #[test]
+  fn large_frame_many_shards() {
+    let mut f = Fragmenter::new(FecConfig::default());
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let data = payload(2_000_000, 9); // ~1500 shards, a fat 4K keyframe
+    let shards = frag(&mut f, 0, true, &data);
+    for (i, s) in shards.iter().enumerate() {
+      if i % 17 != 3 {
+        r.push(&s.shard(), 0, &mut ev);
+      }
+    }
+    let ReassemblyEvent::Frame(fr) = &ev[0] else {
+      panic!("{ev:?}")
+    };
+    assert!(fr.recovered);
+    assert_eq!(fr.data, data);
+  }
+}

@@ -1,0 +1,4 @@
+/target
+/viewer-macos/.build
+/viewer-macos/*.app
+.DS_Store

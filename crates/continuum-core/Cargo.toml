@@ -1,0 +1,12 @@
+[package]
+name = "continuum-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+snow.workspace = true
+reed-solomon-simd.workspace = true
+log.workspace = true
+socket2 = "0.6"

@@ -1,0 +1,56 @@
+# Continuum
+
+Local-first, low-latency remote desktop. No accounts or relay servers: the
+host advertises itself on the LAN, peers authenticate with pinned Noise keys,
+and video goes over a custom UDP transport with Reed-Solomon FEC.
+
+- **Host:** Wayland Linux (xdg-desktop-portal + PipeWire, VAAPI/NVENC via FFmpeg)
+- **Viewer:** macOS (VideoToolbox + Metal, native AppKit input)
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
+
+## Layout
+
+| Path | |
+|---|---|
+| `crates/continuum-core` | Sans-IO protocol: wire format, Noise transport, FEC, sessions |
+| `crates/continuum-host` | Host binary |
+| `crates/continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`) + `probe` CLI |
+| `viewer-macos` | Swift viewer app |
+
+## Linux host
+
+Requires FFmpeg ≥ 7 dev libs (with VAAPI and/or NVENC), PipeWire dev libs, and a
+compositor whose portal implements **RemoteDesktop + ScreenCast** (GNOME ≥ 45,
+KDE Plasma ≥ 6.1).
+
+```sh
+cargo run --release -p continuum-host -- --pair
+```
+
+The first run shows the portal's screen-share dialog. Later runs reuse the
+restore token. `--pair` remembers new viewers, so run it once per viewer and
+drop the flag afterwards. Useful flags: `--codec hevc|h264|av1`,
+`--encoder hevc_vaapi`, `--bitrate-mbps 60`, `--fps 120`, `--fec 0.15`.
+
+## macOS viewer
+
+```sh
+viewer-macos/build.sh
+open viewer-macos/Continuum.app --args 192.168.1.20:9870
+```
+
+Without an argument the app asks for an address. Hotkeys: ⌃⌥⌘Q quit, ⌃⌥⌘F full
+screen, ⌃⌥⌘L pointer lock (relative mouse), ⌃⌥⌘S stats overlay.
+
+## Testing without Linux
+
+The host also runs on macOS with a synthetic source and VideoToolbox:
+
+```sh
+cargo run --release -p continuum-host -- --source testpattern --trust-any --bind 127.0.0.1:9870
+cargo run --release -p continuum-viewer-ffi --example probe -- 127.0.0.1:9870 5 /tmp/out.h265
+```
+
+On an M-series Mac at 1080p60 that loopback measures about 1.5 ms from capture
+to frame received (encode included), and about 4 ms from capture to Metal present.

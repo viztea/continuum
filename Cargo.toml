@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/continuum-core", "crates/continuum-host", "crates/continuum-viewer-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[workspace.dependencies]
+continuum-core = { path = "crates/continuum-core" }
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+snow = "0.10"
+reed-solomon-simd = "3.1"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 1

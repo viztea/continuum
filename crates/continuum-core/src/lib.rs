@@ -1,0 +1,18 @@
+//! Continuum core: sans-IO protocol shared by host and viewer.
+//!
+//! - [`wire`]: datagram + message encoding
+//! - [`crypto`]: Noise XX handshake and stateless (loss-tolerant) transport
+//! - [`fec`]: frame → Reed-Solomon shards, and shard reassembly
+//! - [`session`]: reliable control channel, acks, ping/clock sync on top of a
+//!   transport
+//! - [`input`]: input event model (USB HID key usages)
+
+pub mod clock;
+pub mod crypto;
+pub mod fec;
+pub mod input;
+pub mod net;
+pub mod session;
+pub mod wire;
+
+pub use clock::now_us;

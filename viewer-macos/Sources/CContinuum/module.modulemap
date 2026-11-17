@@ -1,0 +1,6 @@
+module CContinuum [system] {
+  header "continuum.h"
+  link "continuum_viewer"
+  link "iconv"
+  export *
+}

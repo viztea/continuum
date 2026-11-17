@@ -1,0 +1,186 @@
+//! Continuum host: capture → encode → FEC → encrypted UDP, and input injection.
+
+mod capture;
+mod discovery;
+mod encode;
+mod input;
+#[cfg(target_os = "linux")]
+mod linux;
+mod server;
+mod trust;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use continuum_core::crypto::Identity;
+use continuum_core::wire::Codec;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SourceKind {
+  /// Synthetic moving pattern (any OS; for testing the pipeline)
+  Testpattern,
+  /// xdg-desktop-portal ScreenCast + RemoteDesktop via PipeWire (Linux)
+  Portal
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CodecArg {
+  H264,
+  Hevc,
+  Av1
+}
+
+impl From<CodecArg> for Codec {
+  fn from(c: CodecArg) -> Self {
+    match c {
+      CodecArg::H264 => Codec::H264,
+      CodecArg::Hevc => Codec::Hevc,
+      CodecArg::Av1 => Codec::Av1
+    }
+  }
+}
+
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Args {
+  /// UDP address to listen on.
+  #[arg(long, default_value = "0.0.0.0:9870")]
+  bind: SocketAddr,
+  #[arg(long, value_enum, default_value_t = default_source())]
+  source: SourceKind,
+  #[arg(long, value_enum, default_value_t = CodecArg::Hevc)]
+  codec: CodecArg,
+  /// FFmpeg encoder name (e.g. hevc_vaapi, hevc_nvenc, hevc_videotoolbox).
+  /// Auto-selected when omitted.
+  #[arg(long)]
+  encoder: Option<String>,
+  /// VAAPI render node (default: first AMD/Intel node; NVIDIA has no VAAPI
+  /// encode).
+  #[arg(long)]
+  vaapi_device: Option<String>,
+  #[arg(long, default_value_t = 60)]
+  fps: u32,
+  #[arg(long, default_value_t = 40)]
+  bitrate_mbps: u32,
+  /// Test pattern size, WxH.
+  #[arg(long, default_value = "1920x1080", value_parser = parse_size)]
+  size: (u32, u32),
+  /// Parity shards as a fraction of data shards.
+  #[arg(long, default_value_t = 0.10)]
+  fec: f32,
+  /// Largest UDP datagram to send.
+  #[arg(long, default_value_t = continuum_core::wire::DEFAULT_MAX_DATAGRAM)]
+  mtu: usize,
+  /// Send pacing rate; defaults to 4× the video bitrate (min 200 Mbps).
+  #[arg(long)]
+  pace_mbps: Option<u32>,
+  /// Accept and remember any new viewer (pairing mode).
+  #[arg(long)]
+  pair: bool,
+  /// Accept any viewer without remembering it (development only).
+  #[arg(long)]
+  trust_any: bool,
+  /// Don't advertise on mDNS.
+  #[arg(long)]
+  no_mdns: bool,
+  /// Always copy captured frames through system memory (disables the
+  /// DMA-BUF → CUDA → NVENC path used on NVIDIA GPUs).
+  #[arg(long)]
+  no_zero_copy: bool,
+  /// Name advertised on the LAN.
+  #[arg(long)]
+  name: Option<String>
+}
+
+fn default_source() -> SourceKind {
+  if cfg!(target_os = "linux") {
+    SourceKind::Portal
+  } else {
+    SourceKind::Testpattern
+  }
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+  let (w, h) = s.split_once('x').ok_or("expected WxH")?;
+  let w: u32 = w.parse().map_err(|_| "bad width")?;
+  let h: u32 = h.parse().map_err(|_| "bad height")?;
+  if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+    return Err("width and height must be even and non-zero".into());
+  }
+  Ok((w, h))
+}
+
+pub fn config_dir() -> PathBuf {
+  dirs::config_dir()
+    .unwrap_or_else(|| PathBuf::from("."))
+    .join("continuum")
+}
+
+fn main() -> Result<()> {
+  env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+  let args = Args::parse();
+
+  let identity =
+    Identity::load_or_create(&config_dir().join("host.key")).context("loading host identity")?;
+  log::info!("host fingerprint {}", identity.fingerprint());
+
+  let trust = trust::TrustStore::load(config_dir().join("viewers"), args.pair, args.trust_any)?;
+
+  let (source, input_sink): (capture::Source, Box<dyn input::InputSink>) = match args.source {
+    SourceKind::Testpattern => (
+      capture::testpattern::start(args.size.0, args.size.1, args.fps),
+      Box::new(input::LogSink::default())
+    ),
+    #[cfg(target_os = "linux")]
+    SourceKind::Portal => {
+      // Zero-copy feeds CUDA frames, so it only applies when NVENC encodes.
+      let nvenc_ok = args
+        .encoder
+        .as_deref()
+        .is_none_or(|e| e.ends_with("_nvenc"));
+      let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
+      linux::portal::start(args.fps, !args.no_zero_copy && nvenc_ok && nvidia)?
+    }
+    #[cfg(not(target_os = "linux"))]
+    SourceKind::Portal => anyhow::bail!("the portal source is only available on Linux")
+  };
+
+  let bitrate = args.bitrate_mbps as u64 * 1_000_000;
+  let encoder_cfg = encode::EncoderConfig {
+    codec: args.codec.into(),
+    encoder: args.encoder.clone(),
+    fps: args.fps,
+    bitrate,
+    vaapi_device: args.vaapi_device.clone()
+  };
+  let server_cfg = server::ServerConfig {
+    bind: args.bind,
+    max_datagram: args.mtu,
+    parity_ratio: args.fec,
+    pace_bps: args
+      .pace_mbps
+      .map(|m| m as u64 * 1_000_000)
+      .unwrap_or((bitrate * 4).max(200_000_000))
+  };
+
+  let _mdns = if args.no_mdns {
+    None
+  } else {
+    let name = args.name.clone().unwrap_or_else(discovery::default_name);
+    discovery::advertise(&name, args.bind.port(), &identity.fingerprint())
+      .map_err(|e| log::warn!("mDNS advertisement failed: {e:#}"))
+      .ok()
+  };
+
+  server::run(
+    server_cfg,
+    encoder_cfg,
+    Arc::new(identity),
+    trust,
+    source,
+    input_sink
+  )
+}

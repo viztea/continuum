@@ -1,0 +1,27 @@
+[package]
+name = "continuum-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "continuum-host"
+path = "src/main.rs"
+
+[dependencies]
+continuum-core.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling"] }
+mdns-sd = "0.21"
+dirs = "6"
+
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "remote_desktop"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+pipewire = { version = "0.10", features = ["v1_0_0"] }
+ash = "0.38"

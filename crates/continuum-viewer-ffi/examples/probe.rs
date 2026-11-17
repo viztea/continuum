@@ -1,0 +1,83 @@
+//! Headless viewer: connects, receives for N seconds, prints per-second stats
+//! and optionally dumps the elementary stream for `ffprobe`.
+//!
+//!   cargo run --example probe -- 127.0.0.1:9870 5 /tmp/out.h265
+//!
+//! `CONTINUUM_PROBE_WIGGLE=1` sweeps the host pointer diagonally across the
+//! middle of the screen (motion only: no clicks or keys) to test injection.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use continuum_core::input::InputEvent;
+use continuum_core::now_us;
+use continuum_viewer::client::{Client, Frame, Handler, State};
+
+struct Probe {
+  out: Option<File>,
+  frames: Arc<Mutex<(u32, u32, u64)>> // frames, keyframes, latency sum
+}
+
+impl Handler for Probe {
+  fn state(&mut self, state: State, message: &str) {
+    eprintln!("state {state:?}: {message}");
+  }
+
+  fn frame(&mut self, f: &Frame<'_>) {
+    let mut s = self.frames.lock().unwrap();
+    s.0 += 1;
+    s.1 += f.keyframe as u32;
+    if let Some(c) = f.capture_local_us {
+      s.2 += now_us().saturating_sub(c);
+    }
+    if let Some(out) = &mut self.out {
+      out.write_all(&f.au.to_annexb()).unwrap();
+    }
+  }
+}
+
+fn main() -> anyhow::Result<()> {
+  env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+  let mut args = std::env::args().skip(1);
+  let addr = args.next().unwrap_or_else(|| "127.0.0.1:9870".into());
+  let secs: u64 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(5);
+  let out = args.next().map(File::create).transpose()?;
+  let dir = std::env::temp_dir().join("continuum-probe");
+  let frames = Arc::new(Mutex::new((0, 0, 0)));
+
+  let client = Client::connect(
+    &addr,
+    &PathBuf::from(&dir),
+    Probe { out, frames: frames.clone() }
+  )?;
+  let start = Instant::now();
+  if std::env::var_os("CONTINUUM_PROBE_WIGGLE").is_some() {
+    std::thread::sleep(Duration::from_secs(1));
+    // 0.3 → 0.7 along the diagonal over ~2 s, ending at 0.7, 0.7.
+    for i in 0..=120 {
+      let t = 0.3 + 0.4 * i as f32 / 120.0;
+      client.send_input(InputEvent::MoveAbs { x: t, y: t });
+      std::thread::sleep(Duration::from_millis(16));
+    }
+  }
+  while start.elapsed() < Duration::from_secs(secs) {
+    std::thread::sleep(Duration::from_secs(1));
+    let s = client.stats();
+    let (n, k, lat) = std::mem::take(&mut *frames.lock().unwrap());
+    eprintln!(
+      "{n} frames ({k} key) | {:.1} Mbps | rtt {:.2} ms | capture→delivered {:.2} ms | assembly \
+       {:.2} ms | lost {} recovered {}",
+      s.mbps,
+      s.rtt_us as f64 / 1e3,
+      lat as f64 / n.max(1) as f64 / 1e3,
+      s.assembly_us as f64 / 1e3,
+      s.frames_lost,
+      s.frames_recovered
+    );
+  }
+  drop(client);
+  Ok(())
+}
