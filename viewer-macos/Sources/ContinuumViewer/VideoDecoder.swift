@@ -79,6 +79,16 @@ final class VideoDecoder {
     return Output(pixelBuffer: result, decodeMicros: cn_now_us() - start)
   }
 
+  /// HEVC SPS with general_profile_idc 4 (Range Extensions: the host's
+  /// 4:4:4 mode). NAL header (2 bytes), then vps id / sub-layers (1 byte),
+  /// then profile_tier_level's first byte.
+  static func isHEVCRangeExtensions(_ sets: [Data]) -> Bool {
+    sets.contains { nal in
+      let b = [UInt8](nal.prefix(4))
+      return b.count == 4 && (b[0] >> 1) & 0x3F == 33 && b[3] & 0x1F == 4
+    }
+  }
+
   private func configure(codec: UInt8, sets: [Data]) -> Bool {
     invalidate()
     paramSets = sets
@@ -109,15 +119,21 @@ final class VideoDecoder {
     let spec: [CFString: Any] = [
       kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true
     ]
-    // Output NV12 in the stream's own range: no conversion pass inside
-    // VideoToolbox; the Metal shader does YUV→RGB.
+    // Output biplanar YUV in the stream's own range and chroma resolution:
+    // no conversion pass inside VideoToolbox; the Metal shader does YUV→RGB.
     let fullRange =
       (CMFormatDescriptionGetExtension(desc, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo)
         as? Bool) ?? false
+    let yuv444 = codec == 2 && Self.isHEVCRangeExtensions(sets)
+    let pixelFormat: OSType =
+      switch (yuv444, fullRange) {
+      case (true, true): kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+      case (true, false): kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+      case (false, true): kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      case (false, false): kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+      }
     let attrs: [CFString: Any] = [
-      kCVPixelBufferPixelFormatTypeKey: fullRange
-        ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      kCVPixelBufferPixelFormatTypeKey: pixelFormat,
       kCVPixelBufferMetalCompatibilityKey: true,
       kCVPixelBufferIOSurfacePropertiesKey: [String: Any](),
     ]
@@ -132,7 +148,7 @@ final class VideoDecoder {
     }
     VTSessionSetProperty(newSession, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
     let dims = CMVideoFormatDescriptionGetDimensions(desc)
-    NSLog("continuum: decoder configured \(dims.width)x\(dims.height) codec \(codec)")
+    NSLog("continuum: decoder configured \(dims.width)x\(dims.height) codec \(codec)\(yuv444 ? " 4:4:4" : "")")
     format = desc
     session = newSession
     return true

@@ -58,6 +58,7 @@ mod ctl {
   pub const RESET_ZOOM: u8 = 13;
   pub const CLIPBOARD: u8 = 14;
   pub const CLIPBOARD_SYNC: u8 = 15;
+  pub const INVALIDATE_FRAMES: u8 = 16;
 }
 
 mod inp {
@@ -69,9 +70,10 @@ mod inp {
   pub const RELEASE_ALL: u8 = 6;
 }
 
-/// `VideoShard::flags`: bit 0 keyframe, bit 1 self-healing stream, bits 4..=7
-/// codec. Carrying the codec on every shard lets the viewer decode without
-/// waiting for a reliable `StreamConfig`.
+/// `VideoShard::flags`: bit 0 keyframe, bit 1 intra-refresh stream, bit 2
+/// last part, bit 3 recovered (RFI), bits 4..=5 codec, bit 6 RFI stream.
+/// Carrying the codec on every shard lets the viewer decode without waiting for
+/// a reliable `StreamConfig`.
 pub mod frame_flags {
   use super::Codec;
 
@@ -83,7 +85,15 @@ pub mod frame_flags {
   /// This part is the frame's last (frames can be sent progressively in
   /// parts, e.g. one per encoder slice, each with its own FEC block).
   pub const LAST_PART: u8 = 1 << 2;
+  /// Reference-frame-invalidation stream: this frame references only frames
+  /// the viewer has (it's the first one encoded after an
+  /// `InvalidateFrames`), so decoding can resume here.
+  pub const RECOVERED: u8 = 1 << 3;
+  /// The stream recovers by reference-frame invalidation: after a loss the
+  /// viewer skips frames until a `RECOVERED` one.
+  pub const INVALIDATE: u8 = 1 << 6;
   const CODEC_SHIFT: u8 = 4;
+  const CODEC_MASK: u8 = 0b11;
 
   pub fn new(codec: Codec, keyframe: bool, refresh: bool) -> u8 {
     ((codec as u8) << CODEC_SHIFT) |
@@ -96,7 +106,7 @@ pub mod frame_flags {
   }
 
   pub fn codec(flags: u8) -> Option<Codec> {
-    Codec::from_u8(flags >> CODEC_SHIFT)
+    Codec::from_u8((flags >> CODEC_SHIFT) & CODEC_MASK)
   }
 }
 
@@ -257,6 +267,12 @@ pub enum Control {
   /// Viewer → host: sync the clipboard (default) or not.
   ClipboardSync {
     enabled: bool
+  },
+  /// Viewer → host (RFI streams): frame `from` was lost, so it and every
+  /// frame after it are unusable as references; encode the next frame from
+  /// an older one the viewer still has.
+  InvalidateFrames {
+    from: u32
   }
 }
 
@@ -549,6 +565,10 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u8(ctl::CLIPBOARD_SYNC);
       out.u8(*enabled as u8);
     }
+    Control::InvalidateFrames { from } => {
+      out.u8(ctl::INVALIDATE_FRAMES);
+      out.u32(*from);
+    }
   }
 }
 
@@ -633,6 +653,7 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       Control::Clipboard(ClipboardChunk { serial, kind, total, offset, data })
     }
     ctl::CLIPBOARD_SYNC => Control::ClipboardSync { enabled: r.u8()? != 0 },
+    ctl::INVALIDATE_FRAMES => Control::InvalidateFrames { from: r.u32()? },
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -845,6 +866,10 @@ mod tests {
     roundtrip(Message::Control {
       reliable_seq: Some(10),
       control: Control::ClipboardSync { enabled: true }
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(11),
+      control: Control::InvalidateFrames { from: 77 }
     });
     roundtrip(Message::Control {
       reliable_seq: Some(6),

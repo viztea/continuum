@@ -22,6 +22,13 @@ pub struct EncoderConfig {
   /// Recover from loss with periodic intra refresh (a wave every this many
   /// frames) instead of keyframes, where the encoder supports it.
   pub refresh_period: Option<u32>,
+  /// Recover from loss with reference-frame invalidation where the encoder
+  /// supports it (direct NVENC).
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub invalidation: bool,
+  /// Full-resolution chroma (HEVC 4:4:4, direct NVENC): sharp colored text.
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub yuv444: bool,
   /// Slices per frame for the direct NVENC encoder; each slice is sent as
   /// soon as it's encoded.
   #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -44,6 +51,16 @@ pub trait VideoEncoder: Send {
   fn matches(&self, frame: &Frame) -> bool;
   /// Set when the stream heals by intra refresh.
   fn refresh_period(&self) -> Option<u32>;
+  /// The stream recovers by reference-frame invalidation.
+  fn invalidation(&self) -> bool {
+    false
+  }
+  /// Stop using frames `from..=to` (encode indices since this encoder was
+  /// opened) as references. Returns false if that isn't possible (a
+  /// keyframe is needed instead).
+  fn invalidate(&mut self, _from: u64, _to: u64) -> bool {
+    false
+  }
   /// Encode `frame`, calling `emit` for each part as it becomes available
   /// (the last one flagged).
   fn encode(

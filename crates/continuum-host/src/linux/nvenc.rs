@@ -37,6 +37,9 @@ use crate::encode::{EncodedPart, EncoderConfig, VideoEncoder};
 use crate::linux::gpu::Cuda;
 
 const API_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
+/// Reference frames kept for invalidation (frames back a loss can reach).
+const DPB_FRAMES: u32 = 16;
+
 const fn struct_version(v: u32) -> u32 {
   API_VERSION | (v << 16) | (0x7 << 28)
 }
@@ -66,6 +69,12 @@ const CODEC_HEVC: GUID = guid(
   0x4522,
   0x4d7b,
   [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]
+);
+const PROFILE_HEVC_FREXT: GUID = guid(
+  0x51ec32b5,
+  0x1b4c,
+  0x453c,
+  [0x9c, 0xbd, 0xb6, 0x16, 0xbd, 0x62, 0x13, 0x41]
 );
 const PRESET_P1: GUID = guid(
   0xfc0a8d3e,
@@ -157,6 +166,10 @@ pub struct NvencEncoder {
   frames_id: usize,
   buffer_format: NV_ENC_BUFFER_FORMAT,
   refresh_period: Option<u32>,
+  /// Reference-frame invalidation enabled (HEVC/H.264 with a large DPB).
+  rfi: bool,
+  /// HEVC 4:4:4 (Range Extensions profile).
+  yuv444: bool,
   slices: u32,
   subframe: bool,
   frame_count: u64,
@@ -214,7 +227,11 @@ impl NvencEncoder {
           PixelLayout::Bgrx | PixelLayout::Bgra => _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_ARGB,
           PixelLayout::Rgbx | PixelLayout::Rgba => _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_ABGR
         },
-        refresh_period: cfg.refresh_period.filter(|_| cfg.codec == Codec::H264),
+        refresh_period: cfg
+          .refresh_period
+          .filter(|_| cfg.codec == Codec::H264 && !cfg.invalidation),
+        rfi: false,
+        yuv444: false,
         slices: cfg.slices.max(1),
         subframe: false,
         frame_count: 0,
@@ -225,8 +242,9 @@ impl NvencEncoder {
       enc.pop();
       r?;
       log::info!(
-        "encoder direct NVENC {:?} {}x{}@{} {} Mbps, {} slices{}, zero-copy input, {}",
+        "encoder direct NVENC {:?}{} {}x{}@{} {} Mbps, {} slices{}, zero-copy input, {}",
         cfg.codec,
+        if enc.yuv444 { " 4:4:4" } else { "" },
         frame.width,
         frame.height,
         cfg.fps,
@@ -239,6 +257,7 @@ impl NvencEncoder {
         },
         match enc.refresh_period {
           Some(p) => format!("intra refresh every {p} frames"),
+          None if enc.rfi => format!("reference-frame invalidation (DPB {DPB_FRAMES})"),
           None => "keyframe recovery".into()
         }
       );
@@ -286,6 +305,38 @@ impl NvencEncoder {
         nvEncGetEncodeCaps(self.encoder, codec, &mut caps, &mut subframe)
       );
       self.subframe = subframe != 0 && self.slices > 1;
+      if cfg.yuv444 && cfg.codec == Codec::Hevc {
+        let mut caps = NV_ENC_CAPS_PARAM {
+          version: CAPS_PARAM_VER,
+          capsToQuery: _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_YUV444_ENCODE,
+          ..Default::default()
+        };
+        let mut yuv444 = 0i32;
+        let _ = nv!(
+          self.api,
+          nvEncGetEncodeCaps(self.encoder, codec, &mut caps, &mut yuv444)
+        );
+        self.yuv444 = yuv444 != 0;
+        if !self.yuv444 {
+          log::warn!("this GPU can't encode HEVC 4:4:4; using 4:2:0");
+        }
+      }
+      if cfg.invalidation {
+        let mut caps = NV_ENC_CAPS_PARAM {
+          version: CAPS_PARAM_VER,
+          capsToQuery: _NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION,
+          ..Default::default()
+        };
+        let mut rfi = 0i32;
+        let _ = nv!(
+          self.api,
+          nvEncGetEncodeCaps(self.encoder, codec, &mut caps, &mut rfi)
+        );
+        self.rfi = rfi != 0;
+        if !self.rfi {
+          log::warn!("this GPU can't invalidate reference frames; using keyframe recovery");
+        }
+      }
 
       let tuning = NV_ENC_TUNING_INFO_NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
       let mut preset = NV_ENC_PRESET_CONFIG {
@@ -302,6 +353,9 @@ impl NvencEncoder {
       )?;
       let mut config = preset.presetCfg;
       config.version = CONFIG_VER;
+      if self.yuv444 {
+        config.profileGUID = PROFILE_HEVC_FREXT;
+      }
       config.gopLength = NVENC_INFINITE_GOPLENGTH;
       config.frameIntervalP = 1; // no B-frames
 
@@ -324,6 +378,9 @@ impl NvencEncoder {
         h.set_repeatSPSPPS(1);
         h.sliceMode = slice_mode;
         h.sliceModeData = slice_data;
+        if self.rfi {
+          h.maxNumRefFrames = DPB_FRAMES;
+        }
         if let Some(p) = self.refresh_period {
           h.set_enableIntraRefresh(1);
           h.intraRefreshPeriod = p;
@@ -345,6 +402,15 @@ impl NvencEncoder {
         h.set_repeatSPSPPS(1);
         h.sliceMode = slice_mode;
         h.sliceModeData = slice_data;
+        if self.rfi {
+          // Older frames must still be around to reference once newer ones
+          // are invalidated.
+          h.maxNumRefFramesInDPB = DPB_FRAMES;
+        }
+        if self.yuv444 {
+          // NVENC converts the RGB input to full-resolution 4:4:4 itself.
+          h.set_chromaFormatIDC(3);
+        }
         let vui = &mut h.hevcVUIParameters;
         vui.videoSignalTypePresentFlag = 1;
         vui.videoFormat = _NV_ENC_VUI_VIDEO_FORMAT_NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
@@ -556,6 +622,40 @@ impl VideoEncoder for NvencEncoder {
 
   fn refresh_period(&self) -> Option<u32> {
     self.refresh_period
+  }
+
+  fn invalidation(&self) -> bool {
+    self.rfi
+  }
+
+  fn invalidate(&mut self, from: u64, to: u64) -> bool {
+    // Only the newest DPB_FRAMES frames can be references; if the loss is
+    // older than that, nothing usable is left.
+    if !self.rfi || to < from || to - from >= DPB_FRAMES as u64 || to >= self.frame_count {
+      return false;
+    }
+    if self.push().is_err() {
+      return false;
+    }
+    let invalidate = |ts: u64| -> Result<NVENCSTATUS> {
+      Ok(unsafe { nv!(self.api, nvEncInvalidateRefFrames(self.encoder, ts)) })
+    };
+    let mut ok = true;
+    for ts in from..=to {
+      match invalidate(ts) {
+        Ok(SUCCESS) => {}
+        Ok(status) => {
+          log::debug!("nvEncInvalidateRefFrames({ts}): {status}");
+          ok = false;
+        }
+        Err(e) => {
+          log::debug!("{e:#}");
+          ok = false;
+        }
+      }
+    }
+    self.pop();
+    ok
   }
 
   fn encode(

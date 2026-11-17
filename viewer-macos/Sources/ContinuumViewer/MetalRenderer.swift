@@ -186,7 +186,10 @@ final class MetalRenderer {
 
   /// (Y, Cb, Cr, 1) → RGB for the frame's matrix and range.
   static func yuvMatrix(for pb: CVPixelBuffer) -> simd_float4x4 {
-    let full = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+    let format = CVPixelBufferGetPixelFormatType(pb)
+    let full =
+      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
     let matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) as? String
     let (kr, kb): (Float, Float) =
       if matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {

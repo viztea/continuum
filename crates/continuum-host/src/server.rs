@@ -132,6 +132,8 @@ struct Shared {
   keyframe: AtomicBool,
   /// Viewer lost a frame of a self-healing stream: send a full refresh wave.
   refresh: AtomicBool,
+  /// RFI stream: oldest frame the viewer lost since the last encode.
+  invalidate: Mutex<Option<u32>>,
   config: Mutex<Option<StreamConfig>>
 }
 
@@ -332,6 +334,11 @@ fn net_loop(
             };
             let mut disconnect = false;
             match incoming {
+              Some(Incoming::Control(Control::InvalidateFrames { from })) => {
+                log::debug!("viewer lost frame {from}: invalidating");
+                let mut inv = shared.invalidate.lock().unwrap();
+                *inv = Some(inv.map_or(from, |f| f.min(from)));
+              }
               Some(Incoming::Control(Control::RefreshRequest)) => {
                 log::debug!("refresh requested");
                 shared.refresh.store(true, Ordering::Relaxed);
@@ -665,6 +672,9 @@ fn video_loop(
   // Frames still owed for a requested refresh wave. While > 0 the last frame
   // is re-encoded even if the screen is static, so a damaged picture heals.
   let mut refresh_left: u32 = 0;
+  // Frame id of the current encoder's first frame (encode index 0), to map
+  // the viewer's lost frame ids onto encoder timestamps for invalidation.
+  let mut encoder_base: u32 = 0;
 
   loop {
     let wait = if pending || refresh_left > 0 {
@@ -693,9 +703,31 @@ fn video_loop(
         None => force_key = true
       }
     }
+    // RFI: drop lost frames from the references and encode the next frame
+    // at once (even a static screen), flagged as the point to resume at.
+    let mut recovered = false;
+    if let Some(from) = shared.invalidate.lock().unwrap().take() {
+      match encoder.as_mut() {
+        Some(e) if e.invalidation() => {
+          let last = frame_id.wrapping_sub(1);
+          let ok = from.wrapping_sub(encoder_base) as i32 >= 0 &&
+            e.invalidate(
+              from.wrapping_sub(encoder_base) as u64,
+              last.wrapping_sub(encoder_base) as u64
+            );
+          if ok {
+            recovered = true;
+          } else {
+            log::debug!("can't invalidate frames {from}..={last}; sending a keyframe");
+            force_key = true;
+          }
+        }
+        _ => force_key = true
+      }
+    }
     let now = Instant::now();
     let flush = refresh_left > 0 && now >= next_due;
-    if !force_key && !flush && (!pending || now < next_due) {
+    if !force_key && !recovered && !flush && (!pending || now < next_due) {
       continue;
     }
     refresh_left = refresh_left.saturating_sub(1);
@@ -724,10 +756,16 @@ fn video_loop(
         }
       }
       encoder = Some(e);
+      encoder_base = frame_id;
       force_key = true;
     }
     let enc = encoder.as_mut().unwrap();
     let refresh = enc.refresh_period().is_some();
+    let mode = if enc.invalidation() {
+      frame_flags::INVALIDATE
+    } else {
+      0
+    };
 
     // Parts go out the moment the encoder produces them (one per slice with
     // direct NVENC), so transmission overlaps the rest of the encode.
@@ -740,7 +778,10 @@ fn video_loop(
       if part == 0 {
         first_part_us = now_us() - t0;
       }
-      let mut flags = frame_flags::new(enc_cfg.codec, p.keyframe, refresh);
+      let mut flags = frame_flags::new(enc_cfg.codec, p.keyframe, refresh) | mode;
+      if recovered {
+        flags |= frame_flags::RECOVERED;
+      }
       if p.last {
         flags |= frame_flags::LAST_PART;
       }

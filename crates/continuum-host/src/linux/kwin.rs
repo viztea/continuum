@@ -388,16 +388,21 @@ impl Target {
     } else {
       1.0
     };
-    // Even pixel dimensions keep 4:2:0 chroma aligned.
-    let dim = |px: u32| {
-      let l = (px.clamp(320, 8192) as f64 / scale).round() as i32;
-      if (l as f64 * scale).round() as i32 % 2 == 0 {
-        l
-      } else {
-        l - 1
+    // Pixel width a multiple of 8 (KScreen's CVT custom modes round widths
+    // to 8, so other widths never get their refresh rate set) and height
+    // even (4:2:0 chroma). Viewers letterbox the few pixels of difference.
+    let dim = |px: u32, align: u32| {
+      let px = px.clamp(320, 8192);
+      let mut l = (px as f64 / scale).floor() as i32;
+      while l > 1 && ((l as f64 * scale).round() as u32) % align != 0 {
+        l -= 1;
       }
+      l
     };
-    Target { logical: (dim(v.width), dim(v.height)), scale }
+    Target {
+      logical: (dim(v.width, 8), dim(v.height, 2)),
+      scale
+    }
   }
 
   fn pixels(&self) -> (u32, u32) {
@@ -853,11 +858,13 @@ mod tests {
   use super::*;
 
   #[test]
-  fn target_keeps_even_pixels() {
+  fn target_aligns_pixels() {
     let t = Target::from_viewer(ViewerSize { width: 3024, height: 1890, scale: 2.0 });
     assert_eq!(t.logical, (1512, 945));
     assert_eq!(t.pixels(), (3024, 1890));
     let t = Target::from_viewer(ViewerSize { width: 1281, height: 721, scale: 1.0 });
     assert_eq!(t.pixels(), (1280, 720));
+    let t = Target::from_viewer(ViewerSize { width: 2253, height: 1267, scale: 1.0 });
+    assert_eq!(t.pixels(), (2248, 1266));
   }
 }

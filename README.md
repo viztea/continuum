@@ -30,7 +30,9 @@ cargo run --release -p continuum-host -- --pair
 
 The first run shows the portal's screen-share dialog. Later runs reuse the
 restore token. `--pair` remembers new viewers, so run it once per viewer and
-drop the flag afterwards. Useful flags: `--codec hevc|h264|av1`,
+drop the flag afterwards. On NVIDIA it streams HEVC and recovers from loss by
+reference-frame invalidation; elsewhere H.264 with intra refresh. Useful
+flags: `--codec auto|hevc|h264|av1`, `--yuv444` (sharper colored text),
 `--encoder hevc_vaapi`, `--bitrate-mbps 60`, `--fps 120`, `--fec 0.15`.
 
 ### Virtual display (KDE Plasma)

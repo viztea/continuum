@@ -159,7 +159,11 @@ pub enum ReassemblyEvent {
   /// Self-healing stream lost a frame: later frames are still delivered
   /// (with damage that the next intra-refresh wave repairs). Ask the host to
   /// make sure a full wave goes out.
-  NeedRefresh
+  NeedRefresh,
+  /// RFI stream lost this frame: ask the host to invalidate it and the
+  /// frames after it. Frames are skipped until a `RECOVERED` one newer than
+  /// the loss (or a keyframe).
+  NeedInvalidate(u32)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -212,6 +216,10 @@ pub struct Reassembler {
   awaiting_keyframe: bool,
   /// The stream (per its latest frames) heals by intra refresh.
   self_healing: bool,
+  /// The stream (per its latest frames) recovers by reference invalidation.
+  rfi: bool,
+  /// RFI: newest lost frame, and since when frames are being skipped.
+  recovering: Option<(u32, u64)>,
   decoder: Option<ReedSolomonDecoder>,
   /// Incomplete frames older than this are declared lost.
   pub timeout_us: u64,
@@ -230,6 +238,8 @@ impl Default for Reassembler {
       next: None,
       awaiting_keyframe: true,
       self_healing: false,
+      rfi: false,
+      recovering: None,
       decoder: None,
       timeout_us: 100_000,
       stats: ReassemblyStats::default()
@@ -240,6 +250,12 @@ impl Default for Reassembler {
 impl Reassembler {
   pub fn awaiting_keyframe(&self) -> bool {
     self.awaiting_keyframe
+  }
+
+  /// RFI stream: skipping frames since this time, waiting for a recovered
+  /// frame (escalate to a keyframe request if it takes too long).
+  pub fn recovering_since(&self) -> Option<u64> {
+    self.recovering.map(|(_, t)| t)
   }
 
   pub fn push(&mut self, s: &VideoShard<'_>, now_us: u64, out: &mut Vec<ReassemblyEvent>) {
@@ -265,6 +281,7 @@ impl Reassembler {
       return; // already reconstructed, surplus shard
     }
     self.self_healing = frame_flags::is_refresh(s.flags);
+    self.rfi = s.flags & frame_flags::INVALIDATE != 0;
 
     let k = s.data_shards as usize;
     let m = s.parity_shards as usize;
@@ -349,7 +366,7 @@ impl Reassembler {
         None => log::warn!("FEC decode failed for frame {} part {}", s.frame_id, s.part)
       }
     }
-    self.drain(out);
+    self.drain(now_us, out);
   }
 
   /// Call periodically (every few ms) to time out stalled frames.
@@ -371,10 +388,10 @@ impl Reassembler {
       .max();
     if let Some(id) = stale {
       for lost in next..=id {
-        self.mark_lost(lost, out);
+        self.mark_lost(lost, now_us, out);
       }
       self.next = Some(id + 1);
-      self.drain(out);
+      self.drain(now_us, out);
     }
   }
 
@@ -417,7 +434,7 @@ impl Reassembler {
     }
   }
 
-  fn mark_lost(&mut self, id: u32, out: &mut Vec<ReassemblyEvent>) {
+  fn mark_lost(&mut self, id: u32, now_us: u64, out: &mut Vec<ReassemblyEvent>) {
     let partial: Vec<(u8, Partial)> = {
       let keys: Vec<(u32, u8)> = self
         .partial
@@ -448,6 +465,10 @@ impl Reassembler {
       out.push(ReassemblyEvent::Lost(id));
       if self.self_healing && !self.awaiting_keyframe {
         out.push(ReassemblyEvent::NeedRefresh);
+      } else if self.rfi && !self.awaiting_keyframe {
+        let since = self.recovering.map_or(now_us, |(_, t)| t);
+        self.recovering = Some((id, since));
+        out.push(ReassemblyEvent::NeedInvalidate(id));
       } else {
         self.set_awaiting(out);
       }
@@ -456,7 +477,7 @@ impl Reassembler {
 
   /// Deliver ready frames in order. A newer ready frame means every older
   /// incomplete frame is lost (shards are sent in frame order).
-  fn drain(&mut self, out: &mut Vec<ReassemblyEvent>) {
+  fn drain(&mut self, now_us: u64, out: &mut Vec<ReassemblyEvent>) {
     while let Some(next) = self.next {
       if let Some(f) = self.ready.remove(&next) {
         self.next = Some(next + 1);
@@ -467,11 +488,19 @@ impl Reassembler {
           }
           self.awaiting_keyframe = false;
         }
+        if let Some((lost, _)) = self.recovering {
+          let recovered = f.flags & frame_flags::RECOVERED != 0 && f.frame_id > lost;
+          if !recovered && !f.is_keyframe() {
+            self.stats.frames_skipped += 1;
+            continue;
+          }
+          self.recovering = None;
+        }
         self.stats.frames_delivered += 1;
         out.push(ReassemblyEvent::Frame(f));
       } else if let Some((&first_ready, _)) = self.ready.first_key_value() {
         for lost in next..first_ready {
-          self.mark_lost(lost, out);
+          self.mark_lost(lost, now_us, out);
         }
         self.next = Some(first_ready);
       } else {
@@ -668,6 +697,61 @@ mod tests {
         .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe))
     );
     assert!(!r.awaiting_keyframe());
+  }
+
+  #[test]
+  fn rfi_stream_skips_until_recovered_frame() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, parity_ratio: 0.0, min_parity: 0 });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let rfi = frame_flags::INVALIDATE;
+    let mut push_all =
+      |r: &mut Reassembler, id: u32, flags: u8, skip_first: bool, ev: &mut Vec<_>| {
+        let mut v = Vec::new();
+        f.fragment(
+          id,
+          0,
+          flags | frame_flags::LAST_PART,
+          0,
+          &payload(100, id as u8),
+          |s| {
+            v.push(Owned {
+              frame_id: s.frame_id,
+              part: s.part,
+              idx: s.shard_index,
+              k: s.data_shards,
+              m: s.parity_shards,
+              len: s.frame_len,
+              flags: s.flags,
+              payload: s.payload.to_vec()
+            })
+          }
+        )
+        .unwrap();
+        for s in v.iter().skip(skip_first as usize) {
+          r.push(&s.shard(), 1_000, ev);
+        }
+      };
+    push_all(&mut r, 0, frame_flags::KEYFRAME | rfi, false, &mut ev);
+    push_all(&mut r, 1, rfi, true, &mut ev); // lost
+    push_all(&mut r, 2, rfi, false, &mut ev); // references 1: skipped
+    assert!(
+      ev.iter()
+        .any(|e| matches!(e, ReassemblyEvent::NeedInvalidate(1)))
+    );
+    assert_eq!(r.recovering_since(), Some(1_000));
+    // A recovered flag on an older frame than the loss doesn't count.
+    push_all(&mut r, 3, rfi, false, &mut ev);
+    push_all(&mut r, 4, rfi | frame_flags::RECOVERED, false, &mut ev);
+    push_all(&mut r, 5, rfi, false, &mut ev);
+    assert_eq!(frames(&ev), vec![(0, false), (4, false), (5, false)]);
+    assert!(
+      !ev
+        .iter()
+        .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe))
+    );
+    assert_eq!(r.recovering_since(), None);
+    assert_eq!(r.stats.frames_skipped, 2);
   }
 
   fn frag_parts(f: &mut Fragmenter, id: u32, flags: u8, parts: &[&[u8]]) -> Vec<Vec<Owned>> {

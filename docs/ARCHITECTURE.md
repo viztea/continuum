@@ -89,7 +89,20 @@ acked.
 
 1. FEC recovers scattered loss without retransmit (parity ratio default 10%,
    min 1 shard). It can't help with Wi-Fi blackouts (see below).
-2. **Intra refresh (default, H.264):** the encoder repaints a band of each
+2. **Reference-frame invalidation (default: HEVC on direct NVENC):** frames
+   carry `frame_flags::INVALIDATE`. When a frame is lost, the viewer sends
+   `InvalidateFrames { from }` and skips frames. The host calls
+   `nvEncInvalidateRefFrames` for every frame from the lost one up to the last
+   one encoded. It then encodes the next frame at once, even on a static
+   screen, from an older reference the viewer still has, and flags it
+   `RECOVERED`. The viewer resumes at the first `RECOVERED` frame newer than
+   the loss. NVENC keeps a 16-frame DPB, so losses up to 16 frames back
+   recover without a keyframe. Older losses, or no recovered frame within
+   400 ms, fall back to a keyframe.
+   Measured on 1440p and portrait streams with `CONTINUUM_TEST_DROP=1000:30`
+   (2–4 lost frames/s): 0 VideoToolbox decode errors, 0 keyframes, and about
+   one frame skipped per loss (RTT + one frame interval).
+3. **Intra refresh (H.264, e.g. FFmpeg encoders):** the encoder repaints a band of each
    frame as intra, so a full wave completes every `--refresh-period` frames
    (default 30). Frames carry `frame_flags::REFRESH`. After a lost frame the
    viewer keeps decoding: the damage is visible briefly and the next wave
@@ -98,16 +111,24 @@ acked.
    last frame if the screen is static. If decoding stays broken for more than
    500 ms, the viewer escalates to a keyframe request. Encoders: NVENC, x264,
    x265.
-3. **Keyframe recovery** (HEVC, VideoToolbox/VAAPI encoders, or
+4. **Keyframe recovery** (HEVC without direct NVENC, VideoToolbox/VAAPI encoders, or
    `--recovery keyframe`): the viewer stops feeding the decoder and requests
    an IDR, and decoding resumes at the next keyframe.
 
-Why intra refresh is H.264-only: VideoToolbox conceals missing references in
+Why HEVC needs invalidation: VideoToolbox conceals missing references in
 H.264 and keeps decoding, but rejects every HEVC frame after a loss until the
-next IDR (measured: ~32 decode errors per loss). That would make intra
-refresh worse than keyframes. Reference-frame invalidation (NVENC
-`nvEncInvalidateRefFrames`, not exposed by FFmpeg) would make HEVC
-recoverable too.
+next IDR (measured: ~32 decode errors per loss). So intra refresh is
+H.264-only, and HEVC recovers by never referencing a frame the viewer lacks.
+`--codec auto` / `--recovery auto` pick HEVC + invalidation when direct NVENC
+will encode, otherwise H.264 + intra refresh.
+
+**4:4:4** (`--yuv444`, HEVC on direct NVENC): Range Extensions profile with
+full-resolution chroma, for sharp colored and subpixel-rendered text. NVENC
+converts the RGB capture itself. The viewer detects the profile in the SPS
+and has VideoToolbox output biplanar 4:4:4, which it decodes in hardware on
+Apple silicon. Measured at 2560×1440 and 792×1414 with invalidation and
+drops: 0 decode errors; encode 1.25 ms (vs 0.83 ms for 4:2:0), decode
+1.3–1.9 ms (vs 1.0–1.4 ms).
 
 `CONTINUUM_TEST_DROP=<every_ms>:<for_ms>` on the viewer drops all video for
 `for_ms` once per `every_ms`, for testing recovery.

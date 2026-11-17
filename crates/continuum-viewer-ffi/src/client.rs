@@ -474,15 +474,39 @@ impl Ctx {
         }
 
         // Ask for a keyframe on loss, and keep asking while blocked.
+        // RFI stream that hasn't recovered in 400 ms (the host may not have
+        // the references any more): fall back to a keyframe.
+        let rfi_stuck = reasm
+          .recovering_since()
+          .is_some_and(|t| now.saturating_sub(t) > 400_000);
         let need_key = events
           .iter()
           .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe)) ||
-          (confirmed && reasm.awaiting_keyframe() && now - last_keyframe_req_us > 250_000);
+          ((rfi_stuck || (confirmed && reasm.awaiting_keyframe())) &&
+            now - last_keyframe_req_us > 250_000);
         if need_key {
           last_keyframe_req_us = now;
           let mut dg = Vec::new();
           if session
             .send_control(Control::KeyframeRequest, true, now, &mut dg)
+            .is_ok()
+          {
+            replies.push(dg);
+          }
+        }
+        // RFI stream lost a frame: have the host drop it (and everything
+        // after it) from its references.
+        if let Some(from) = events
+          .iter()
+          .filter_map(|e| match e {
+            ReassemblyEvent::NeedInvalidate(id) => Some(*id),
+            _ => None
+          })
+          .min()
+        {
+          let mut dg = Vec::new();
+          if session
+            .send_control(Control::InvalidateFrames { from }, true, now, &mut dg)
             .is_ok()
           {
             replies.push(dg);
@@ -537,7 +561,9 @@ impl Ctx {
               ready.push((f, capture_local_us));
             }
             ReassemblyEvent::Lost(id) => log::debug!("frame {id} lost"),
-            ReassemblyEvent::NeedKeyframe | ReassemblyEvent::NeedRefresh => {}
+            ReassemblyEvent::NeedKeyframe |
+            ReassemblyEvent::NeedRefresh |
+            ReassemblyEvent::NeedInvalidate(_) => {}
           }
         }
       }

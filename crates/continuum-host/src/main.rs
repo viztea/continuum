@@ -28,15 +28,25 @@ enum SourceKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Recovery {
-  /// Periodic intra refresh: losses heal within one period without
+  /// Reference-frame invalidation with HEVC on direct NVENC, intra refresh
+  /// with H.264, keyframes otherwise.
+  Auto,
+  /// Reference-frame invalidation (direct NVENC): after a loss the encoder
+  /// drops the lost frames from its references and the next frame builds
+  /// on one the viewer has. A ~1 frame stall, no keyframe.
+  Invalidate,
+  /// Periodic intra refresh (H.264): losses heal within one period without
   /// keyframes (falls back to keyframes on encoders without support).
   Refresh,
   /// Freeze until a requested keyframe arrives.
   Keyframe
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum CodecArg {
+  /// HEVC when direct NVENC can recover it by reference invalidation,
+  /// otherwise H.264.
+  Auto,
   H264,
   Hevc,
   Av1
@@ -45,7 +55,7 @@ enum CodecArg {
 impl From<CodecArg> for Codec {
   fn from(c: CodecArg) -> Self {
     match c {
-      CodecArg::H264 => Codec::H264,
+      CodecArg::Auto | CodecArg::H264 => Codec::H264,
       CodecArg::Hevc => Codec::Hevc,
       CodecArg::Av1 => Codec::Av1
     }
@@ -60,10 +70,10 @@ struct Args {
   bind: SocketAddr,
   #[arg(long, value_enum, default_value_t = default_source())]
   source: SourceKind,
-  /// H.264 is the default because it's the codec macOS can keep decoding
-  /// through packet loss (needed for intra-refresh recovery). HEVC compresses
-  /// better but recovers from loss with keyframes.
-  #[arg(long, value_enum, default_value_t = CodecArg::H264)]
+  /// macOS can't decode past a lost HEVC frame, so HEVC needs reference
+  /// invalidation (direct NVENC) to recover without keyframes; elsewhere
+  /// H.264 with intra refresh is used. `auto` picks accordingly.
+  #[arg(long, value_enum, default_value_t = CodecArg::Auto)]
   codec: CodecArg,
   /// FFmpeg encoder name (e.g. hevc_vaapi, hevc_nvenc, hevc_videotoolbox).
   /// Auto-selected when omitted.
@@ -106,7 +116,7 @@ struct Args {
   #[arg(long)]
   no_zero_copy: bool,
   /// How the stream recovers from packet loss.
-  #[arg(long, value_enum, default_value_t = Recovery::Refresh)]
+  #[arg(long, value_enum, default_value_t = Recovery::Auto)]
   recovery: Recovery,
   /// Intra-refresh period in frames (one full wave of intra blocks).
   #[arg(long, default_value_t = 30)]
@@ -121,6 +131,10 @@ struct Args {
   /// per-slice sending).
   #[arg(long)]
   no_direct_nvenc: bool,
+  /// Encode HEVC 4:4:4 (full-resolution chroma: sharp colored text and
+  /// subpixel-rendered fonts) on direct NVENC. Needs a bit more bitrate.
+  #[arg(long)]
+  yuv444: bool,
   /// Don't create a virtual display sized to the viewer's window (KDE:
   /// a KWin virtual output; needs `--install-desktop-file` once).
   #[arg(long)]
@@ -161,21 +175,58 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
   Ok((w, h))
 }
 
-/// Intra refresh only helps if the viewer's decoder conceals missing
-/// references. VideoToolbox does for H.264 but rejects every HEVC frame after
-/// a loss, so HEVC streams recover with keyframes instead.
-fn refresh_period(args: &Args) -> Option<u32> {
-  if args.recovery != Recovery::Refresh {
-    return None;
+/// Will GPU frames go to the direct NVENC encoder (which can invalidate
+/// reference frames)?
+fn direct_nvenc(args: &Args) -> bool {
+  cfg!(target_os = "linux") &&
+    matches!(args.source, SourceKind::Portal) &&
+    std::path::Path::new("/proc/driver/nvidia/version").exists() &&
+    !args.no_zero_copy &&
+    !args.no_direct_nvenc &&
+    args
+      .encoder
+      .as_deref()
+      .is_none_or(|e| e.ends_with("_nvenc"))
+}
+
+/// Codec and loss recovery. Intra refresh only helps if the viewer's decoder
+/// conceals missing references: VideoToolbox does for H.264 but rejects
+/// every HEVC frame after a loss, so HEVC needs reference invalidation (or
+/// keyframes).
+fn codec_and_recovery(args: &Args) -> (Codec, Option<u32>, bool) {
+  let direct = direct_nvenc(args);
+  let codec = match args.codec {
+    CodecArg::Auto if direct => Codec::Hevc,
+    c => c.into()
+  };
+  let recovery = match args.recovery {
+    Recovery::Auto if direct && codec != Codec::Av1 => {
+      if codec == Codec::Hevc {
+        Recovery::Invalidate
+      } else {
+        Recovery::Refresh
+      }
+    }
+    Recovery::Auto if codec == Codec::H264 => Recovery::Refresh,
+    Recovery::Auto => Recovery::Keyframe,
+    r => r
+  };
+  match recovery {
+    Recovery::Invalidate if !direct => {
+      log::info!("reference invalidation needs direct NVENC; using keyframe recovery");
+      (codec, None, false)
+    }
+    Recovery::Invalidate => (codec, None, true),
+    Recovery::Refresh if codec != Codec::H264 => {
+      log::info!(
+        "intra-refresh recovery needs H.264 (macOS can't decode past a lost HEVC frame); using \
+         keyframe recovery"
+      );
+      (codec, None, false)
+    }
+    Recovery::Refresh => (codec, Some(args.refresh_period.max(2)), false),
+    _ => (codec, None, false)
   }
-  if !matches!(args.codec, CodecArg::H264) {
-    log::info!(
-      "intra-refresh recovery needs H.264 (macOS can't decode past a lost HEVC frame); using \
-       keyframe recovery"
-    );
-    return None;
-  }
-  Some(args.refresh_period.max(2))
 }
 
 pub fn config_dir() -> PathBuf {
@@ -233,13 +284,21 @@ fn main() -> Result<()> {
   };
 
   let bitrate = args.bitrate_mbps as u64 * 1_000_000;
+  let (codec, refresh_period, invalidation) = codec_and_recovery(&args);
   let encoder_cfg = encode::EncoderConfig {
-    codec: args.codec.into(),
+    codec,
     encoder: args.encoder.clone(),
     fps: args.fps,
     bitrate,
     vaapi_device: args.vaapi_device.clone(),
-    refresh_period: refresh_period(&args),
+    refresh_period,
+    invalidation,
+    yuv444: {
+      if args.yuv444 && codec != Codec::Hevc {
+        log::warn!("--yuv444 needs HEVC; ignoring");
+      }
+      args.yuv444 && codec == Codec::Hevc
+    },
     slices: args.slices.clamp(1, 32),
     direct_nvenc: !args.no_direct_nvenc
   };
