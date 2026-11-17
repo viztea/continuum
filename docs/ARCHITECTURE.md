@@ -262,7 +262,30 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   the host re-encodes it at the `--fps` cap for that long (tiny P-frames).
   The viewer's decode/present pipeline doesn't go cold, so the first frame
   after a pause isn't slow. First-frame-after-idle latency isn't measured
-  yet.
+  yet. The tail starts only once the gap since the last new frame is 1.5×
+  the usual one (motion has stopped), and re-encodes never delay a new
+  frame: new frames have their own deadline. Before, a 60 Hz desktop under
+  the 144 fps cap got re-encodes between its frames, and new frames queued
+  behind them for 3.8 ± 2.3 ms (max 7.6), which shows as judder while
+  scrolling on a 60 Hz viewer. After: 0.01 ± 0.01 ms with the test
+  pattern drawn at 60 fps; the host's stats line reports it as "new
+  frames wait".
+- **Mouse wheels** go to libei in whole notches. Sent as high-resolution
+  fractions instead, some apps counted every small step as a full notch
+  and scrolled far too fast. Trackpads send pixel deltas (smooth scroll),
+  reshaped on the Mac first: macOS already speeds deltas up with finger
+  speed and KDE apps add their own pixel→line gain, so fast swipes
+  overshot. Settings → trackpad scroll acceleration (Flat |d|^0.55,
+  Reduced |d|^0.75 by default, macOS as is; a 3-point step stays the
+  same) and speed (0.25–2×, default 0.6×). Direction follows the Mac's
+  setting ("Scroll in the same direction as this Mac").
+- **Encoder frame rate follows the source.** Rate control budgets bitrate /
+  fps per frame; told the 144 fps cap while a 60 Hz desktop sends 60
+  frames, each frame got a 144th of the bitrate and most of it went
+  unused (4.8 of 20 Mbps, text visibly softer while moving). The host
+  measures the frame rate during motion and reconfigures NVENC to it
+  (re-checked each second, changes over 15%): measured 16–23 Mbps used
+  at 60 fps after. Re-encodes are paced at that rate too.
 - **VRR** (default; `--keep-vrr` to leave it): while a physical monitor is
   streamed, its variable refresh is set to "never" through KScreen
   (`output.<name>.vrrpolicy.never`), then restored on switching away,
