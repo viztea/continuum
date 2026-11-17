@@ -112,6 +112,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     if window.styleMask.contains(.fullScreen) {
       NSApp.presentationOptions = Self.streamingFullScreen
     }
+    container.streamView.renderer?.setFullScreen(isFullScreen)
     // CONTINUUM_FULLSCREEN (testing): go full screen once streaming starts.
     if ProcessInfo.processInfo.environment["CONTINUUM_FULLSCREEN"] != nil, !isFullScreen {
       DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -249,7 +250,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     window.makeKeyAndOrderFront(nil)
     if let streamView { window.makeFirstResponder(streamView) }
     reportViewerSize(immediately: true)
+    fullScreenChanged()
   }
+
+  /// Full screen presents immediately (see MetalRenderer.setFullScreen).
+  private func fullScreenChanged() {
+    streamView?.renderer?.setFullScreen(isFullScreen)
+  }
+
+  func windowDidEnterFullScreen(_ notification: Notification) { fullScreenChanged() }
+  func windowDidExitFullScreen(_ notification: Notification) { fullScreenChanged() }
 
   private func exitEdgeFullScreen() {
     guard let window, let saved = edgeSaved else { return }
@@ -261,6 +271,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     setTitlebarHidden(model.phase != .home && !model.hudVisible)
     if let streamView { window.makeFirstResponder(streamView) }
     reportViewerSize(immediately: true)
+    fullScreenChanged()
   }
 
   // MARK: chrome

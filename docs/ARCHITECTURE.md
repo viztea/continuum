@@ -307,7 +307,10 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   In full screen with immediate presentation macOS shows our frames
   without compositing them (about half a refresh: the wait for the next
   scanout), ~55 ms sooner than in a window. Display sync brings the deep
-  queue back even in full screen.
+  queue back even in full screen, so full screen now always presents
+  immediately ("Smooth presentation" applies to windowed mode only; no
+  tearing was seen in full screen). Verified: entering full screen with
+  smooth on switches to immediate, decoded → shown 7.5–12 ms.
   Tried and reverted: one present in flight (waiting for the previous
   frame's presented callback throttled presents and made it worse), and
   presenting from a `CAMetalDisplayLink` with `preferredFrameLatency = 1`

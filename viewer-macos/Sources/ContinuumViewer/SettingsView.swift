@@ -24,7 +24,7 @@ struct SettingsView: View {
     Form {
       Section("Stream") {
         toggle("Smooth presentation", $presentSmooth,
-          help: "Present frames in step with the display's refresh. Smoother motion, up to one refresh more latency.")
+          help: "In a window: present frames in step with the display's refresh, which avoids tearing but adds latency. Full screen always presents immediately: no tearing there, and about 45 ms faster.")
         toggle("Use macOS full screen", $nativeFullScreen,
           help: "Full screen in its own Space (swipe between Spaces), below the notch. Off: edge to edge, covering the menu bar and notch strip.")
         toggle("Send system shortcuts to the host", $captureSystemShortcuts,

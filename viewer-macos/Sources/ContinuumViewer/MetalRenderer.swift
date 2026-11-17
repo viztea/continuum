@@ -368,17 +368,30 @@ final class MetalRenderer {
     if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
   }
   private var smooth: Bool?
+  private var fullScreen = false
+
+  /// The stream window is full screen (main thread). Full screen always
+  /// presents immediately: macOS then shows frames without compositing them
+  /// and without tearing (measured decoded → shown 7.7–8.2 ms, vs 52–56 ms
+  /// display-synced in full screen).
+  func setFullScreen(_ on: Bool) {
+    guard on != fullScreen else { return }
+    fullScreen = on
+    applyPresentationMode()
+  }
 
   /// Lowest latency (default): present the moment a frame is decoded, no
-  /// vsync wait. Smooth: present in step with the display's refresh, so
-  /// frames land evenly; costs up to one refresh of latency.
+  /// vsync wait. Smooth (windowed only): present in step with the display's
+  /// refresh, which avoids tearing in a window but queues frames.
   private func applyPresentationMode() {
-    let want = UserDefaults.standard.bool(forKey: "presentSmooth")
+    let want = UserDefaults.standard.bool(forKey: "presentSmooth") && !fullScreen
     guard want != smooth else { return }
     smooth = want
     layer.displaySyncEnabled = want
     layer.maximumDrawableCount = want ? 2 : 3
-    NSLog("continuum: presentation %@", want ? "smooth (display-synced)" : "immediate")
+    NSLog(
+      "continuum: presentation %@",
+      want ? "smooth (display-synced)" : fullScreen ? "immediate (full screen)" : "immediate")
   }
 
   /// Render and present (render thread).
