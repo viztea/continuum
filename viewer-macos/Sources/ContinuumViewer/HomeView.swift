@@ -16,15 +16,16 @@ final class HomeWindowController: NSWindowController, NSWindowDelegate, NSToolba
     // macOS 26+ (SwiftUI's bridged toolbar items come out borderless).
     host.sceneBridgingOptions = [.title]
     let window = NSWindow(contentViewController: host)
-    window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+    // Fixed size: wide enough for the title and both toolbar groups, not
+    // wider. Not resizable.
+    window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
     window.toolbarStyle = .unified
     window.titlebarAppearsTransparent = true
-    window.setContentSize(NSSize(width: 460, height: 560))
-    // Wide enough for the title and both toolbar groups without overflow.
-    window.contentMinSize = NSSize(width: 440, height: 420)
     window.isReleasedWhenClosed = false
     window.center()
+    // Remember where it was, but always at the fixed size.
     window.setFrameAutosaveName("ContinuumHomeWindow")
+    window.setContentSize(Self.size)
     super.init(window: window)
     window.delegate = self
     let toolbar = NSToolbar(identifier: "ContinuumHome")
@@ -35,6 +36,8 @@ final class HomeWindowController: NSWindowController, NSWindowDelegate, NSToolba
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+  static let size = NSSize(width: 440, height: 600)
 
   // MARK: toolbar
 
