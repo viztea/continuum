@@ -311,6 +311,10 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   immediately ("Smooth presentation" applies to windowed mode only; no
   tearing was seen in full screen). Verified: entering full screen with
   smooth on switches to immediate, decoded → shown 7.5–12 ms.
+  Windowed smooth with a `CAMetalDisplayLink` on the main run loop
+  (`preferredFrameLatency = 1`, rendering the newest frame into the link's
+  drawable): decoded → shown 58.9 and 59.4 ms in two runs vs 30.9 ms for
+  the current path between them, so it's not used.
   Tried and reverted: one present in flight (waiting for the previous
   frame's presented callback throttled presents and made it worse), and
   presenting from a `CAMetalDisplayLink` with `preferredFrameLatency = 1`
