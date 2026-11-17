@@ -150,8 +150,10 @@ private struct HostList: View {
   }
 
   private var list: some View {
+    // Each row is its own glass shape: grouped in a GlassEffectContainer the
+    // rows (8 pt apart, under its blend distance) pinched together into dark
+    // blobs and rims.
     ScrollView {
-      GlassGroup(spacing: 10) {
       LazyVStack(alignment: .leading, spacing: 8, pinnedViews: []) {
         if !discovery.hosts.isEmpty {
           SectionHeader("On this network")
@@ -188,7 +190,6 @@ private struct HostList: View {
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 12)
-      }
     }
     .scrollIndicators(.automatic)
   }
@@ -250,13 +251,19 @@ private struct HostRow: View {
     Button(action: action) {
       HStack(spacing: 12) {
         ZStack(alignment: .bottomTrailing) {
+          // A plain tile: glass on glass (the row) renders dark lensed rims.
           Image(systemName: symbol)
             .font(.system(size: 17, weight: .medium))
-            .foregroundStyle(.white)
+            .foregroundStyle(live ? .white : .secondary)
             .frame(width: 40, height: 40)
-            .liquidGlass(
-              in: RoundedRectangle(cornerRadius: 12, style: .continuous),
-              tint: live ? .blue.opacity(0.75) : .white.opacity(0.08))
+            .background(
+              live
+                ? AnyShapeStyle(
+                  .linearGradient(
+                    colors: [Color(red: 0.25, green: 0.55, blue: 1.0), Color(red: 0.1, green: 0.4, blue: 0.95)],
+                    startPoint: .top, endPoint: .bottom))
+                : AnyShapeStyle(.white.opacity(0.10)),
+              in: RoundedRectangle(cornerRadius: 11, style: .continuous))
           if live {
             Circle()
               .fill(.green)
