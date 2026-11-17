@@ -30,6 +30,10 @@ final class MetalRenderer {
   private var visible = true
 
   private let pendingCond = NSCondition()
+  /// CONTINUUM_TRACE_PRESENT: log every 30th frame's present timeline
+  /// (time waiting for a drawable, and when it reached the screen).
+  private let tracePresent = ProcessInfo.processInfo.environment["CONTINUUM_TRACE_PRESENT"] != nil
+  private var traceCount = 0
   /// Frame to present, its capture time, and whether it's a redraw of the
   /// last frame (tiles changed) rather than a new one.
   private var pending: (CVPixelBuffer, UInt64, Bool, UInt64)?
@@ -408,7 +412,21 @@ final class MetalRenderer {
       layer.drawableSize = size
     }
 
+    let beforeDrawable = cn_now_us()
     guard let drawable = layer.nextDrawable(), let cmd = queue.makeCommandBuffer() else { return }
+    let gotDrawable = cn_now_us()
+    traceCount += 1
+    if tracePresent && captureLocalUs != nil && traceCount % 30 == 0 {
+      drawable.addPresentedHandler { d in
+        let rel = { (t: Double) in (t - Double(submittedUs)) / 1000 }
+        let shown =
+          d.presentedTime > 0
+          ? rel(Double(cn_now_us()) - (CACurrentMediaTime() - d.presentedTime) * 1e6) : -1
+        NSLog(
+          "continuum present: drawable %.1f→%.1f, shown %.1f ms after decode",
+          rel(Double(beforeDrawable)), rel(Double(gotDrawable)), shown)
+      }
+    }
     let pass = MTLRenderPassDescriptor()
     pass.colorAttachments[0].texture = drawable.texture
     pass.colorAttachments[0].loadAction = .clear

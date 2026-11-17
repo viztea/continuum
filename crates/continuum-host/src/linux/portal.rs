@@ -421,6 +421,15 @@ fn format_object(
         max: Fraction { num: 1000, denom: 1 }
       })))
     ),
+    // No upper limit. Without it KWin fills in the output's refresh rate at
+    // negotiation (60 Hz for a new virtual display) and keeps it after the
+    // mode changes: a 120 Hz virtual display was still captured at 60, and
+    // each change waited for KWin's next 60 Hz tick (avg ~8 ms). KWin reads
+    // 0/1 as "follow damage".
+    prop(
+      FormatProperties::VideoMaxFramerate.as_raw(),
+      Value::Fraction(Fraction { num: 0, denom: 1 })
+    ),
   ];
   if let Some(mods) = modifiers {
     let mods: Vec<i64> = mods.iter().map(|&m| m as i64).collect();

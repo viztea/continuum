@@ -276,10 +276,13 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   second (`DisplayTiming`), and asks for a virtual display at twice its
   refresh. The host then holds a new frame when the next one will still
   make the same refresh on the viewer, so each refresh gets the newest
-  frame that makes it. **Not effective yet:** with the virtual display at
-  120 Hz the host still received ~60 new frames/s (vkcube), so nothing was
-  held. Where the 120 Hz output's frames go (capture stream frame rate
-  negotiation, KWin pacing) is open.
+  frame that makes it. The capture stream now offers KWin no frame-rate
+  ceiling (`maxFramerate` 0/1). Without it KWin used the output's refresh
+  at negotiation (60 Hz for a new virtual display), kept it after the mode
+  became 120 Hz, and held every change until its next 60 Hz tick. After:
+  the virtual display was captured at 143.7 fps and frame timing held
+  356–437 frames per 5 s, sending 65–70 fps. It did not lower latency on
+  the Mac, where presentation dominates (below).
 - **Viewer present latency (measured):** the stats now report capture → on
   screen from Metal's `presentedTime` (display-synced presentation only;
   immediate mode reports none) and decoded → shown on the Mac's clock alone.
@@ -288,7 +291,16 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   run, but 59–60 ms in another and 85 ms capture → on screen in a third:
   presentation adds 1.5–3.5 refreshes after decode and varies between
   runs. That's the largest latency left, larger than what frame timing can
-  save.
+  save. `CONTINUUM_TRACE_PRESENT=1` logs every 30th frame's timeline: a lone
+  frame is on screen 3–4 ms after decode, but under a steady ~60 fps
+  `nextDrawable()` blocks up to a refresh and about 49 ms (~3 refreshes)
+  pass from commit to glass, in both immediate and display-synced mode.
+  Tried and reverted: one present in flight (waiting for the previous
+  frame's presented callback throttled presents and made it worse), and
+  presenting from a `CAMetalDisplayLink` with `preferredFrameLatency = 1`
+  (its callback never ran from our render thread's run loop). Next to try:
+  full screen with no overlays (direct to display), and the display link
+  on the main run loop.
 - **Mouse wheels** go to libei in whole notches. Sent as high-resolution
   fractions instead, some apps counted every small step as a full notch
   and scrolled far too fast. Trackpads send pixel deltas (smooth scroll),
