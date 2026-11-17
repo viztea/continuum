@@ -332,9 +332,9 @@ pub extern "C" fn cn_select_display(client: *const CnClient, id: u32) {
 /// and (debounced) whenever it changes.
 #[unsafe(no_mangle)]
 pub extern "C" fn cn_send_viewer_size(
-  client: *const CnClient, width: u32, height: u32, scale: f32
+  client: *const CnClient, width: u32, height: u32, scale: f32, refresh_hz: u16
 ) {
-  with(client, |c| c.viewer_size(width, height, scale));
+  with(client, |c| c.viewer_size(width, height, scale, refresh_hz));
 }
 
 /// Pull `frames` samples of host audio (48 kHz) into two planar buffers.

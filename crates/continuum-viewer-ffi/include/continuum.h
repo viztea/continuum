@@ -137,7 +137,10 @@ void cn_set_audio_enabled(const CnClient *client, bool enabled);
 void cn_reset_zoom(const CnClient *client);
 // The viewer's video area in pixels plus backing scale; the host sizes its
 // virtual display to it. Send on connect and (debounced) on every change.
-void cn_send_viewer_size(const CnClient *client, uint32_t width, uint32_t height, float scale);
+// refresh_hz: the viewer screen's refresh rate (0 = unknown); a virtual display
+// runs at it.
+void cn_send_viewer_size(const CnClient *client, uint32_t width, uint32_t height, float scale,
+                         uint16_t refresh_hz);
 void cn_report_decode_time(const CnClient *client, uint64_t micros);
 void cn_get_stats(const CnClient *client, CnStats *out);
 uint64_t cn_now_us(void);

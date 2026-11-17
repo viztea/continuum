@@ -378,11 +378,15 @@ delegate_noop!(State: ignore OrgKdeKwinFakeInput);
 struct Target {
   /// Logical size (pixels / scale).
   logical: (i32, i32),
-  scale: f64
+  scale: f64,
+  /// Output refresh rate: the viewer screen's, so frames land evenly on its
+  /// refreshes (no 144-on-120 Hz judder).
+  refresh_hz: u32
 }
 
 impl Target {
-  fn from_viewer(v: ViewerSize) -> Target {
+  /// `default_hz` when the viewer doesn't report its refresh rate.
+  fn from_viewer(v: ViewerSize, default_hz: u32) -> Target {
     let scale = if v.scale.is_finite() {
       (v.scale as f64).clamp(1.0, 4.0)
     } else {
@@ -401,7 +405,11 @@ impl Target {
     };
     Target {
       logical: (dim(v.width, 8), dim(v.height, 2)),
-      scale
+      scale,
+      refresh_hz: match v.refresh_hz {
+        24..=360 => v.refresh_hz as u32,
+        _ => default_hz
+      }
     }
   }
 
@@ -435,7 +443,7 @@ struct Manager {
   registry: DisplayRegistry,
   slot: FrameSlot,
   geometry: Arc<Mutex<Option<Rect>>>,
-  /// Refresh rate for the output's mode (Hz).
+  /// Output refresh rate when the viewer doesn't report one (Hz).
   refresh_hz: u32,
   /// `kscreen-doctor` is available to set refresh rate and scale.
   kscreen: bool,
@@ -477,7 +485,7 @@ impl Manager {
           Ok(Cmd::Size(size, first)) => {
             close_at = None;
             select_when_live |= first;
-            wanted = Some((Target::from_viewer(size), now + DEBOUNCE));
+            wanted = Some((Target::from_viewer(size, self.refresh_hz), now + DEBOUNCE));
           }
           Ok(Cmd::Left) => {
             close_at = Some(now + GRACE);
@@ -498,16 +506,18 @@ impl Manager {
           // Resize in place by renegotiating the stream.
           Some(c) => {
             let (w, h) = target.pixels();
+            let resized = c.target.pixels() != (w, h);
             log::info!(
-              "resizing virtual display to {w}x{h} at scale {}",
-              target.scale
+              "virtual display now {w}x{h} at scale {}, {} Hz",
+              target.scale,
+              target.refresh_hz
             );
             c.target = target;
             c.apply_attempts = 0;
             c.cleaned = false;
             // Let the stream renegotiation land first.
             c.next_apply = now + Duration::from_millis(300);
-            if c.node.is_some() {
+            if resized && c.node.is_some() {
               let _ = self
                 .pw
                 .send(PwCmd::Resize { display: VIRTUAL_DISPLAY_ID, size: (w, h) });
@@ -600,7 +610,11 @@ impl Manager {
         self.generation
       )
     };
-    log::info!("creating virtual display {w}x{h} at scale {}", target.scale);
+    log::info!(
+      "creating virtual display {w}x{h} at scale {}, {} Hz",
+      target.scale,
+      target.refresh_hz
+    );
     let now = Instant::now();
     self.current = Some(Stream {
       proxy,
@@ -676,9 +690,9 @@ impl Manager {
     // through KScreen, which also updates that saved config, and re-apply
     // until the output matches.
     let Some(o) = output else { return };
-    let hz = self.refresh_hz;
+    let hz = target.refresh_hz;
     let done = (o.mode.0 as u32, o.mode.1 as u32) == (w, h) &&
-      o.mode.2 >= hz as i32 * 1000 - 1000 &&
+      (o.mode.2 - hz as i32 * 1000).abs() < 1000 &&
       (r.w, r.h) == target.logical;
     let name = o.name.clone();
     let kscreen = self.kscreen;
@@ -702,7 +716,7 @@ impl Manager {
 
   fn apply_mode(&self, output: &str, t: Target, attempt: u32) {
     let (w, h) = t.pixels();
-    let hz = self.refresh_hz;
+    let hz = t.refresh_hz;
     log::info!(
       "setting {output} to {w}x{h}@{hz} scale {}{}",
       t.scale,
@@ -859,12 +873,42 @@ mod tests {
 
   #[test]
   fn target_aligns_pixels() {
-    let t = Target::from_viewer(ViewerSize { width: 3024, height: 1890, scale: 2.0 });
+    let t = Target::from_viewer(
+      ViewerSize {
+        width: 3024,
+        height: 1890,
+        scale: 2.0,
+        refresh_hz: 120
+      },
+      144
+    );
     assert_eq!(t.logical, (1512, 945));
     assert_eq!(t.pixels(), (3024, 1890));
-    let t = Target::from_viewer(ViewerSize { width: 1281, height: 721, scale: 1.0 });
+    let t = Target::from_viewer(
+      ViewerSize {
+        width: 1281,
+        height: 721,
+        scale: 1.0,
+        refresh_hz: 0
+      },
+      144
+    );
     assert_eq!(t.pixels(), (1280, 720));
-    let t = Target::from_viewer(ViewerSize { width: 2253, height: 1267, scale: 1.0 });
+    let t = Target::from_viewer(
+      ViewerSize {
+        width: 2253,
+        height: 1267,
+        scale: 1.0,
+        refresh_hz: 60
+      },
+      144
+    );
     assert_eq!(t.pixels(), (2248, 1266));
+    assert_eq!(t.refresh_hz, 60, "viewer's rate wins");
+    let t = Target::from_viewer(
+      ViewerSize { width: 800, height: 600, scale: 1.0, refresh_hz: 0 },
+      144
+    );
+    assert_eq!(t.refresh_hz, 144, "unknown: host default");
   }
 }

@@ -171,9 +171,9 @@ impl Client {
 
   /// Report the video area (pixels) and backing scale so the host can size
   /// a virtual display to it.
-  pub fn viewer_size(&self, width: u32, height: u32, scale: f32) {
+  pub fn viewer_size(&self, width: u32, height: u32, scale: f32, refresh_hz: u16) {
     self.send_control(
-      Control::ViewerSize(continuum_core::wire::ViewerSize { width, height, scale }),
+      Control::ViewerSize(continuum_core::wire::ViewerSize { width, height, scale, refresh_hz }),
       true
     );
   }

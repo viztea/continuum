@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
   if let Some(&(w, h, s)) = sizes.first() {
     std::thread::sleep(Duration::from_millis(500)); // after the handshake
     eprintln!("reporting viewer size {w}x{h} @{s}");
-    client.viewer_size(w, h, s);
+    client.viewer_size(w, h, s, 0);
   }
   if std::env::var_os("CONTINUUM_PROBE_WIGGLE").is_some() {
     std::thread::sleep(Duration::from_secs(1));
@@ -120,7 +120,7 @@ fn main() -> anyhow::Result<()> {
       start.elapsed() < Duration::from_secs(5)
     {
       eprintln!("reporting viewer size {w}x{h} @{s}");
-      client.viewer_size(w, h, s);
+      client.viewer_size(w, h, s, 0);
     }
     std::thread::sleep(Duration::from_secs(1));
     let s = client.stats();

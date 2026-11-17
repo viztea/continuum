@@ -187,7 +187,11 @@ pub struct DisplayInfo {
 pub struct ViewerSize {
   pub width: u32,
   pub height: u32,
-  pub scale: f32
+  pub scale: f32,
+  /// Refresh rate of the viewer's screen (Hz; 0 = unknown). A virtual
+  /// display runs at this rate so frames land evenly on the viewer's
+  /// refreshes.
+  pub refresh_hz: u16
 }
 
 /// Host → viewer: what can be streamed and what currently is.
@@ -562,6 +566,7 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u32(v.width);
       out.u32(v.height);
       out.f32(v.scale);
+      out.u16(v.refresh_hz);
     }
     Control::Audio { enabled } => {
       out.u8(ctl::AUDIO);
@@ -658,9 +663,12 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       x: r.f32()?,
       y: r.f32()?
     }),
-    ctl::VIEWER_SIZE => {
-      Control::ViewerSize(ViewerSize { width: r.u32()?, height: r.u32()?, scale: r.f32()? })
-    }
+    ctl::VIEWER_SIZE => Control::ViewerSize(ViewerSize {
+      width: r.u32()?,
+      height: r.u32()?,
+      scale: r.f32()?,
+      refresh_hz: r.u16()?
+    }),
     ctl::AUDIO => Control::Audio { enabled: r.u8()? != 0 },
     ctl::RESET_ZOOM => Control::ResetZoom,
     ctl::CLIPBOARD => {
@@ -901,7 +909,12 @@ mod tests {
     });
     roundtrip(Message::Control {
       reliable_seq: Some(6),
-      control: Control::ViewerSize(ViewerSize { width: 3024, height: 1890, scale: 2.0 })
+      control: Control::ViewerSize(ViewerSize {
+        width: 3024,
+        height: 1890,
+        scale: 2.0,
+        refresh_hz: 120
+      })
     });
     roundtrip(Message::Ack { seq: 42 });
     roundtrip(Message::Pong { id: 1, t0: 2, t1: 3 });

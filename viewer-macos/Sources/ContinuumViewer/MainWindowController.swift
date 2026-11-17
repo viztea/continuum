@@ -13,7 +13,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
   private var homeFrame: NSRect?
   private var subscriptions = Set<AnyCancellable>()
   private var sizeReport: DispatchWorkItem?
-  private var lastReported: (UInt32, UInt32, Float)?
+  private var lastReported: (UInt32, UInt32, Float, UInt16)?
   private static let streamSizeKey = "streamContentSize"
 
   init(model: AppModel) {
@@ -128,11 +128,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
       else { return }
       let scale = Float(window.backingScaleFactor)
       let px = view.convertToBacking(view.bounds).size
-      let size = (UInt32(px.width.rounded()), UInt32(px.height.rounded()), scale)
+      // The virtual display runs at this screen's refresh rate, so frames
+      // land evenly on its refreshes.
+      let hz = UInt16(clamping: window.screen?.maximumFramesPerSecond ?? 0)
+      let size = (UInt32(px.width.rounded()), UInt32(px.height.rounded()), scale, hz)
       guard size.0 > 0, size.1 > 0, self.lastReported.map({ $0 != size }) ?? true else { return }
       self.lastReported = size
-      NSLog("continuum: viewer size %dx%d @%.0fx", size.0, size.1, scale)
-      self.model.viewerSizeChanged(width: size.0, height: size.1, scale: scale)
+      NSLog("continuum: viewer size %dx%d @%.0fx, %d Hz", size.0, size.1, scale, hz)
+      self.model.viewerSizeChanged(width: size.0, height: size.1, scale: scale, refreshHz: hz)
     }
     sizeReport = work
     DispatchQueue.main.asyncAfter(deadline: .now() + (immediately ? 0 : 0.3), execute: work)
@@ -141,6 +144,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
   func windowDidResize(_ notification: Notification) { reportViewerSize() }
   func windowDidEndLiveResize(_ notification: Notification) { reportViewerSize() }
   func windowDidChangeBackingProperties(_ notification: Notification) { reportViewerSize() }
+  func windowDidChangeScreen(_ notification: Notification) { reportViewerSize() }
 
   /// Resize the window to the remote display's aspect ratio, as large as fits.
   func fitToVideo(_ size: CGSize) {

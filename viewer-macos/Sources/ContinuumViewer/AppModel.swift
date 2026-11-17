@@ -208,9 +208,9 @@ final class AppModel: ObservableObject {
   }
 
   /// Report the stream area to the host (it sizes the virtual display).
-  func viewerSizeChanged(width: UInt32, height: UInt32, scale: Float) {
+  func viewerSizeChanged(width: UInt32, height: UInt32, scale: Float, refreshHz: UInt16) {
     guard phase == .streaming else { return }
-    client?.viewerSize(width: width, height: height, scale: scale)
+    client?.viewerSize(width: width, height: height, scale: scale, refreshHz: refreshHz)
   }
 
   func selectDisplay(index: Int) {

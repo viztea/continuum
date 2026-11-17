@@ -189,8 +189,8 @@ final class StreamClient {
   func resetZoom() { cn_reset_zoom(raw) }
   /// Video area in pixels plus backing scale (the host sizes its virtual
   /// display to it).
-  func viewerSize(width: UInt32, height: UInt32, scale: Float) {
-    cn_send_viewer_size(raw, width, height, scale)
+  func viewerSize(width: UInt32, height: UInt32, scale: Float, refreshHz: UInt16) {
+    cn_send_viewer_size(raw, width, height, scale, refreshHz)
   }
 
   // MARK: stats
