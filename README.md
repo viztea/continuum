@@ -48,7 +48,7 @@ flags: `--codec auto|hevc|h264|av1`, `--yuv444` (sharper colored text),
 `--nvenc-preset 1..7` / `--aq spatial` (measured: little gain, more encode
 time; see ARCHITECTURE.md), `--abr relaxed` (flaky Wi-Fi), `--min-qp`,
 `--keep-vrr`, `--refine-ms 0` (no sharpening of what changed once the screen
-settles).
+settles), `--lossless-ms 0` (no exact-pixel tiles for still regions).
 
 If the portal's "Remote Control Requested" dialog appears while the PC's
 monitors are off (the saved permission stopped working), accept it over SSH

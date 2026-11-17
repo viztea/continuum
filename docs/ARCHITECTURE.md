@@ -230,6 +230,34 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   `--damage-qp CHANGED,UNCHANGED` also shifts QP
   toward changed blocks on every frame; with `-4,4` it scored 1.5–3.5 dB
   *below* refinement alone, so it's off.
+- **Settling is per region.** Refinement and lossless tiles each track when
+  every 16 px cell / 64 px tile last changed, so a clock, spinner or system
+  monitor redrawing one corner doesn't hold back the rest of the screen
+  (measured: a 1% area redrawn 15×/s had stopped both for half a run).
+- **Lossless tiles** (`--lossless-ms`, default 250; 0 = off; viewers opt in
+  with `LosslessTiles`, the Mac app's "Exact pixels when the screen is
+  still"): once a 64 px tile has been still that long, the host copies the
+  frame off the GPU (one `cuMemcpy2D`, ~1–2 ms at 1440p) and sends the
+  tile's exact BGR pixels, zstd level 1, in unreliable 1200-byte chunks
+  paced at `--lossless-rate` (2×) the video bitrate, skipped for 2 s after
+  adaptive bitrate cuts. The viewer draws them over the video (Metal overlay
+  texture plus a per-tile mask) until a frame changes them.
+  - **Never stale:** a frame that changes tiles the viewer holds starts with
+    their list (frame flag `TILES`: `u16` count, then column/row bytes;
+    `0xFFFF` = all), so the viewer drops them before decoding it. Tiles carry
+    the frame whose content they match and are ignored if a later frame
+    changed them. A lost frame drops every tile (and the host invalidates
+    all on recovery or keyframes). A frame with unknown damage is compared
+    with the last copied frame on the host, so only tiles that really
+    differ are re-sent.
+  - **Cost:** a whole 2560×1440 desktop with a photo wallpaper was 2.7 MB
+    (0.6 s at 20 Mbps × 2); the 252 tiles under a scrolled 1280×720 text
+    window, 160–190 KB (40 ms). Text and UI compress much better than
+    photos.
+  - **Measured exactness:** on screen in the Mac app, the still part of the
+    desktop matched a KWin screenshot of the host pixel for pixel (311 of
+    720 tiles at one moment; the rest was a system monitor redrawing every
+    100 ms, shown as video).
 - **Frame tail** (`--idle-tail-ms`, default 150): after the last new frame,
   the host re-encodes it at the `--fps` cap for that long (tiny P-frames).
   The viewer's decode/present pipeline doesn't go cold, so the first frame
