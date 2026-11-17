@@ -339,8 +339,10 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   64 KiB, and starts full. A fixed 64 KiB had paced the rest of every big
   frame (scrolling text, refinement at 2× bitrate) at the pacing rate.
   Stats now report "send max" (encode done → last datagram); measured
-  1.5–2.3 ms at 20 Mbps, mostly per-datagram `sendto` cost, with no
-  adaptive-bitrate cuts.
+  1.5–2.3 ms at 20 Mbps, with no adaptive-bitrate cuts. Datagrams now go
+  out in `sendmmsg` batches of up to 64 (Linux) instead of a `sendto`
+  each: send max 0.16–1.96 ms after, average send ~0.1 ms either way. The
+  kernel's per-datagram work, not the syscall count, is most of it.
 - **Mouse moves aren't coalesced while streaming** (`NSEvent.
   isMouseCoalescingEnabled = false`): AppKit otherwise merges them to about
   the display refresh, ~8 ms average delay for pointer motion.

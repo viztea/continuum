@@ -780,6 +780,7 @@ impl Pacer {
   }
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn send_retrying(socket: &UdpSocket, dg: &[u8], to: SocketAddr) {
   for attempt in 0..20 {
     match socket.send_to(dg, to) {
@@ -792,6 +793,85 @@ fn send_retrying(socket: &UdpSocket, dg: &[u8], to: SocketAddr) {
         log::debug!("send_to {to}: {e}");
         return;
       }
+    }
+  }
+}
+
+/// Datagrams per `sendmmsg` call.
+const SEND_BATCH: usize = 64;
+
+/// Send `dgs` to `to`, paced, in batches: one `sendmmsg` per up to 64
+/// datagrams on Linux instead of a `sendto` each (a 100 KB frame is ~75
+/// datagrams; separate calls made sending its slowest part take 1.5–2.3 ms).
+fn send_all(socket: &UdpSocket, pacer: &mut Pacer, dgs: &[Vec<u8>], to: SocketAddr) {
+  for batch in dgs.chunks(SEND_BATCH) {
+    pacer.wait(batch.iter().map(|d| d.len() + 28).sum());
+    #[cfg(target_os = "linux")]
+    send_batch(socket, batch, to);
+    #[cfg(not(target_os = "linux"))]
+    for dg in batch {
+      send_retrying(socket, dg, to);
+    }
+  }
+}
+
+#[cfg(target_os = "linux")]
+fn send_batch(socket: &UdpSocket, batch: &[Vec<u8>], to: SocketAddr) {
+  use std::os::fd::AsRawFd;
+  // SAFETY: plain sockaddr/iovec/mmsghdr structs pointing into `batch` and
+  // `addr`, which outlive the sendmmsg calls.
+  unsafe {
+    let mut addr: libc::sockaddr_storage = std::mem::zeroed();
+    let addr_len = match to {
+      SocketAddr::V4(a) => {
+        let sin = &mut *(&mut addr as *mut _ as *mut libc::sockaddr_in);
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_port = a.port().to_be();
+        sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) };
+        std::mem::size_of::<libc::sockaddr_in>()
+      }
+      SocketAddr::V6(a) => {
+        let sin6 = &mut *(&mut addr as *mut _ as *mut libc::sockaddr_in6);
+        sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        sin6.sin6_port = a.port().to_be();
+        sin6.sin6_flowinfo = a.flowinfo();
+        sin6.sin6_addr = libc::in6_addr { s6_addr: a.ip().octets() };
+        sin6.sin6_scope_id = a.scope_id();
+        std::mem::size_of::<libc::sockaddr_in6>()
+      }
+    } as libc::socklen_t;
+    let mut iov: Vec<libc::iovec> = batch
+      .iter()
+      .map(|d| libc::iovec { iov_base: d.as_ptr() as *mut _, iov_len: d.len() })
+      .collect();
+    let mut msgs: Vec<libc::mmsghdr> = iov
+      .iter_mut()
+      .map(|v| {
+        let mut m: libc::mmsghdr = std::mem::zeroed();
+        m.msg_hdr.msg_name = &mut addr as *mut _ as *mut libc::c_void;
+        m.msg_hdr.msg_namelen = addr_len;
+        m.msg_hdr.msg_iov = v;
+        m.msg_hdr.msg_iovlen = 1;
+        m
+      })
+      .collect();
+    let fd = socket.as_raw_fd();
+    let mut sent = 0usize;
+    let mut attempt = 0u32;
+    while sent < msgs.len() {
+      let n = libc::sendmmsg(fd, msgs[sent..].as_mut_ptr(), (msgs.len() - sent) as u32, 0);
+      if n > 0 {
+        sent += n as usize;
+        continue;
+      }
+      let e = std::io::Error::last_os_error();
+      let full = e.raw_os_error() == Some(libc::ENOBUFS) || e.kind() == ErrorKind::WouldBlock;
+      if !full || attempt >= 20 {
+        log::debug!("sendmmsg {to}: {e}");
+        return;
+      }
+      std::thread::sleep(Duration::from_micros(100 << attempt.min(4)));
+      attempt += 1;
     }
   }
 }
@@ -1160,9 +1240,8 @@ fn video_loop(
             }
           });
         }
+        send_all(socket, &mut pacer, &datagrams, addr);
         for dg in datagrams.drain(..) {
-          pacer.wait(dg.len() + 28);
-          send_retrying(socket, &dg, addr);
           tile_budget -= dg.len() as f64;
           pool.push(dg);
         }
@@ -1392,11 +1471,8 @@ fn video_loop(
           log::warn!("seal: {e}");
         }
       }
-      for dg in datagrams.drain(..) {
-        pacer.wait(dg.len() + 28);
-        send_retrying(socket, &dg, addr);
-        pool.push(dg);
-      }
+      send_all(socket, &mut pacer, &datagrams, addr);
+      pool.extend(datagrams.drain(..));
       frame_bytes += p.data.len();
       shared
         .sent_bytes
@@ -1506,5 +1582,36 @@ mod pacer_tests {
     p.tokens = p.burst;
     p.wait(200_000);
     assert!(t.elapsed() < Duration::from_millis(1));
+  }
+}
+
+#[cfg(test)]
+mod send_tests {
+  use super::*;
+
+  #[test]
+  fn batched_sends_all_arrive_in_order() {
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let to = rx.local_addr().unwrap();
+    // Read while sending: an unread socket's default buffer drops a burst.
+    let reader = std::thread::spawn(move || {
+      let mut got = Vec::new();
+      let mut buf = [0u8; 2048];
+      while got.len() < 150 {
+        let Ok(n) = rx.recv(&mut buf) else { break };
+        got.push((n, buf[0]));
+      }
+      got
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dgs: Vec<Vec<u8>> = (0..150u8).map(|i| vec![i; 1200]).collect();
+    // ~1 Gbit/s: a few batches, paced
+    let mut pacer = Pacer::new(1_000_000_000);
+    send_all(&tx, &mut pacer, &dgs, to);
+    let got = reader.join().unwrap();
+    let want: Vec<(usize, u8)> = (0..150u8).map(|i| (1200, i)).collect();
+    assert_eq!(got, want);
   }
 }
