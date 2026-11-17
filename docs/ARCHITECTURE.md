@@ -141,15 +141,21 @@ drops: 0 decode errors; encode 1.25 ms (vs 0.83 ms for 4:2:0), decode
 - **Loss** comes from transport nonces. The host's nonces count up by one
   per datagram, so `1 − received / nonce span` is exact datagram loss,
   covering video, audio and control alike.
-- **Delay** is the mean capture → frame received. Its rise above the 30 s
-  minimum is queueing, in the host's pacer or in the network.
+- **Delay** is the lowest capture → frame received in the window. A
+  standing queue (a router or Wi-Fi queue) delays every frame, while one big
+  frame (a keyframe, a display switch) only delays itself. Its rise above
+  the 30 s minimum is queueing.
 
 Congestion is loss above 3% in two of the last three windows, or more than
 20 ms of queueing for two windows in a row. Then the target drops to 0.7×
-the lower of itself and 1.2× the rate actually sent (at most every 400 ms,
-never below max(2 Mbps, ceiling/10)). Cuts start from the real rate because
-NVENC's CBR sends well under target on easy content (measured: 4.5 Mbps at
-a 20 Mbps target), so cutting the target alone often changes nothing. A
+a base: 1.2× the rate actually sent, but no less than half the target and no
+more than the target (at most every 400 ms, never below max(2 Mbps,
+ceiling/10)). Cuts follow the real rate because NVENC's CBR sends well under
+target on easy content (measured: 4.5 Mbps at a 20 Mbps target), so cutting
+the target alone often changes nothing. The half-target floor stops an idle
+desktop, which sends almost nothing, from collapsing to the floor on one
+burst. Measured: the target held 20 Mbps through display switches on an
+idle desktop. A
 single lossy window is a Wi-Fi blackout (AWDL, a scan): it's ignored, and it
 doesn't feed the FEC estimate either. After each calm second the target
 climbs 3% of the ceiling, so recovery from the floor takes about 20 s.
@@ -158,10 +164,15 @@ least 20 datagrams.
 
 Measured (Wi-Fi, `testsrc2` on the virtual display, 20 Mbps ceiling):
 
-- **Host pacing capped at 3 Mbps** (a real bottleneck): a sawtooth. The
-  target probes up until real traffic reaches the cap, queueing peaks at
-  ~25 ms, and the target cuts back, about every 7 s. The viewer holds
-  62–74 fps with 0 decode errors.
+- **Host pacing capped at 3 Mbps**, with the earlier mean-delay signal: a
+  sawtooth. The target probes up until real traffic reaches the cap,
+  queueing peaks at ~25 ms, and the target cuts back, about every 7 s. The
+  viewer held 62–74 fps with 0 decode errors. `--pace-mbps` isn't a faithful
+  stand-in for a network bottleneck, though. It blocks the encode loop, so
+  the overload shows up as dropped frames rather than as delay on every
+  frame, and the minimum-delay signal doesn't react to it. A real network
+  queue delays every packet. Not yet measured on a shaped link (that needs
+  root for `tc`).
 - **No cap:** 0 changes in a minute; the target stays at 20 Mbps (9.6 Mbps
   actually encoded).
 
@@ -241,14 +252,26 @@ portal monitors: zero-copy, cursor metadata, intra refresh.
   removed 10 s after the viewer leaves, so a reconnect doesn't move windows.
 - **Input.** The pointer is placed with `org_kde_kwin_fake_input`
   (`pointer_motion_absolute` in compositor coordinates, from the output's
-  `xdg_output` geometry); keys, buttons and scrolling still go through the
-  RemoteDesktop portal.
+  `xdg_output` geometry). KWin's libei absolute device only has regions for
+  the outputs that existed when the session started. Keys, buttons and
+  scrolling go through libei (or the portal).
 - **Permission.** KWin only exposes these protocols to executables named by a
   `.desktop` file with `X-KDE-Wayland-Interfaces`.
   `continuum-host --install-desktop-file` writes one for the running binary.
+- **Windows** (default; `--no-move-windows`): once the output has its final
+  mode, the host loads a KWin script over D-Bus (`org.kde.KWin /Scripting`,
+  via `busctl`). It records each normal window's output and sends the window
+  to the virtual display. It also registers a hidden global shortcut that
+  moves those windows back. When the display is removed (10 s after the
+  viewer leaves), the host invokes that shortcut through kglobalaccel and
+  unloads the script. Measured: windows went to the virtual display on
+  connect and came back to DP-1 / DP-2 after disconnecting. A host killed
+  mid-stream leaves the script loaded; the next start unloads it, and KWin
+  itself moves windows off a vanished output.
 
-Not done yet: moving windows onto the virtual output on connect (and back),
-powering the physical monitors off while streaming, and GNOME (Mutter
+Not done: powering the physical monitors off while streaming (KWin wakes
+outputs on any input, including ours, so DPMS doesn't stick; disabling the
+outputs is possible but risky if the host dies), and GNOME (Mutter
 `RecordVirtual`) or wlroots (headless output) equivalents.
 
 ## Audio
@@ -316,7 +339,24 @@ longer produce encoded frames.
   the frame's matrix attachment (BT.709/601/2020).
 - **Presentation:** presents happen on a dedicated render thread with
   latest-wins handoff, `displaySyncEnabled = false`, and frames skipped while
-  the window is occluded.
+  the window is occluded. Settings → "Smooth presentation" (`presentSmooth`)
+  switches live to `displaySyncEnabled = true` with 2 drawables. Frames then
+  land on refresh boundaries, for steadier motion at up to one refresh of
+  latency.
+- **System shortcuts** (Settings, opt-in): a session-level `CGEvent` tap
+  (`SystemKeyTap`) runs while streaming in the focused window. It takes every
+  key event, so ⌘Tab, ⌘Space and ⌃←/→ reach the host instead of macOS, and
+  hands it to the stream view; the ⌃⌥⌘ hotkeys still act locally. It needs
+  Accessibility permission. macOS asks once per launch, and an ad-hoc-signed
+  rebuild may need the grant again.
+- **Prefer the local network** (Settings, default on): `LANPreference`.
+  - A name that resolves to both a Tailscale address (100.64.0.0/10,
+    fd7a:115c:a1e0::/48) and a LAN one is dialled on the LAN.
+  - A name that resolves only to Tailscale is matched to the Bonjour host
+    with the same pinned key fingerprint (`known_hosts`), and that host's LAN
+    address is used. Measured: `archtea:9870` → 10.0.0.60.
+  - The host doesn't advertise mDNS on VPN interfaces (tailscale*, wg*,
+    tun*, zt*).
 - **Refresh rate:** a `CADisplayLink` pins the panel to its maximum refresh
   while streaming, so ProMotion doesn't drop to a low rate between frames.
 - **Overlays:** overlay hosting views are hidden whenever they have nothing to
@@ -332,8 +372,24 @@ its own when AirDrop is used).
 
 ## Input on Wayland
 
-- Preferred: RemoteDesktop portal → libei (`reis`) — works on GNOME ≥ 45 and KDE ≥ 6.1 without root.
-- Fallback: `/dev/uinput` virtual keyboard/mouse (wlroots compositors like Sway/Hyprland; needs `input` group or a udev rule).
+- **libei (default):** right after the RemoteDesktop session starts, the
+  host calls `ConnectToEIS` and speaks EI over that socket with `reis`
+  (`linux/eis.rs`). Events go straight to the compositor, with no D-Bus
+  round trip each.
+  - A thread does the handshake, binds the seat's pointer, absolute
+    pointer, keyboard, button and scroll capabilities, and tracks devices
+    as they're resumed and paused.
+  - The input sink wraps each event in start-emulating / frame.
+  - Absolute motion goes to physical displays in global logical coordinates
+    (stream position + size); points outside the device's regions fall
+    back.
+  - The virtual display's pointer stays on KWin fake input.
+  - On KWin 6.8, KWin provides an absolute device with one region per
+    monitor, plus a relative pointer and a keyboard. Pointer motion was
+    verified end to end.
+- **Portal D-Bus calls** (`--no-libei`, or when `ConnectToEIS` isn't
+  offered): NotifyKeyboardKeycode / NotifyPointer*, one D-Bus call per
+  event.
 
 ## Trust model
 

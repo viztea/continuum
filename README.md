@@ -29,7 +29,18 @@ cargo run --release -p continuum-host -- --pair
 ```
 
 The first run shows the portal's screen-share dialog. Later runs reuse the
-restore token. `--pair` remembers new viewers, so run it once per viewer and
+restore token. To keep it running across logouts and reboots, install it as a
+systemd user service (started with the graphical session, restarted if it
+exits; it keeps the other flags you pass):
+
+```sh
+target/release/continuum-host --bitrate-mbps 20 --install-service
+```
+
+```sh
+journalctl --user -u continuum-host -f
+```
+ `--pair` remembers new viewers, so run it once per viewer and
 drop the flag afterwards. On NVIDIA it streams HEVC and recovers from loss by
 reference-frame invalidation; elsewhere H.264 with intra refresh. Useful
 flags: `--codec auto|hevc|h264|av1`, `--yuv444` (sharper colored text),
@@ -50,8 +61,10 @@ This writes `~/.local/share/applications/dev.continuum.host.desktop` with
 `X-KDE-Wayland-Interfaces` naming this binary. The viewer then opens on
 "Fit to window"; the physical monitors stay in its display picker.
 `kscreen-doctor` (libkscreen) sets the output's refresh rate and scale; without
-it the output runs at 60 Hz with KWin's chosen scale. `--no-virtual-display`
-turns the feature off.
+it the output runs at 60 Hz with KWin's chosen scale. While streaming it, the
+desktop's windows are moved onto it, and back when you disconnect
+(`--no-move-windows` to leave them). `--no-virtual-display` turns the feature
+off.
 
 ## macOS viewer
 
@@ -68,6 +81,11 @@ pointer lock (relative mouse), ⌃⌥⌘S stats overlay, ⌃⌥⌘M controls, �
 host audio, ⌃⌥⌘C clipboard sync (text and images, both ways), ⌃⌥⌘0 reset
 the host's desktop zoom (⌘ arrives as Meta, so ⌘ + scroll zooms KDE). In full
 screen the menu bar and Dock stay hidden so the top edge belongs to the stream.
+
+Settings (⌘,): smooth presentation (display-synced; a little more latency),
+sending system shortcuts like ⌘Tab to the host (needs Accessibility
+permission), preferring the local network over a VPN such as Tailscale (on
+by default), host audio and clipboard sync.
 
 ## Testing without Linux
 
