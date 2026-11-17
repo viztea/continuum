@@ -209,6 +209,27 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
 - **Fallback:** shared-memory BGRx copied once into the frame slot. It's used if
   zero-copy init or the first imports fail, or with `--no-zero-copy`.
 - **TODO (AMD/Intel):** `DRM_PRIME` → `VAAPI` mapping + `scale_vaapi` to NV12.
+- **Damage and static refinement** (`--refine-ms`, default 100; 0 = off):
+  the host asks PipeWire for KWin's damage rects (`SPA_META_VideoDamage`,
+  up to 15 per buffer or their bounding box) and keeps everything that
+  changed since the last refinement on a 16 px grid. Rects from buffers
+  that weren't encoded are carried into the next frame, and switching
+  displays counts as a full change. Once nothing has changed for 100 ms,
+  the last frame is re-encoded twice with NVENC's per-block QP map
+  (`qpMapMode` DELTA; 32 px HEVC CTBs, 16 px H.264 macroblocks) at
+  `--refine-delta` (−12) on that area, at `--refine-boost` (2×) the bitrate.
+  No refinement for 2 s after adaptive bitrate cuts, and any new change cuts
+  it short. Measured at 5 Mbps on a 2560×1440 virtual display (a text
+  window scrolled in 12 px bursts, then held still, scored against mpv's
+  own screenshot): settled text 46–49 dB → 54–56 dB PSNR, 3–4 KiB per
+  refinement. At 20 Mbps, 51–53 → 56–58 dB. Without it the tail doesn't
+  sharpen anything: CBR fills each tail frame but PSNR stays flat. Because
+  scrolled content is predicted from refined frames, text also stays
+  sharper while scrolling. The QP map works with spatial AQ and 4:4:4
+  (measured at 5 Mbps: 46–49 dB → 52–55 dB within each still period).
+  `--damage-qp CHANGED,UNCHANGED` also shifts QP
+  toward changed blocks on every frame; with `-4,4` it scored 1.5–3.5 dB
+  *below* refinement alone, so it's off.
 - **Frame tail** (`--idle-tail-ms`, default 150): after the last new frame,
   the host re-encodes it at the `--fps` cap for that long (tiny P-frames).
   The viewer's decode/present pipeline doesn't go cold, so the first frame
