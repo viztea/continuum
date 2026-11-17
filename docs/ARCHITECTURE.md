@@ -176,8 +176,20 @@ Measured (Wi-Fi, `testsrc2` on the virtual display, 20 Mbps ceiling):
 - **No cap:** 0 changes in a minute; the target stays at 20 Mbps (9.6 Mbps
   actually encoded).
 
+**Sensitivity** (`--abr sensitive|relaxed|off`):
+
+| Mode | Congestion when | Cut |
+|---|---|---|
+| Sensitive (default) | loss over 3% in 2 of the last 3 windows, or more than 20 ms of queueing for 2 windows | ×0.7 |
+| Relaxed (flaky Wi-Fi) | loss over 8% in 3 of the last 4 windows, or more than 40 ms of queueing for 3 windows | ×0.85 |
+| Off | fixed bitrate | — |
+
 Direct NVENC applies the target with `nvEncReconfigureEncoder` (no IDR, VBV
-resized to match). FFmpeg encoders keep the fixed bitrate. FEC parity is
+resized to match). A **QP floor** (`--min-qp`, default 5 as in Parsec's
+"lowest latency"; 0 = none) caps how big frames can get, which smooths
+bursts. It lives in the stored config, so reconfiguring keeps it. Measured
+with spatial AQ + 4:4:4 + invalidation under 30 ms/s of drops: 144 fps,
+0 keyframes, average QP 17. FFmpeg encoders keep the fixed bitrate. FEC parity is
 10% + 1.5× the smoothed loss, capped at 40% (or `--fec`, if higher). The
 host logs every change. The viewer shows the target in the HUD and the stats
 overlay (`TargetBitrate`, sent on change and every 2 s).
@@ -197,6 +209,23 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
 - **Fallback:** shared-memory BGRx copied once into the frame slot. It's used if
   zero-copy init or the first imports fail, or with `--no-zero-copy`.
 - **TODO (AMD/Intel):** `DRM_PRIME` → `VAAPI` mapping + `scale_vaapi` to NV12.
+- **Frame tail** (`--idle-tail-ms`, default 150): after the last new frame,
+  the host re-encodes it at the `--fps` cap for that long (tiny P-frames).
+  The viewer's decode/present pipeline doesn't go cold, so the first frame
+  after a pause isn't slow. First-frame-after-idle latency isn't measured
+  yet.
+- **VRR** (default; `--keep-vrr` to leave it): while a physical monitor is
+  streamed, its variable refresh is set to "never" through KScreen
+  (`output.<name>.vrrpolicy.never`), then restored on switching away,
+  disconnect or exit. Under VRR the output's refresh, and so the capture
+  cadence, follows whatever is drawing. Outputs are matched by logical size
+  plus nearest position: the portal reports positions as of session start,
+  and the layout can move. libei absolute motion takes its origin from the
+  EIS device regions for the same reason. Measured: DP-1 Automatic → never
+  while streamed → Automatic after.
+- **Clean exit:** SIGTERM/SIGINT are handled on one thread. It restores VRR
+  and windows moved to the virtual display, then calls `_exit`, avoiding
+  CUDA/PipeWire atexit handlers that hung `systemctl stop` for 10 s.
 - Encoding is capped at `--fps` even when the compositor delivers at display
   refresh. The newest frame of a burst is always encoded once its slot comes due.
 - Encoder settings: no B-frames, `low_delay`/`ull` tuning, infinite GOP with
@@ -207,6 +236,31 @@ capture → received 65 ms → ~22 ms after switching to zero-copy, with GPU
 import ~2.5 ms.
 
 ## Direct NVENC and progressive frames
+
+**Preset and AQ** (`--nvenc-preset 1..7`, `--aq off|spatial|temporal`;
+defaults P1, off). Measured on the RTX 3060, HEVC, ultra-low-latency
+tuning:
+
+- **Encode time at 2560×1440 (live):**
+
+  | Setting | Encode time |
+  |---|---|
+  | P1 | ~2.5 ms |
+  | P1 + spatial AQ | 3.1 ms |
+  | P3 | 3.5 ms |
+  | P4 | 5.4 ms |
+  | P4 + AQ | 6.4 ms |
+
+- **Quality** (offline with FFmpeg's hevc_nvenc, same engine, CBR 6 Mbps,
+  no B-frames, PSNR / SSIM against the source):
+
+  | Source | P1 | P3 | P4 | Spatial AQ |
+  |---|---|---|---|---|
+  | `testsrc2` | 30.74 / 0.9724 | 30.72 / 0.9726 | 30.73 / 0.9731 | +0.003 SSIM |
+  | Scrolling text | 29.26 / 0.9908 | same | same | same |
+
+So the slower presets buy nothing measurable with this tuning, and AQ is a
+small gain on motion only. Both stay opt-in.
 
 On Linux with zero-copy GPU frames, the host drives NVENC directly
 (`linux/nvenc.rs`; bindings generated at build time from the vendored
@@ -337,6 +391,18 @@ longer produce encoded frames.
 - **Decode:** VideoToolbox outputs NV12 in the stream's own range (420v/420f),
   with no conversion pass. The Metal fragment shader converts YUV→RGB using
   the frame's matrix attachment (BT.709/601/2020).
+- **Colour:** the layer is tagged sRGB. Desktop pixels are sRGB-encoded, and
+  the shader's matrix only undoes the encoder's RGB→YUV. Measured with an
+  sRGB grey ramp (16…240) on the host, captured from the viewer window and
+  converted to sRGB:
+  - Tagged BT.709 (before): 4 37 70 104 138 172 205 239, up to 12 levels
+    dark in the shadows.
+  - Tagged sRGB: 16 48 80 112 144 176 208 240, exact.
+- **Scaling:** frames up to 16 px (or 2%) smaller than the drawable are drawn
+  1:1, centred on whole pixels, instead of being stretched. The virtual
+  display rounds its width down to a multiple of 8 for KScreen, and
+  stretching those few pixels resampled every edge. At 1:1 the bilinear
+  sampler hits texel centres, so it's an exact copy.
 - **Presentation:** presents happen on a dedicated render thread with
   latest-wins handoff, `displaySyncEnabled = false`, and frames skipped while
   the window is occluded. Settings → "Smooth presentation" (`presentSmooth`)
@@ -357,6 +423,14 @@ longer produce encoded frames.
     address is used. Measured: `archtea:9870` → 10.0.0.60.
   - The host doesn't advertise mDNS on VPN interfaces (tailscale*, wg*,
     tun*, zt*).
+- **Full screen** (⌃⌥⌘F, HUD, Stream menu): edge to edge by default.
+  - Borderless (`StreamWindow` overrides `canBecomeKey`), framed to the
+    whole `screen.frame` including the notch strip, at `.mainMenu + 1` with
+    the menu bar and Dock hidden.
+  - It drops to normal level while another app is active.
+  - The notch covers ~310 pt in the middle of the remote's top strip.
+  - Settings → "Use macOS full screen" picks native full screen instead (own
+    Space, swipeable, but below the notch with a black band).
 - **Refresh rate:** a `CADisplayLink` pins the panel to its maximum refresh
   while streaming, so ProMotion doesn't drop to a low rate between frames.
 - **Overlays:** overlay hosting views are hidden whenever they have nothing to

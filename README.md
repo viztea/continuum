@@ -44,7 +44,18 @@ journalctl --user -u continuum-host -f
 drop the flag afterwards. On NVIDIA it streams HEVC and recovers from loss by
 reference-frame invalidation; elsewhere H.264 with intra refresh. Useful
 flags: `--codec auto|hevc|h264|av1`, `--yuv444` (sharper colored text),
-`--encoder hevc_vaapi`, `--bitrate-mbps 60`, `--fps 120`, `--fec 0.15`.
+`--encoder hevc_vaapi`, `--bitrate-mbps 60`, `--fps 120`, `--fec 0.15`,
+`--nvenc-preset 1..7` / `--aq spatial` (measured: little gain, more encode
+time; see ARCHITECTURE.md), `--abr relaxed` (flaky Wi-Fi), `--min-qp`,
+`--keep-vrr`.
+
+If the portal's "Remote Control Requested" dialog appears while the PC's
+monitors are off (the saved permission stopped working), accept it over SSH
+by pressing Enter on the host:
+
+```sh
+WAYLAND_DISPLAY=wayland-1 target/release/continuum-host --press-enter
+```
 
 ### Virtual display (KDE Plasma)
 
@@ -81,6 +92,8 @@ pointer lock (relative mouse), ⌃⌥⌘S stats overlay, ⌃⌥⌘M controls, �
 host audio, ⌃⌥⌘C clipboard sync (text and images, both ways), ⌃⌥⌘0 reset
 the host's desktop zoom (⌘ arrives as Meta, so ⌘ + scroll zooms KDE). In full
 screen the menu bar and Dock stay hidden so the top edge belongs to the stream.
+Full screen is edge to edge by default, covering the notch strip on notched
+MacBooks; Settings can switch to macOS full screen (its own Space).
 
 Settings (⌘,): smooth presentation (display-synced; a little more latency),
 sending system shortcuts like ⌘Tab to the host (needs Accessibility
