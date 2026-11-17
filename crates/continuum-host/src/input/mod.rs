@@ -9,6 +9,14 @@ use continuum_core::input::{InputEvent, MouseButton};
 
 pub trait InputSink: Send {
   fn handle(&mut self, ev: InputEvent);
+  /// Undo the compositor's desktop zoom (see `Control::ResetZoom`).
+  fn reset_zoom(&mut self) {}
+}
+
+/// What the input thread executes.
+pub enum SinkCmd {
+  Input(InputEvent),
+  ResetZoom
 }
 
 /// Sink for sources that can't inject (test pattern): just logs.

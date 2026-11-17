@@ -33,15 +33,39 @@ restore token. `--pair` remembers new viewers, so run it once per viewer and
 drop the flag afterwards. Useful flags: `--codec hevc|h264|av1`,
 `--encoder hevc_vaapi`, `--bitrate-mbps 60`, `--fps 120`, `--fec 0.15`.
 
+### Virtual display (KDE Plasma)
+
+On KDE the host can stream a virtual output that matches the viewer's window
+size exactly and keeps working while the physical monitors are asleep or off.
+KWin only lets listed programs create one, so install the grant once per
+build location, then restart the host:
+
+```sh
+target/release/continuum-host --install-desktop-file
+```
+
+This writes `~/.local/share/applications/dev.continuum.host.desktop` with
+`X-KDE-Wayland-Interfaces` naming this binary. The viewer then opens on
+"Fit to window"; the physical monitors stay in its display picker.
+`kscreen-doctor` (libkscreen) sets the output's refresh rate and scale; without
+it the output runs at 60 Hz with KWin's chosen scale. `--no-virtual-display`
+turns the feature off.
+
 ## macOS viewer
+
+Building needs libopus (`brew install opus`; the host needs `libopus` too).
 
 ```sh
 viewer-macos/build.sh
 open viewer-macos/Continuum.app --args 192.168.1.20:9870
 ```
 
-Without an argument the app asks for an address. Hotkeys: ⌃⌥⌘Q quit, ⌃⌥⌘F full
-screen, ⌃⌥⌘L pointer lock (relative mouse), ⌃⌥⌘S stats overlay.
+Without an argument the app asks for an address. Hotkeys (also in the Stream
+menu): ⌃⌥⌘Q quit, ⌃⌥⌘D disconnect, ⌃⌥⌘1–9 display, ⌃⌥⌘F full screen, ⌃⌥⌘L
+pointer lock (relative mouse), ⌃⌥⌘S stats overlay, ⌃⌥⌘M controls, ⌃⌥⌘A mute
+host audio, ⌃⌥⌘0 reset
+the host's desktop zoom (⌘ arrives as Meta, so ⌘ + scroll zooms KDE). In full
+screen the menu bar and Dock stay hidden so the top edge belongs to the stream.
 
 ## Testing without Linux
 

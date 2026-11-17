@@ -57,6 +57,7 @@ typedef struct {
   uint32_t width;
   uint32_t height;
   const char *name; // UTF-8; valid only during the callback
+  bool is_virtual;  // follows the viewer's size (cn_send_viewer_size)
 } CnDisplay;
 
 typedef struct {
@@ -95,6 +96,11 @@ typedef struct {
   uint32_t frames_skipped;
   uint64_t network_latency_us; // host capture → frame fully received
   uint64_t assembly_us;        // first shard → frame complete
+  float audio_buffered_ms;     // host audio jitter buffer level (0: no audio)
+  float audio_target_ms;       // its current target
+  uint32_t audio_concealed;    // lost audio packets concealed (total)
+  uint32_t audio_recovered;    // lost audio packets restored from redundancy
+  uint32_t audio_underruns;    // output ran dry (total)
 } CnStats;
 
 // `addr` is "host:port". `config_dir` may be NULL (default: ~/Library/Application
@@ -112,6 +118,16 @@ void cn_release_all(const CnClient *client);
 void cn_request_keyframe(const CnClient *client);
 // Switch the streamed display (id from on_displays).
 void cn_select_display(const CnClient *client, uint32_t id);
+// Host audio, 48 kHz: fill `frames` samples into planar left/right buffers
+// (silence when none). Callable from the audio render thread.
+void cn_audio_read(const CnClient *client, float *left, float *right, size_t frames);
+// Mute (host stops capturing/sending) or unmute host audio.
+void cn_set_audio_enabled(const CnClient *client, bool enabled);
+// Reset the host desktop's zoom (KWin Zoom effect).
+void cn_reset_zoom(const CnClient *client);
+// The viewer's video area in pixels plus backing scale; the host sizes its
+// virtual display to it. Send on connect and (debounced) on every change.
+void cn_send_viewer_size(const CnClient *client, uint32_t width, uint32_t height, float scale);
 void cn_report_decode_time(const CnClient *client, uint64_t micros);
 void cn_get_stats(const CnClient *client, CnStats *out);
 uint64_t cn_now_us(void);

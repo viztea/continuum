@@ -10,3 +10,10 @@ snow.workspace = true
 reed-solomon-simd.workspace = true
 log.workspace = true
 socket2 = "0.6"
+
+[features]
+# libopus bindings + the audio receiver (host encodes, viewer decodes).
+opus = []
+
+[build-dependencies]
+pkg-config = "0.3"

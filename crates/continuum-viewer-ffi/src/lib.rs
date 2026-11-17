@@ -46,7 +46,10 @@ pub struct CnDisplay {
   pub width: u32,
   pub height: u32,
   /// UTF-8, NUL-terminated; valid only during the callback.
-  pub name: *const c_char
+  pub name: *const c_char,
+  /// Host virtual display that follows the viewer's size (see
+  /// `cn_send_viewer_size`).
+  pub is_virtual: bool
 }
 
 #[repr(C)]
@@ -85,7 +88,14 @@ pub struct CnStats {
   pub frames_recovered: u32,
   pub frames_skipped: u32,
   pub network_latency_us: u64,
-  pub assembly_us: u64
+  pub assembly_us: u64,
+  /// Host audio jitter buffer: current level and target (ms; 0 = no audio).
+  pub audio_buffered_ms: f32,
+  pub audio_target_ms: f32,
+  /// Lost audio packets concealed, and restored from redundancy (totals).
+  pub audio_concealed: u32,
+  pub audio_recovered: u32,
+  pub audio_underruns: u32
 }
 
 struct FfiHandler {
@@ -137,7 +147,8 @@ impl Handler for FfiHandler {
         y: d.y,
         width: d.width,
         height: d.height,
-        name: n.as_ptr()
+        name: n.as_ptr(),
+        is_virtual: d.is_virtual
       })
       .collect();
     cb(self.cbs.ctx, items.as_ptr(), items.len(), list.active);
@@ -306,6 +317,55 @@ pub extern "C" fn cn_select_display(client: *const CnClient, id: u32) {
   with(client, |c| c.select_display(id));
 }
 
+/// The viewer's video area in pixels and its backing scale. Send on connect
+/// and (debounced) whenever it changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_send_viewer_size(
+  client: *const CnClient, width: u32, height: u32, scale: f32
+) {
+  with(client, |c| c.viewer_size(width, height, scale));
+}
+
+/// Pull `frames` samples of host audio (48 kHz) into two planar buffers.
+/// Safe to call from the audio render thread; silence when there's none.
+///
+/// # Safety
+/// `left` and `right` must each point to `frames` writable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cn_audio_read(
+  client: *const CnClient, left: *mut f32, right: *mut f32, frames: usize
+) {
+  if left.is_null() || right.is_null() {
+    return;
+  }
+  // SAFETY: caller guarantees `frames` floats at each pointer.
+  let (l, r) = unsafe {
+    (
+      std::slice::from_raw_parts_mut(left, frames),
+      std::slice::from_raw_parts_mut(right, frames)
+    )
+  };
+  if client.is_null() {
+    l.fill(0.0);
+    r.fill(0.0);
+    return;
+  }
+  with(client, |c| c.read_audio(l, r));
+}
+
+/// Mute/unmute host audio (muted: the host stops capturing and sending).
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_set_audio_enabled(client: *const CnClient, enabled: bool) {
+  with(client, |c| c.set_audio_enabled(enabled));
+}
+
+/// Reset the host desktop's zoom (KWin's Zoom effect, which ⌘ + scroll
+/// triggers since ⌘ arrives as Meta).
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_reset_zoom(client: *const CnClient) {
+  with(client, |c| c.reset_zoom());
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cn_request_keyframe(client: *const CnClient) {
   with(client, |c| c.request_keyframe());
@@ -333,7 +393,19 @@ pub unsafe extern "C" fn cn_get_stats(client: *const CnClient, out: *mut CnStats
       frames_recovered: s.frames_recovered,
       frames_skipped: s.frames_skipped,
       network_latency_us: s.network_latency_us,
-      assembly_us: s.assembly_us
+      assembly_us: s.assembly_us,
+      audio_buffered_ms: 0.0,
+      audio_target_ms: 0.0,
+      audio_concealed: 0,
+      audio_recovered: 0,
+      audio_underruns: 0
+    };
+    if let Some(a) = c.audio_stats() {
+      out.audio_buffered_ms = a.buffered_ms;
+      out.audio_target_ms = a.target_ms;
+      out.audio_concealed = a.concealed as u32;
+      out.audio_recovered = a.recovered as u32;
+      out.audio_underruns = a.underruns as u32;
     }
   });
 }

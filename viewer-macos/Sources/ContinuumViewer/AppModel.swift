@@ -8,8 +8,10 @@ struct RemoteDisplay: Identifiable, Equatable {
   let y: Int32
   let width: UInt32
   let height: UInt32
+  /// Host display that follows this window's size ("Fit to window").
+  let isVirtual: Bool
 
-  var sizeLabel: String { "\(width)×\(height)" }
+  var sizeLabel: String { width == 0 ? "window" : "\(width)×\(height)" }
 }
 
 struct RecentHost: Codable, Hashable, Identifiable {
@@ -41,6 +43,8 @@ final class AppModel: ObservableObject {
   @Published var showHint = false
   /// Display picker popover is open: keep the HUD (its anchor) up.
   @Published var displayPickerOpen = false
+  /// Host audio muted (remembered across sessions).
+  @Published private(set) var audioMuted = UserDefaults.standard.bool(forKey: "audioMuted")
   private let pinHUD = ProcessInfo.processInfo.environment["CONTINUUM_DEBUG_HUD"] != nil
 
   let discovery = Discovery()
@@ -86,9 +90,7 @@ final class AppModel: ObservableObject {
       guard let self, self.generation == gen else { return }
       self.displays = list
       self.activeDisplay = active
-      if let d = self.activeDisplayInfo {
-        self.window?.fitToVideo(CGSize(width: Int(d.width), height: Int(d.height)))
-      }
+      self.layoutForActiveDisplay(fit: !list.contains(where: \.isVirtual))
     }
     client.onCursorShape = { [weak self] image, hot in
       NSLog("continuum: host cursor %dx%d hotspot %.0f,%.0f", image.width, image.height, hot.x, hot.y)
@@ -133,6 +135,8 @@ final class AppModel: ObservableObject {
       showHint = true
       DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.showHint = false }
       startStats()
+      window?.reportViewerSize(immediately: true)
+      client?.setAudio(enabled: !audioMuted)
       // Debugging aid: keep the HUD (and stats) up without hovering.
       if pinHUD {
         showStats = true
@@ -171,9 +175,26 @@ final class AppModel: ObservableObject {
     guard id != activeDisplay, displays.contains(where: { $0.id == id }) else { return }
     activeDisplay = id  // optimistic; the host confirms with a new list
     client?.selectDisplay(id)
-    if let d = activeDisplayInfo {
+    layoutForActiveDisplay(fit: true)
+  }
+
+  /// A virtual display follows the window, so the window is freely
+  /// resizable; a physical one gets the window fitted to its aspect (only
+  /// when `fit`: list updates while a virtual display is coming up mustn't
+  /// snap the window to a monitor first).
+  private func layoutForActiveDisplay(fit: Bool) {
+    guard let d = activeDisplayInfo else { return }
+    if d.isVirtual {
+      window?.followWindowSize()
+    } else if fit, d.width > 0 {
       window?.fitToVideo(CGSize(width: Int(d.width), height: Int(d.height)))
     }
+  }
+
+  /// Report the stream area to the host (it sizes the virtual display).
+  func viewerSizeChanged(width: UInt32, height: UInt32, scale: Float) {
+    guard phase == .streaming else { return }
+    client?.viewerSize(width: width, height: height, scale: scale)
   }
 
   func selectDisplay(index: Int) {
@@ -213,6 +234,20 @@ final class AppModel: ObservableObject {
 
   func pointerLockChanged(_ locked: Bool) {
     pointerLocked = locked
+  }
+
+  func toggleAudio() {
+    audioMuted.toggle()
+    UserDefaults.standard.set(audioMuted, forKey: "audioMuted")
+    if phase == .streaming {
+      client?.setAudio(enabled: !audioMuted)
+    }
+  }
+
+  /// Undo an accidental desktop zoom on the host (⌘ + scroll arrives as
+  /// Meta + scroll, which zooms KDE).
+  func resetHostZoom() {
+    client?.resetZoom()
   }
 
   func toggleFullScreen() {

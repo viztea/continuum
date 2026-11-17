@@ -17,15 +17,18 @@ use continuum_core::fec::{FecConfig, Fragmenter};
 use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
-  CURSOR_CHUNK, Control, CursorShapeChunk, CursorState, DisplayInfo, DisplayList, StreamConfig,
+  AudioPacket, CURSOR_CHUNK, Control, CursorShapeChunk, CursorState, DisplayList, StreamConfig,
   frame_flags, kind, shard_bytes_for
 };
 use continuum_core::{net, now_us};
 
+use crate::capture::audio::EncodedAudio;
 use crate::capture::cursor::{CursorFeed, CursorPos};
-use crate::capture::{Frame, FrameSlot, Source};
+use crate::capture::{
+  DisplayRegistry, Frame, FrameSlot, Source, VIRTUAL_DISPLAY_ID, VirtualDisplay
+};
 use crate::encode::{EncodedPart, EncoderConfig, VideoEncoder, open_encoder};
-use crate::input::InputSink;
+use crate::input::{InputSink, SinkCmd};
 use crate::trust::TrustStore;
 
 pub struct ServerConfig {
@@ -44,7 +47,13 @@ struct Peer {
   /// Cursor shape serial this viewer has been sent (0 = none yet).
   cursor_shape_sent: u32,
   cursor_pos_sent: Option<CursorPos>,
-  cursor_pos_us: u64
+  cursor_pos_us: u64,
+  /// (registry generation, active display) of the last list sent.
+  displays_sent: Option<(u64, u32)>,
+  /// The viewer has reported its size at least once.
+  sized: bool,
+  /// The viewer wants host audio (not muted).
+  audio_enabled: bool
 }
 
 impl Peer {
@@ -54,7 +63,10 @@ impl Peer {
       session,
       cursor_shape_sent: 0,
       cursor_pos_sent: None,
-      cursor_pos_us: 0
+      cursor_pos_us: 0,
+      displays_sent: None,
+      sized: false,
+      audio_enabled: true
     }
   }
 
@@ -122,7 +134,7 @@ impl Shared {
 
 pub fn run(
   cfg: ServerConfig, enc_cfg: EncoderConfig, identity: Arc<Identity>, trust: TrustStore,
-  source: Source, mut sink: Box<dyn InputSink>
+  mut source: Source, mut sink: Box<dyn InputSink>
 ) -> Result<()> {
   let socket = Arc::new(net::bind_udp(cfg.bind, SOCKET_BUFFER).context("binding UDP socket")?);
   log::info!(
@@ -132,14 +144,26 @@ pub fn run(
   );
   let shared = Arc::new(Shared::default());
 
-  let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
+  let (input_tx, input_rx) = mpsc::channel::<SinkCmd>();
   std::thread::Builder::new()
     .name("input".into())
     .spawn(move || {
-      for ev in input_rx {
-        sink.handle(ev);
+      for cmd in input_rx {
+        match cmd {
+          SinkCmd::Input(ev) => sink.handle(ev),
+          SinkCmd::ResetZoom => sink.reset_zoom()
+        }
       }
     })?;
+
+  let audio_active = source.audio.as_ref().map(|a| a.active.clone());
+  if let Some(audio) = source.audio.take() {
+    let socket = socket.clone();
+    let shared = shared.clone();
+    std::thread::Builder::new()
+      .name("audio-send".into())
+      .spawn(move || audio_loop(&socket, &shared, audio.frames))?;
+  }
 
   {
     let socket = socket.clone();
@@ -147,7 +171,9 @@ pub fn run(
     let displays = Displays {
       list: source.displays.clone(),
       slot: source.slot.clone(),
-      cursor: source.cursor.clone()
+      cursor: source.cursor.clone(),
+      virt: source.virtual_display.clone(),
+      audio_active
     };
     std::thread::Builder::new()
       .name("net".into())
@@ -167,23 +193,41 @@ fn send(socket: &UdpSocket, dg: &[u8], to: SocketAddr) {
 
 /// What the viewer can pick from, and the switch that picks it.
 struct Displays {
-  list: Vec<DisplayInfo>,
+  list: DisplayRegistry,
   slot: FrameSlot,
-  cursor: Option<CursorFeed>
+  cursor: Option<CursorFeed>,
+  virt: Option<Arc<dyn VirtualDisplay>>,
+  /// Host audio capture switch: on while a viewer wants audio.
+  audio_active: Option<Arc<AtomicBool>>
 }
 
 impl Displays {
-  fn control(&self) -> Control {
-    Control::DisplayList(DisplayList {
-      active: self.slot.active(),
-      displays: self.list.clone()
-    })
+  /// Send the display list if it (or the active display) changed since the
+  /// viewer last saw it.
+  fn sync(&self, peer: &mut Peer, now: u64, out: &mut Vec<Vec<u8>>) {
+    let (displays, generation) = self.list.snapshot();
+    let active = self.slot.active();
+    if peer.displays_sent == Some((generation, active)) {
+      return;
+    }
+    let mut dg = Vec::new();
+    let c = Control::DisplayList(DisplayList { active, displays });
+    if peer.session.send_control(c, true, now, &mut dg).is_ok() {
+      out.push(dg);
+      peer.displays_sent = Some((generation, active));
+    }
+  }
+
+  fn viewer_left(&self) {
+    if let Some(v) = &self.virt {
+      v.viewer_left();
+    }
   }
 }
 
 fn net_loop(
   socket: &UdpSocket, shared: &Shared, identity: &Identity, mut trust: TrustStore,
-  input: &mpsc::Sender<InputEvent>, displays: &Displays
+  input: &mpsc::Sender<SinkCmd>, displays: &Displays
 ) {
   socket.set_read_timeout(Some(Duration::from_millis(5))).ok();
   let mut pending: HashMap<SocketAddr, Responder> = HashMap::new();
@@ -240,12 +284,6 @@ fn net_loop(
             {
               send(socket, &dg, from);
             }
-            if session
-              .send_control(displays.control(), true, now, &mut dg)
-              .is_ok()
-            {
-              send(socket, &dg, from);
-            }
             let old = shared
               .peer
               .lock()
@@ -253,8 +291,9 @@ fn net_loop(
               .replace(Peer::new(from, session));
             if let Some(old) = old {
               log::info!("viewer {} replaced by {from}", old.addr);
+              displays.viewer_left();
             }
-            let _ = input.send(InputEvent::ReleaseAll);
+            let _ = input.send(SinkCmd::Input(InputEvent::ReleaseAll));
             shared.keyframe.store(true, Ordering::Relaxed);
             log::info!("viewer {} connected from {from}", fingerprint(&key));
           }
@@ -282,14 +321,22 @@ fn net_loop(
                 shared.keyframe.store(true, Ordering::Relaxed);
               }
               Some(Incoming::Control(Control::Input(ev))) => {
-                let _ = input.send(ev);
+                let _ = input.send(SinkCmd::Input(ev));
+              }
+              Some(Incoming::Control(Control::Audio { enabled })) => {
+                log::info!("viewer {} audio", if enabled { "enabled" } else { "muted" });
+                peer.audio_enabled = enabled;
+              }
+              Some(Incoming::Control(Control::ResetZoom)) => {
+                log::info!("viewer asked to reset the desktop zoom");
+                let _ = input.send(SinkCmd::ResetZoom);
               }
               Some(Incoming::Control(Control::Feedback(f))) => {
                 log::debug!("feedback {f:?} rtt {:?}us", peer.session.clock.rtt_us());
               }
               Some(Incoming::Control(Control::Disconnect)) => disconnect = true,
               Some(Incoming::Control(Control::SelectDisplay { id })) => {
-                if let Some(d) = displays.list.iter().find(|d| d.id == id) {
+                if let Some(d) = displays.list.get(id) {
                   log::info!(
                     "viewer selected display {id} ({}, {}x{})",
                     d.name,
@@ -302,13 +349,26 @@ fn net_loop(
                   log::warn!("viewer selected unknown display {id}");
                 }
                 // Confirm (or correct) the viewer's idea of the active display.
-                let mut dg = Vec::new();
-                if peer
-                  .session
-                  .send_control(displays.control(), true, now, &mut dg)
-                  .is_ok()
-                {
-                  out.push(dg);
+                peer.displays_sent = None;
+              }
+              Some(Incoming::Control(Control::ViewerSize(size))) => {
+                let first = !peer.sized;
+                peer.sized = true;
+                log::info!(
+                  "viewer size {}x{} at scale {}{}",
+                  size.width,
+                  size.height,
+                  size.scale,
+                  if first { " (new connection)" } else { "" }
+                );
+                if let Some(v) = &displays.virt {
+                  // Reconnecting within the grace period: the virtual
+                  // display still exists, so switch to it right away.
+                  if first && displays.list.get(VIRTUAL_DISPLAY_ID).is_some() {
+                    displays.slot.select(VIRTUAL_DISPLAY_ID);
+                    shared.keyframe.store(true, Ordering::Relaxed);
+                  }
+                  v.viewer_size(size, first);
                 }
               }
               _ => {}
@@ -319,7 +379,8 @@ fn net_loop(
             if disconnect {
               log::info!("viewer {from} disconnected");
               *guard = None;
-              let _ = input.send(InputEvent::ReleaseAll);
+              let _ = input.send(SinkCmd::Input(InputEvent::ReleaseAll));
+              displays.viewer_left();
             }
           }
           _ => {}
@@ -331,11 +392,18 @@ fn net_loop(
 
     // Timers: retransmits, pings, liveness.
     let mut guard = shared.peer.lock().unwrap();
+    if let Some(a) = &displays.audio_active {
+      a.store(
+        guard.as_ref().is_some_and(|p| p.audio_enabled),
+        Ordering::Relaxed
+      );
+    }
     if let Some(peer) = guard.as_mut() {
       out.clear();
       if let Err(e) = peer.session.poll(now, &mut out) {
         log::warn!("session poll: {e}");
       }
+      displays.sync(peer, now, &mut out);
       if let Some(feed) = &displays.cursor {
         peer.sync_cursor(feed, now, &mut out);
       }
@@ -345,9 +413,42 @@ fn net_loop(
       if peer.session.idle_us(now) > PEER_TIMEOUT_US {
         log::info!("viewer {} timed out", peer.addr);
         *guard = None;
-        let _ = input.send(InputEvent::ReleaseAll);
+        let _ = input.send(SinkCmd::Input(InputEvent::ReleaseAll));
+        displays.viewer_left();
       }
     }
+  }
+}
+
+// ---------------------------------------------------------------- audio thread
+
+/// Seal and send each Opus frame with the previous one attached, so a
+/// single lost packet is recovered from the next. Never waits on video.
+fn audio_loop(socket: &UdpSocket, shared: &Shared, frames: mpsc::Receiver<EncodedAudio>) {
+  let mut seq: u32 = 0;
+  let mut prev: Vec<u8> = Vec::new();
+  let mut dg = Vec::with_capacity(512);
+  for f in frames {
+    let mut guard = shared.peer.lock().unwrap();
+    let Some(peer) = guard.as_mut().filter(|p| p.audio_enabled) else {
+      prev.clear();
+      continue;
+    };
+    seq = seq.wrapping_add(1);
+    let packet = AudioPacket {
+      seq,
+      capture_us: f.capture_us,
+      data: &f.data,
+      prev: &prev
+    };
+    dg.clear();
+    let sealed = peer.session.seal_audio(&packet, &mut dg).is_ok();
+    let addr = peer.addr;
+    drop(guard);
+    if sealed {
+      send(socket, &dg, addr);
+    }
+    prev = f.data;
   }
 }
 

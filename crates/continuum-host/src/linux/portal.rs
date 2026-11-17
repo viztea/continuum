@@ -8,9 +8,11 @@
 //! falls back to shared memory copied into the frame slot. TODO: zero-copy
 //! for AMD/Intel via DRM_PRIME → VAAPI.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::os::fd::{OwnedFd, RawFd};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::remote_desktop::{
@@ -34,10 +36,35 @@ use pw::spa::pod::{ChoiceValue, Pod, Property, PropertyFlags, Value};
 use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle};
 
 use crate::capture::cursor::{CursorFeed, CursorPos, to_bgra};
-use crate::capture::{Frame, FrameSlot, PixelLayout, Source};
+use crate::capture::{
+  DisplayRegistry, Frame, FrameSlot, PixelLayout, Source, VIRTUAL_DISPLAY_ID, VirtualDisplay
+};
 use crate::input::keymap::{button_to_evdev, hid_to_evdev};
 use crate::input::{Held, InputSink, WheelAccumulator};
 use crate::linux::gpu::{DmaBuf, NvImporter};
+use crate::linux::kwin::KwinVirtual;
+
+/// Capture streams added/removed at runtime (the virtual display), sent to
+/// the PipeWire thread.
+pub enum PwCmd {
+  /// Capture `node` (on the regular PipeWire daemon) as `display`,
+  /// replacing any stream it had. With `size`, only that size is accepted:
+  /// a resizable compositor output (KWin's virtual one) follows the
+  /// negotiated stream size.
+  Add {
+    display: u32,
+    node: u32,
+    size: Option<(u32, u32)>
+  },
+  /// Renegotiate `display`'s stream at a new size.
+  Resize {
+    display: u32,
+    size: (u32, u32)
+  },
+  Remove {
+    display: u32
+  }
+}
 
 struct PortalStream {
   node_id: u32,
@@ -148,7 +175,10 @@ async fn open_portal(restore_token: Option<String>) -> Result<(Portal, Option<St
   ))
 }
 
-pub fn start(fps: u32, zero_copy: bool) -> Result<(Source, Box<dyn InputSink>)> {
+/// `audio_bitrate`: capture the default output as Opus at this rate.
+pub fn start(
+  fps: u32, zero_copy: bool, virtual_display: bool, audio_bitrate: Option<i32>
+) -> Result<(Source, Box<dyn InputSink>)> {
   let rt = tokio::runtime::Builder::new_current_thread()
     .enable_all()
     .build()?;
@@ -175,26 +205,35 @@ pub fn start(fps: u32, zero_copy: bool) -> Result<(Source, Box<dyn InputSink>)> 
       x: st.position.0,
       y: st.position.1,
       width: st.size.0.max(0) as u32,
-      height: st.size.1.max(0) as u32
+      height: st.size.1.max(0) as u32,
+      is_virtual: false
     })
     .collect();
+  let registry = DisplayRegistry::new(displays);
   let slot = FrameSlot::new(0);
   let producer = slot.clone();
   let nodes: Vec<u32> = portal.streams.iter().map(|s| s.node_id).collect();
   let fd = portal.fd;
   let cursor = portal.cursor_metadata.then(CursorFeed::default);
+  let (pw_tx, pw_rx) = pw::channel::channel::<PwCmd>();
   {
     let nodes = nodes.clone();
     let cursor = cursor.clone();
     std::thread::Builder::new()
       .name("pipewire".into())
       .spawn(move || {
-        if let Err(e) = pipewire_loop(fd, &nodes, fps, producer.clone(), zero_copy, cursor) {
+        let r = pipewire_loop(fd, &nodes, fps, producer.clone(), zero_copy, cursor, pw_rx);
+        if let Err(e) = r {
           log::error!("pipewire: {e:#}");
         }
         producer.close();
       })?;
   }
+  let kwin = if virtual_display {
+    KwinVirtual::start(pw_tx, registry.clone(), slot.clone(), fps)
+  } else {
+    None
+  };
 
   let sink = PortalInput {
     rt,
@@ -206,14 +245,21 @@ pub fn start(fps: u32, zero_copy: bool) -> Result<(Source, Box<dyn InputSink>)> 
       .map(|s| (s.node_id, s.size.0 as f64, s.size.1 as f64))
       .collect(),
     slot: slot.clone(),
+    kwin: kwin.clone(),
     held: Held::default(),
     wheel: WheelAccumulator::default()
   };
+  let n = registry.snapshot().0.len();
   Ok((
     Source {
       slot,
-      description: format!("portal, {} display(s)", displays.len()),
-      displays,
+      description: format!(
+        "portal, {n} display(s){}",
+        if kwin.is_some() { " + virtual" } else { "" }
+      ),
+      displays: registry,
+      virtual_display: kwin.map(|k| k as Arc<dyn VirtualDisplay>),
+      audio: audio_bitrate.and_then(super::audio::start),
       cursor
     },
     Box::new(sink)
@@ -224,6 +270,8 @@ pub fn start(fps: u32, zero_copy: bool) -> Result<(Source, Box<dyn InputSink>)> 
 
 struct StreamData {
   display: u32,
+  /// Pinned stream size (see [`PwCmd::Add`]); shared with the [`Capture`].
+  size: Rc<Cell<Option<(u32, u32)>>>,
   info: VideoInfoRaw,
   layout: Option<PixelLayout>,
   dmabuf: bool,
@@ -269,7 +317,11 @@ fn choice<T: spa::pod::CanonicalFixedSizedPod>(e: ChoiceEnum<T>) -> Choice<T> {
 
 /// EnumFormat offer. With `modifiers`, this is the DMA-BUF variant: the
 /// compositor must allocate buffers with one of these modifiers (it fixates).
-fn format_object(fps: u32, modifiers: Option<&[u64]>) -> spa::pod::Object {
+/// `size` pins the video size (resizable sources follow it); otherwise any
+/// size is accepted.
+fn format_object(
+  fps: u32, modifiers: Option<&[u64]>, size: Option<(u32, u32)>
+) -> spa::pod::Object {
   let formats: &[VideoFormat] = if modifiers.is_some() {
     &[VideoFormat::BGRx, VideoFormat::BGRA]
   } else {
@@ -299,10 +351,16 @@ fn format_object(fps: u32, modifiers: Option<&[u64]>) -> spa::pod::Object {
     ),
     prop(
       FormatProperties::VideoSize.as_raw(),
-      Value::Choice(ChoiceValue::Rectangle(choice(ChoiceEnum::Range {
-        default: Rectangle { width: 1920, height: 1080 },
-        min: Rectangle { width: 1, height: 1 },
-        max: Rectangle { width: 8192, height: 8192 }
+      Value::Choice(ChoiceValue::Rectangle(choice(match size {
+        Some((width, height)) => {
+          let r = Rectangle { width, height };
+          ChoiceEnum::Range { default: r, min: r, max: r }
+        }
+        None => ChoiceEnum::Range {
+          default: Rectangle { width: 1920, height: 1080 },
+          min: Rectangle { width: 1, height: 1 },
+          max: Rectangle { width: 8192, height: 8192 }
+        }
       })))
     ),
     prop(
@@ -439,9 +497,264 @@ fn update(stream: &pw::stream::Stream, objs: Vec<spa::pod::Object>) {
   }
 }
 
+/// Shared by every capture stream (all live on the PipeWire thread).
+struct Ctx {
+  fps: u32,
+  slot: FrameSlot,
+  importer: Rc<RefCell<Option<NvImporter>>>,
+  cursor: Option<CursorFeed>,
+  /// DRM modifiers for DMA-BUF offers (zero-copy).
+  modifiers: Option<Vec<u64>>
+}
+
+impl Ctx {
+  /// EnumFormat offers: DMA-BUF first while zero-copy works, then shared
+  /// memory.
+  fn offers(&self, size: Option<(u32, u32)>) -> Vec<spa::pod::Object> {
+    let mut v = Vec::new();
+    if let Some(m) = &self.modifiers &&
+      self.importer.borrow().is_some()
+    {
+      v.push(format_object(self.fps, Some(m), size));
+    }
+    v.push(format_object(self.fps, None, size));
+    v
+  }
+}
+
+/// A capture stream. The listener is dropped before the stream.
+struct Capture {
+  _listener: pw::stream::StreamListener<StreamData>,
+  stream: pw::stream::StreamRc,
+  size: Rc<Cell<Option<(u32, u32)>>>
+}
+
+fn open_stream(
+  core: &pw::core::CoreRc, display: u32, node_id: u32, size: Option<(u32, u32)>, ctx: &Ctx
+) -> Result<Capture> {
+  let size = Rc::new(Cell::new(size));
+  let stream = pw::stream::StreamRc::new(
+    core.clone(),
+    &format!("continuum-capture-{display}"),
+    pw::properties::properties! {
+      *pw::keys::MEDIA_TYPE => "Video",
+      *pw::keys::MEDIA_CATEGORY => "Capture",
+      *pw::keys::MEDIA_ROLE => "Screen",
+    }
+  )?;
+  let fps = ctx.fps;
+  let data = StreamData {
+    display,
+    size: size.clone(),
+    info: VideoInfoRaw::default(),
+    layout: None,
+    dmabuf: false,
+    fps,
+    slot: ctx.slot.clone(),
+    importer: ctx.importer.clone(),
+    renegotiated: false,
+    last_publish_us: 0,
+    imported: 0,
+    import_failures: 0,
+    window: (0, 0, 0),
+    cursor: ctx.cursor.clone(),
+    cursor_has_image: true,
+    dmabuf_sizes_reported: false
+  };
+  let listener = stream
+    .add_local_listener_with_user_data(data)
+    .state_changed(|_, ud, old, new| log::info!("display {} stream {old:?} → {new:?}", ud.display))
+    .param_changed(|stream, ud, id, param| {
+      let Some(param) = param else { return };
+      if id != pw::spa::param::ParamType::Format.as_raw() {
+        return;
+      }
+      if ud.info.parse(param).is_err() {
+        return;
+      }
+      ud.layout = match ud.info.format() {
+        VideoFormat::BGRx => Some(PixelLayout::Bgrx),
+        VideoFormat::BGRA => Some(PixelLayout::Bgra),
+        VideoFormat::RGBx => Some(PixelLayout::Rgbx),
+        VideoFormat::RGBA => Some(PixelLayout::Rgba),
+        _ => None
+      };
+      ud.dmabuf = ud.importer.borrow().is_some() && ud.info.flags().contains(VideoFlags::MODIFIER);
+      let s = ud.info.size();
+      log::info!(
+        "display {} format {:?} {}x{} {}",
+        ud.display,
+        ud.info.format(),
+        s.width,
+        s.height,
+        if ud.dmabuf {
+          format!("DMA-BUF modifier {:#x}", ud.info.modifier())
+        } else {
+          "shared memory".into()
+        }
+      );
+      let mut params = vec![buffers_object(ud.dmabuf)];
+      if ud.cursor.is_some() {
+        params.push(cursor_meta_object());
+      }
+      update(stream, params);
+    })
+    .process(|stream, ud| {
+      let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+      };
+      if ud.cursor.is_some() && ud.slot.active() == ud.display {
+        read_cursor(&buffer, ud);
+      }
+      let Some(layout) = ud.layout else { return };
+      // Inactive displays only refresh their standby frame now and then.
+      let now = now_us();
+      if !ud.slot.wants(ud.display, ud.last_publish_us, now) {
+        return;
+      }
+      let (w, h) = (ud.info.size().width, ud.info.size().height);
+      let datas = buffer.datas_mut();
+      let Some(d) = datas.first_mut() else { return };
+      let (size, stride, offset, chunk_flags) = {
+        let c = d.chunk();
+        (
+          c.size() as usize,
+          c.stride(),
+          c.offset() as usize,
+          c.as_raw().flags
+        )
+      };
+      if chunk_flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0 {
+        return;
+      }
+      // Cursor-only update (no new picture): nothing to encode.
+      if d.type_() == DataType::DmaBuf {
+        if size > 0 {
+          ud.dmabuf_sizes_reported = true;
+        } else if ud.dmabuf_sizes_reported {
+          return;
+        }
+      }
+      let stride = if stride > 0 {
+        stride as usize
+      } else {
+        w as usize * 4
+      };
+
+      if d.type_() == DataType::DmaBuf {
+        let mut shared = ud.importer.borrow_mut();
+        let Some(importer) = shared.as_mut() else {
+          // Zero-copy was disabled (by another display's failures).
+          if !ud.renegotiated {
+            ud.renegotiated = true;
+            update(stream, vec![format_object(ud.fps, None, ud.size.get())]);
+          }
+          return;
+        };
+        let buf = DmaBuf {
+          fd: d.as_raw().fd as RawFd,
+          offset: offset as u32,
+          stride: stride as u32,
+          modifier: ud.info.modifier(),
+          width: w,
+          height: h,
+          layout
+        };
+        let t0 = now_us();
+        match importer.import(&buf) {
+          Ok(frame) => {
+            let took = now_us() - t0;
+            ud.imported += 1;
+            ud.import_failures = 0;
+            ud.window.0 += 1;
+            ud.window.1 += took;
+            if ud.imported == 1 {
+              log::info!("first zero-copy frame imported in {took} us");
+              ud.window = (0, 0, t0);
+            } else if t0 - ud.window.2 >= 10_000_000 {
+              let (n, sum, start) = ud.window;
+              log::info!(
+                "display {} capture {:.1} fps (zero-copy), GPU import avg {:.2} ms",
+                ud.display,
+                n as f64 / ((t0 - start) as f64 / 1e6),
+                sum as f64 / n as f64 / 1000.0
+              );
+              ud.window = (0, 0, t0);
+            }
+            ud.last_publish_us = now;
+            ud.slot.publish(
+              ud.display,
+              Frame {
+                width: w,
+                height: h,
+                stride,
+                layout,
+                capture_us: t0,
+                data: Vec::new(),
+                gpu: Some(frame)
+              }
+            );
+          }
+          Err(e) => {
+            ud.import_failures += 1;
+            log::error!("zero-copy import failed: {e:#}");
+            if ud.imported == 0 && ud.import_failures >= 5 {
+              // Never worked: renegotiate shared memory instead.
+              log::warn!("falling back to shared-memory capture");
+              *shared = None;
+              ud.renegotiated = true;
+              update(stream, vec![format_object(ud.fps, None, ud.size.get())]);
+            }
+          }
+        }
+        return;
+      }
+
+      if size == 0 {
+        return; // cursor-only / no damage update
+      }
+      let Some(src) = d.data() else { return };
+      let needed = stride * h as usize;
+      if offset + needed > src.len() {
+        return;
+      }
+      let mut buf = ud.slot.buffer();
+      buf.clear();
+      buf.extend_from_slice(&src[offset..offset + needed]);
+      ud.last_publish_us = now;
+      ud.slot.publish(
+        ud.display,
+        Frame {
+          width: w,
+          height: h,
+          stride,
+          layout,
+          capture_us: now,
+          data: buf,
+          gpu: None
+        }
+      );
+    })
+    .register()?;
+
+  let offers: Vec<Vec<u8>> = ctx
+    .offers(size.get())
+    .into_iter()
+    .map(serialize)
+    .collect::<Result<_>>()?;
+  let mut params: Vec<&Pod> = offers.iter().filter_map(|b| Pod::from_bytes(b)).collect();
+  stream.connect(
+    spa::utils::Direction::Input,
+    Some(node_id),
+    pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+    &mut params
+  )?;
+  Ok(Capture { _listener: listener, stream, size })
+}
+
 fn pipewire_loop(
   fd: OwnedFd, nodes: &[u32], fps: u32, slot: FrameSlot, zero_copy: bool,
-  cursor: Option<CursorFeed>
+  cursor: Option<CursorFeed>, commands: pw::channel::Receiver<PwCmd>
 ) -> Result<()> {
   pw::init();
   let (importer, modifiers) = if zero_copy {
@@ -467,234 +780,59 @@ fn pipewire_loop(
   let context = pw::context::ContextRc::new(&mainloop, None)?;
   let core = context.connect_fd_rc(fd, None)?;
 
-  let importer = Rc::new(RefCell::new(importer));
-  let mut offers = Vec::new();
-  if let Some(m) = &modifiers {
-    offers.push(serialize(format_object(fps, Some(m)))?);
-  }
-  offers.push(serialize(format_object(fps, None))?);
+  let ctx = Rc::new(Ctx {
+    fps,
+    slot,
+    importer: Rc::new(RefCell::new(importer)),
+    cursor,
+    modifiers
+  });
 
   // One stream per display; all run, inactive ones only refresh a standby
   // frame.
-  let mut streams = Vec::new();
+  let streams: Rc<RefCell<HashMap<u32, Capture>>> = Rc::default();
   for (display, &node_id) in nodes.iter().enumerate() {
-    let stream = pw::stream::StreamBox::new(
-      &core,
-      &format!("continuum-capture-{display}"),
-      pw::properties::properties! {
-        *pw::keys::MEDIA_TYPE => "Video",
-        *pw::keys::MEDIA_CATEGORY => "Capture",
-        *pw::keys::MEDIA_ROLE => "Screen",
-      }
-    )?;
-
-    let data = StreamData {
-      display: display as u32,
-      info: VideoInfoRaw::default(),
-      layout: None,
-      dmabuf: false,
-      fps,
-      slot: slot.clone(),
-      importer: importer.clone(),
-      renegotiated: false,
-      last_publish_us: 0,
-      imported: 0,
-      import_failures: 0,
-      window: (0, 0, 0),
-      cursor: cursor.clone(),
-      cursor_has_image: true,
-      dmabuf_sizes_reported: false
-    };
-    let listener = stream
-      .add_local_listener_with_user_data(data)
-      .state_changed(|_, ud, old, new| {
-        log::info!("display {} stream {old:?} → {new:?}", ud.display)
-      })
-      .param_changed(|stream, ud, id, param| {
-        let Some(param) = param else { return };
-        if id != pw::spa::param::ParamType::Format.as_raw() {
-          return;
-        }
-        if ud.info.parse(param).is_err() {
-          return;
-        }
-        ud.layout = match ud.info.format() {
-          VideoFormat::BGRx => Some(PixelLayout::Bgrx),
-          VideoFormat::BGRA => Some(PixelLayout::Bgra),
-          VideoFormat::RGBx => Some(PixelLayout::Rgbx),
-          VideoFormat::RGBA => Some(PixelLayout::Rgba),
-          _ => None
-        };
-        ud.dmabuf =
-          ud.importer.borrow().is_some() && ud.info.flags().contains(VideoFlags::MODIFIER);
-        let s = ud.info.size();
-        log::info!(
-          "display {} format {:?} {}x{} {}",
-          ud.display,
-          ud.info.format(),
-          s.width,
-          s.height,
-          if ud.dmabuf {
-            format!("DMA-BUF modifier {:#x}", ud.info.modifier())
-          } else {
-            "shared memory".into()
-          }
-        );
-        let mut params = vec![buffers_object(ud.dmabuf)];
-        if ud.cursor.is_some() {
-          params.push(cursor_meta_object());
-        }
-        update(stream, params);
-      })
-      .process(|stream, ud| {
-        let Some(mut buffer) = stream.dequeue_buffer() else {
-          return;
-        };
-        if ud.cursor.is_some() && ud.slot.active() == ud.display {
-          read_cursor(&buffer, ud);
-        }
-        let Some(layout) = ud.layout else { return };
-        // Inactive displays only refresh their standby frame now and then.
-        let now = now_us();
-        if !ud.slot.wants(ud.display, ud.last_publish_us, now) {
-          return;
-        }
-        let (w, h) = (ud.info.size().width, ud.info.size().height);
-        let datas = buffer.datas_mut();
-        let Some(d) = datas.first_mut() else { return };
-        let (size, stride, offset, chunk_flags) = {
-          let c = d.chunk();
-          (
-            c.size() as usize,
-            c.stride(),
-            c.offset() as usize,
-            c.as_raw().flags
-          )
-        };
-        if chunk_flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0 {
-          return;
-        }
-        // Cursor-only update (no new picture): nothing to encode.
-        if d.type_() == DataType::DmaBuf {
-          if size > 0 {
-            ud.dmabuf_sizes_reported = true;
-          } else if ud.dmabuf_sizes_reported {
-            return;
-          }
-        }
-        let stride = if stride > 0 {
-          stride as usize
-        } else {
-          w as usize * 4
-        };
-
-        if d.type_() == DataType::DmaBuf {
-          let mut shared = ud.importer.borrow_mut();
-          let Some(importer) = shared.as_mut() else {
-            // Zero-copy was disabled (by another display's failures).
-            if !ud.renegotiated {
-              ud.renegotiated = true;
-              update(stream, vec![format_object(ud.fps, None)]);
-            }
-            return;
-          };
-          let buf = DmaBuf {
-            fd: d.as_raw().fd as RawFd,
-            offset: offset as u32,
-            stride: stride as u32,
-            modifier: ud.info.modifier(),
-            width: w,
-            height: h,
-            layout
-          };
-          let t0 = now_us();
-          match importer.import(&buf) {
-            Ok(frame) => {
-              let took = now_us() - t0;
-              ud.imported += 1;
-              ud.import_failures = 0;
-              ud.window.0 += 1;
-              ud.window.1 += took;
-              if ud.imported == 1 {
-                log::info!("first zero-copy frame imported in {took} us");
-                ud.window = (0, 0, t0);
-              } else if t0 - ud.window.2 >= 10_000_000 {
-                let (n, sum, start) = ud.window;
-                log::info!(
-                  "display {} capture {:.1} fps (zero-copy), GPU import avg {:.2} ms",
-                  ud.display,
-                  n as f64 / ((t0 - start) as f64 / 1e6),
-                  sum as f64 / n as f64 / 1000.0
-                );
-                ud.window = (0, 0, t0);
-              }
-              ud.last_publish_us = now;
-              ud.slot.publish(
-                ud.display,
-                Frame {
-                  width: w,
-                  height: h,
-                  stride,
-                  layout,
-                  capture_us: t0,
-                  data: Vec::new(),
-                  gpu: Some(frame)
-                }
-              );
-            }
-            Err(e) => {
-              ud.import_failures += 1;
-              log::error!("zero-copy import failed: {e:#}");
-              if ud.imported == 0 && ud.import_failures >= 5 {
-                // Never worked: renegotiate shared memory instead.
-                log::warn!("falling back to shared-memory capture");
-                *shared = None;
-                ud.renegotiated = true;
-                update(stream, vec![format_object(ud.fps, None)]);
-              }
-            }
-          }
-          return;
-        }
-
-        if size == 0 {
-          return; // cursor-only / no damage update
-        }
-        let Some(src) = d.data() else { return };
-        let needed = stride * h as usize;
-        if offset + needed > src.len() {
-          return;
-        }
-        let mut buf = ud.slot.buffer();
-        buf.clear();
-        buf.extend_from_slice(&src[offset..offset + needed]);
-        ud.last_publish_us = now;
-        ud.slot.publish(
-          ud.display,
-          Frame {
-            width: w,
-            height: h,
-            stride,
-            layout,
-            capture_us: now,
-            data: buf,
-            gpu: None
-          }
-        );
-      })
-      .register()?;
-
-    let mut params: Vec<&Pod> = offers.iter().filter_map(|b| Pod::from_bytes(b)).collect();
-    stream.connect(
-      spa::utils::Direction::Input,
-      Some(node_id),
-      pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-      &mut params
-    )?;
-    streams.push((stream, listener));
+    let c = open_stream(&core, display as u32, node_id, None, &ctx)?;
+    streams.borrow_mut().insert(display as u32, c);
   }
+
+  // Outputs the compositor creates for us outside the portal (the virtual
+  // display) live on the regular PipeWire daemon, not the portal's remote.
+  let daemon: Rc<RefCell<Option<pw::core::CoreRc>>> = Rc::default();
+  let _commands = commands.attach(mainloop.loop_(), {
+    let streams = streams.clone();
+    let context = context.clone();
+    let ctx = ctx.clone();
+    move |cmd| match cmd {
+      PwCmd::Add { display, node, size } => {
+        streams.borrow_mut().remove(&display);
+        let mut daemon = daemon.borrow_mut();
+        if daemon.is_none() {
+          match context.connect_rc(None) {
+            Ok(c) => *daemon = Some(c),
+            Err(e) => return log::error!("connecting to PipeWire: {e}")
+          }
+        }
+        match open_stream(daemon.as_ref().unwrap(), display, node, size, &ctx) {
+          Ok(c) => {
+            streams.borrow_mut().insert(display, c);
+          }
+          Err(e) => log::error!("capturing node {node}: {e:#}")
+        }
+      }
+      PwCmd::Resize { display, size } => {
+        if let Some(c) = streams.borrow().get(&display) {
+          c.size.set(Some(size));
+          update(&c.stream, ctx.offers(Some(size)));
+        }
+      }
+      PwCmd::Remove { display } => {
+        streams.borrow_mut().remove(&display);
+      }
+    }
+  });
   mainloop.run();
-  drop(streams);
+  streams.borrow_mut().clear();
   Ok(())
 }
 
@@ -709,6 +847,8 @@ struct PortalInput {
   /// Per display: PipeWire node (the portal's stream id) and logical size.
   targets: Vec<(u32, f64, f64)>,
   slot: FrameSlot,
+  /// Places the pointer on the KWin virtual display (not a portal stream).
+  kwin: Option<Arc<KwinVirtual>>,
   held: Held,
   wheel: WheelAccumulator
 }
@@ -742,7 +882,14 @@ impl PortalInput {
       }
       InputEvent::MoveAbs { x, y } => {
         // Normalized to the display being viewed.
-        let Some(&(node, w, h)) = self.targets.get(self.slot.active() as usize) else {
+        let active = self.slot.active();
+        if active == VIRTUAL_DISPLAY_ID {
+          if let Some(k) = &self.kwin {
+            k.move_abs(x, y);
+          }
+          return Ok(());
+        }
+        let Some(&(node, w, h)) = self.targets.get(active as usize) else {
           return Ok(());
         };
         let x = (x as f64).clamp(0.0, 1.0) * w;
@@ -776,6 +923,26 @@ impl PortalInput {
 }
 
 impl InputSink for PortalInput {
+  fn reset_zoom(&mut self) {
+    // KWin's Zoom effect: trigger its "Zoom to actual size" global shortcut.
+    let r = self.rt.block_on(async {
+      let conn = ashpd::zbus::Connection::session().await?;
+      conn
+        .call_method(
+          Some("org.kde.kglobalaccel"),
+          "/component/kwin",
+          Some("org.kde.kglobalaccel.Component"),
+          "invokeShortcut",
+          &("view_actual_size",)
+        )
+        .await?;
+      Ok::<_, ashpd::zbus::Error>(())
+    });
+    if let Err(e) = r {
+      log::warn!("resetting the desktop zoom (KWin only): {e}");
+    }
+  }
+
   fn handle(&mut self, ev: InputEvent) {
     let events = match ev {
       InputEvent::ReleaseAll => self.held.drain_releases(),

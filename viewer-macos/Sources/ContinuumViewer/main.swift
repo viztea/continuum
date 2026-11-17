@@ -4,6 +4,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private let model = AppModel()
   private var windowController: MainWindowController?
+  private lazy var streamMenu = StreamMenu(model: model)
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     installMenu()
@@ -42,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
     edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     editItem.submenu = edit
+    streamMenu.install(in: main)
     NSApp.mainMenu = main
   }
 }

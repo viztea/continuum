@@ -4,7 +4,8 @@ import QuartzCore
 /// Hosts the CAMetalLayer and forwards keyboard/mouse input to the host.
 ///
 /// Local hotkeys (⌃⌥⌘ + key): M controls, 1–9 display, S stats, L pointer
-/// lock, F full screen, D disconnect, Q quit.
+/// lock, F full screen, D disconnect, A mute host audio, 0 reset host zoom,
+/// Q quit.
 final class StreamView: NSView {
   var client: StreamClient?
   weak var model: AppModel?
@@ -182,6 +183,8 @@ final class StreamView: NSView {
     case 0x01: model.showStats.toggle()  // S
     case 0x2E: model.toggleHUD()  // M
     case 0x02: model.disconnect()  // D
+    case 0x1D: model.resetHostZoom()  // 0
+    case 0x00: model.toggleAudio()  // A
     default: return false
     }
     return true

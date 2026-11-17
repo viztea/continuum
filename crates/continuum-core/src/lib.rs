@@ -6,7 +6,10 @@
 //! - [`session`]: reliable control channel, acks, ping/clock sync on top of a
 //!   transport
 //! - [`input`]: input event model (USB HID key usages)
+//! - `audio` (feature `opus`): Opus codec and the viewer's jitter buffer
 
+#[cfg(feature = "opus")]
+pub mod audio;
 pub mod clock;
 pub mod crypto;
 pub mod fec;

@@ -50,6 +50,16 @@ struct StreamHUD: View {
       ) {
         model.togglePointerLock()
       }
+      HUDButton(
+        systemImage: model.audioMuted ? "speaker.slash" : "speaker.wave.2",
+        help: model.audioMuted ? "Unmute host audio (⌃⌥⌘A)" : "Mute host audio (⌃⌥⌘A)",
+        active: model.audioMuted
+      ) {
+        model.toggleAudio()
+      }
+      HUDButton(systemImage: "1.magnifyingglass", help: "Reset the host's desktop zoom (⌃⌥⌘0)") {
+        model.resetHostZoom()
+      }
       HUDButton(systemImage: "arrow.up.left.and.arrow.down.right", help: "Full screen (⌃⌥⌘F)") {
         model.toggleFullScreen()
       }
@@ -117,6 +127,12 @@ struct DisplayPicker: View {
       Text("Displays").font(.headline)
       DisplayLayout(displays: model.displays, active: model.activeDisplay) { model.selectDisplay($0) }
         .frame(width: 300, height: 160)
+      if model.displays.contains(where: \.isVirtual) {
+        Text("“Fit to window” is a virtual display on the host that matches this window, and keeps working while the host's monitors are off.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       VStack(spacing: 2) {
         ForEach(Array(model.displays.enumerated()), id: \.element.id) { index, d in
           Button {
@@ -127,6 +143,9 @@ struct DisplayPicker: View {
                 .font(.caption.monospacedDigit().weight(.bold))
                 .frame(width: 18, height: 18)
                 .background(Circle().fill(d.id == model.activeDisplay ? Color.accentColor : Color.white.opacity(0.12)))
+              if d.isVirtual {
+                Image(systemName: "macwindow").foregroundStyle(.secondary)
+              }
               Text(d.name).lineLimit(1)
               Spacer()
               Text(d.sizeLabel).font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -157,6 +176,10 @@ struct DisplayLayout: View {
   let select: (UInt32) -> Void
 
   var body: some View {
+    // Physical monitors only (the virtual one has no place in their layout),
+    // numbered as in the full list (= the hotkeys).
+    let monitors = displays.enumerated().filter { !$0.element.isVirtual }
+    let displays = monitors.map(\.element)
     GeometryReader { geo in
       let minX = displays.map { CGFloat($0.x) }.min() ?? 0
       let minY = displays.map { CGFloat($0.y) }.min() ?? 0
@@ -169,7 +192,7 @@ struct DisplayLayout: View {
       let oy = (geo.size.height - bh * scale) / 2
 
       ZStack(alignment: .topLeading) {
-        ForEach(Array(displays.enumerated()), id: \.element.id) { index, d in
+        ForEach(monitors, id: \.element.id) { index, d in
           let isActive = d.id == active
           let rect = CGRect(
             x: ox + (CGFloat(d.x) - minX) * scale + 2,

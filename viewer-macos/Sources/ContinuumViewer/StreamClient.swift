@@ -22,6 +22,7 @@ final class StreamClient {
   private let renderer: MetalRenderer
   private let decoder = VideoDecoder()
   private var raw: OpaquePointer?
+  private var audio: AudioPlayer?
 
   private let lock = NSLock()
   private var frames: UInt32 = 0
@@ -67,7 +68,7 @@ final class StreamClient {
           guard let d = list?[i] else { return nil }
           return RemoteDisplay(
             id: d.id, name: d.name.map { String(cString: $0) } ?? "Display \(i + 1)",
-            x: d.x, y: d.y, width: d.width, height: d.height)
+            x: d.x, y: d.y, width: d.width, height: d.height, isVirtual: d.is_virtual)
         }
         DispatchQueue.main.async { me.onDisplays?(displays, active) }
       },
@@ -96,10 +97,25 @@ final class StreamClient {
   }
 
   func stop() {
+    // The audio render thread reads through `raw`: stop it first.
+    audio?.stop()
+    audio = nil
     if let raw {
       cn_client_free(raw)
     }
     raw = nil
+  }
+
+  /// Host audio on/off. Off also tells the host to stop capturing.
+  func setAudio(enabled: Bool) {
+    guard let raw else { return }
+    cn_set_audio_enabled(raw, enabled)
+    if enabled {
+      if audio == nil { audio = AudioPlayer(client: raw) }
+      audio?.start()
+    } else {
+      audio?.stop()
+    }
   }
 
   private func handle(_ frame: UnsafePointer<CnFrame>) {
@@ -150,6 +166,12 @@ final class StreamClient {
   func scroll(_ dx: Float, _ dy: Float, precise: Bool) { cn_send_scroll(raw, dx, dy, precise) }
   func releaseAll() { cn_release_all(raw) }
   func selectDisplay(_ id: UInt32) { cn_select_display(raw, id) }
+  func resetZoom() { cn_reset_zoom(raw) }
+  /// Video area in pixels plus backing scale (the host sizes its virtual
+  /// display to it).
+  func viewerSize(width: UInt32, height: UInt32, scale: Float) {
+    cn_send_viewer_size(raw, width, height, scale)
+  }
 
   // MARK: stats
 
@@ -179,10 +201,17 @@ final class StreamClient {
     let decErrors = decodeErrors
     decodeErrors = 0
     lock.unlock()
+    let audioLine =
+      s.audio_target_ms > 0
+      ? String(
+        format: "\naudio %.0f ms (target %.0f)  concealed %u  recovered %u  underruns %u",
+        s.audio_buffered_ms, s.audio_target_ms, s.audio_concealed, s.audio_recovered,
+        s.audio_underruns)
+      : ""
     return String(
       format:
         "%.0f fps  %.1f Mbps  rtt %.2f ms\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
       s.fps, s.mbps, Double(s.rtt_us) / 1000, Double(s.network_latency_us) / 1000, decodeMs,
-      e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors)
+      e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors) + audioLine
   }
 }

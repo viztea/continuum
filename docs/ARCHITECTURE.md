@@ -71,6 +71,12 @@ Decrypted `Data` payload starts with a `u8` message type — see
 - **StreamConfig** — codec, resolution, frame rate (reliable).
 - **Input** — keyboard (USB HID usage codes), mouse buttons, absolute/relative
   motion, scroll. Keys/buttons are reliable; motion is latest-wins.
+- **ViewerSize** — the viewer's video area in pixels plus backing scale
+  (reliable), for the virtual display.
+- **Audio** — one 10 ms Opus frame plus a copy of the previous frame
+  (unreliable, separate from video). **Audio { enabled }** (reliable) mutes it.
+- **ResetZoom** — undo KWin's desktop zoom (⌘ arrives as Meta, so ⌘ + scroll
+  zooms KDE).
 - **KeyframeRequest**, **Feedback** (loss/jitter stats → host adapts bitrate
   and FEC ratio), **Ping/Pong** (RTT + clock offset).
 
@@ -150,6 +156,59 @@ no partial slices at all. So slicing saves nothing here and `--slices` defaults
 to 1. Direct NVENC still matches FFmpeg's latency and doesn't pad CBR: on the
 same desktop it ran at ~9 Mbps against FFmpeg's ~24 Mbps, which matters on
 Wi-Fi.
+
+## Virtual display (KDE)
+
+`linux/kwin.rs`. The viewer reports its video area in pixels plus backing
+scale (`ViewerSize`, on connect and debounced on resize). The host asks KWin
+for a virtual output through the privileged `zkde_screencast_unstable_v1`
+protocol (`stream_virtual_output`) and captures its PipeWire node like the
+portal monitors: zero-copy, cursor metadata, intra refresh.
+
+- **Size follows the stream.** KWin resizes a virtual output to whatever size
+  its screencast stream negotiates. Our stream offers exactly the viewer's
+  size, and a window resize renegotiates it, so the output is resized in
+  place and its windows stay put.
+- **Refresh and scale.** KWin gives such outputs a 60 Hz mode, lets its
+  output config pick the scale, and re-applies its saved mode whenever outputs
+  change. The host sets a custom mode at the stream rate plus the viewer's
+  scale through `kscreen-doctor` (which also updates the saved config),
+  re-applies until the output matches, and removes stale custom modes.
+- **Lifecycle.** The display is listed from startup as a size-0 placeholder,
+  so the viewer keeps its own window size instead of fitting a monitor first.
+  It's created on the first `ViewerSize` and becomes the active display. It's
+  removed 10 s after the viewer leaves, so a reconnect doesn't move windows.
+- **Input.** The pointer is placed with `org_kde_kwin_fake_input`
+  (`pointer_motion_absolute` in compositor coordinates, from the output's
+  `xdg_output` geometry); keys, buttons and scrolling still go through the
+  RemoteDesktop portal.
+- **Permission.** KWin only exposes these protocols to executables named by a
+  `.desktop` file with `X-KDE-Wayland-Interfaces`.
+  `continuum-host --install-desktop-file` writes one for the running binary.
+
+Not done yet: moving windows onto the virtual output on connect (and back),
+powering the physical monitors off while streaming, and GNOME (Mutter
+`RecordVirtual`) or wlroots (headless output) equivalents.
+
+## Audio
+
+- **Host** (`linux/audio.rs`): a PipeWire capture stream with
+  `stream.capture.sink=true` (the default output's monitor), 48 kHz stereo
+  float, `node.latency` 10 ms. It's encoded with libopus in restricted
+  low-delay mode, 10 ms frames, 128 kbps (`--audio-kbps`, `--no-audio`). The
+  stream is paused unless a viewer is connected with audio enabled.
+- **Transport**: each packet carries the frame and the previous one, so any
+  single loss is recovered from the next packet; it never waits on video.
+- **Viewer** (`continuum-core/src/audio.rs`, `AudioReceiver`): reorders and
+  drops late packets, restores lost ones from the copy, and conceals up to
+  30 ms with Opus PLC. The jitter buffer starts at 20 ms, deepens 5 ms per
+  underrun (not for blackouts with no packets for 80 ms+, which no buffer
+  covers), shrinks 2 ms after 8 s calm, and drops audio rather than let
+  latency exceed target + 30 ms. An `AVAudioSourceNode` pulls from it on the
+  render thread (`cn_audio_read`). There's no explicit lip-sync: audio and
+  video each run at minimum latency.
+- libopus links dynamically on Linux and statically on macOS (from
+  Homebrew), so the viewer's staticlib carries it.
 
 ## Cursor
 

@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use continuum_core::audio::{AudioReceiver, AudioStats};
 use continuum_core::crypto::{Identity, Initiator, fingerprint};
 use continuum_core::fec::{CompleteFrame, Reassembler, ReassemblyEvent};
 use continuum_core::input::InputEvent;
@@ -78,6 +79,9 @@ struct Inner {
   session: Mutex<Option<Session>>,
   stats: Mutex<Stats>,
   decode_us: Mutex<(u64, u32)>,
+  /// Host audio, pulled by the audio output; created on the first packet.
+  audio: Mutex<Option<AudioReceiver>>,
+  audio_enabled: AtomicBool,
   stop: AtomicBool
 }
 
@@ -110,6 +114,8 @@ impl Client {
       session: Mutex::new(None),
       stats: Mutex::new(Stats::default()),
       decode_us: Mutex::new((0, 0)),
+      audio: Mutex::new(None),
+      audio_enabled: AtomicBool::new(true),
       stop: AtomicBool::new(false)
     });
     let ctx = Ctx {
@@ -150,6 +156,45 @@ impl Client {
   /// Ask the host to stream another display (ids from [`Handler::displays`]).
   pub fn select_display(&self, id: u32) {
     self.send_control(Control::SelectDisplay { id }, true);
+  }
+
+  /// Report the video area (pixels) and backing scale so the host can size
+  /// a virtual display to it.
+  pub fn viewer_size(&self, width: u32, height: u32, scale: f32) {
+    self.send_control(
+      Control::ViewerSize(continuum_core::wire::ViewerSize { width, height, scale }),
+      true
+    );
+  }
+
+  /// Fill planar 48 kHz stereo output with host audio (silence when there
+  /// is none). Called from the audio render thread.
+  pub fn read_audio(&self, left: &mut [f32], right: &mut [f32]) {
+    match self.inner.audio.lock().unwrap().as_mut() {
+      Some(rx) => rx.read(left, right, continuum_core::now_us()),
+      None => {
+        left.fill(0.0);
+        right.fill(0.0);
+      }
+    }
+  }
+
+  /// Mute (the host stops capturing and sending) or unmute host audio.
+  pub fn set_audio_enabled(&self, enabled: bool) {
+    self.inner.audio_enabled.store(enabled, Ordering::Relaxed);
+    if !enabled && let Some(rx) = self.inner.audio.lock().unwrap().as_mut() {
+      rx.reset();
+    }
+    self.send_control(Control::Audio { enabled }, true);
+  }
+
+  pub fn audio_stats(&self) -> Option<AudioStats> {
+    self.inner.audio.lock().unwrap().as_ref().map(|r| r.stats())
+  }
+
+  /// Undo the host desktop's zoom (KWin's Zoom effect).
+  pub fn reset_zoom(&self) {
+    self.send_control(Control::ResetZoom, true);
   }
 
   pub fn request_keyframe(&self) {
@@ -314,6 +359,21 @@ impl Ctx {
                   let dropped = test_drop.is_some_and(|(every, len)| now % every < len);
                   if !dropped {
                     reasm.push(&shard, now, &mut events);
+                  }
+                }
+                Some(Incoming::Audio(a)) => {
+                  let dropped = test_drop.is_some_and(|(every, len)| now % every < len);
+                  if !dropped && self.inner.audio_enabled.load(Ordering::Relaxed) {
+                    let mut audio = self.inner.audio.lock().unwrap();
+                    if audio.is_none() {
+                      match AudioReceiver::new() {
+                        Ok(rx) => *audio = Some(rx),
+                        Err(e) => log::warn!("audio decoder: {e}")
+                      }
+                    }
+                    if let Some(rx) = audio.as_mut() {
+                      rx.push(a.seq, a.data, a.prev, now);
+                    }
                   }
                 }
                 Some(Incoming::Control(Control::StreamConfig(c))) => config = Some(c),

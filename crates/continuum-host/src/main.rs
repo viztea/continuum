@@ -121,6 +121,20 @@ struct Args {
   /// per-slice sending).
   #[arg(long)]
   no_direct_nvenc: bool,
+  /// Don't create a virtual display sized to the viewer's window (KDE:
+  /// a KWin virtual output; needs `--install-desktop-file` once).
+  #[arg(long)]
+  no_virtual_display: bool,
+  /// Install the .desktop file that lets KWin grant this binary the
+  /// virtual-display and pointer protocols, then exit.
+  #[arg(long)]
+  install_desktop_file: bool,
+  /// Don't stream the host's audio output.
+  #[arg(long)]
+  no_audio: bool,
+  /// Opus bitrate for host audio.
+  #[arg(long, default_value_t = 128)]
+  audio_kbps: u32,
   /// Name advertised on the LAN.
   #[arg(long)]
   name: Option<String>
@@ -170,6 +184,19 @@ pub fn config_dir() -> PathBuf {
 fn main() -> Result<()> {
   env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
   let args = Args::parse();
+  if args.install_desktop_file {
+    #[cfg(target_os = "linux")]
+    {
+      let path = linux::kwin::install_desktop_file()?;
+      println!(
+        "installed {}\nRestart continuum-host; KWin will now allow it to create a virtual display.",
+        path.display()
+      );
+      return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("--install-desktop-file is only for KDE Plasma on Linux");
+  }
 
   let identity =
     Identity::load_or_create(&config_dir().join("host.key")).context("loading host identity")?;
@@ -190,7 +217,12 @@ fn main() -> Result<()> {
         .as_deref()
         .is_none_or(|e| e.ends_with("_nvenc"));
       let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
-      linux::portal::start(args.fps, !args.no_zero_copy && nvenc_ok && nvidia)?
+      linux::portal::start(
+        args.fps,
+        !args.no_zero_copy && nvenc_ok && nvidia,
+        !args.no_virtual_display,
+        (!args.no_audio).then_some(args.audio_kbps.clamp(16, 510) as i32 * 1000)
+      )?
     }
     #[cfg(not(target_os = "linux"))]
     SourceKind::Portal => anyhow::bail!("the portal source is only available on Linux")

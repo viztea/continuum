@@ -6,6 +6,9 @@
 //! `CONTINUUM_PROBE_WIGGLE=1` sweeps the host pointer diagonally across the
 //! middle of the screen (motion only: no clicks or keys) to test injection.
 //! `CONTINUUM_PROBE_SELECT=<id>` switches to that display after 2 s.
+//! `CONTINUUM_PROBE_CURSOR=1` prints the host cursor position updates.
+//! `CONTINUUM_PROBE_SIZE=<w>x<h>@<scale>[,<w>x<h>@<scale> after 4 s]` reports
+//! a viewer size (the host sizes its virtual display to it).
 
 use std::fs::File;
 use std::io::Write;
@@ -30,15 +33,22 @@ impl Handler for Probe {
   fn displays(&mut self, list: &continuum_core::wire::DisplayList) {
     for d in &list.displays {
       eprintln!(
-        "display {}{}: {} {}x{} at {},{}",
+        "display {}{}{}: {} {}x{} at {},{}",
         d.id,
         if d.id == list.active { " (active)" } else { "" },
+        if d.is_virtual { " (virtual)" } else { "" },
         d.name,
         d.width,
         d.height,
         d.x,
         d.y
       );
+    }
+  }
+
+  fn cursor_state(&mut self, c: continuum_core::wire::CursorState) {
+    if std::env::var_os("CONTINUUM_PROBE_CURSOR").is_some() {
+      eprintln!("cursor visible={} at {:.3},{:.3}", c.visible, c.x, c.y);
     }
   }
 
@@ -70,6 +80,19 @@ fn main() -> anyhow::Result<()> {
     Probe { out, frames: frames.clone() }
   )?;
   let start = Instant::now();
+  let parse_size = |s: &str| -> Option<(u32, u32, f32)> {
+    let (wh, scale) = s.split_once('@').unwrap_or((s, "1"));
+    let (w, h) = wh.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?, scale.parse().ok()?))
+  };
+  let sizes: Vec<(u32, u32, f32)> = std::env::var("CONTINUUM_PROBE_SIZE")
+    .map(|v| v.split(',').filter_map(parse_size).collect())
+    .unwrap_or_default();
+  if let Some(&(w, h, s)) = sizes.first() {
+    std::thread::sleep(Duration::from_millis(500)); // after the handshake
+    eprintln!("reporting viewer size {w}x{h} @{s}");
+    client.viewer_size(w, h, s);
+  }
   if std::env::var_os("CONTINUUM_PROBE_WIGGLE").is_some() {
     std::thread::sleep(Duration::from_secs(1));
     // 0.3 → 0.7 along the diagonal over ~2 s, ending at 0.7, 0.7.
@@ -91,6 +114,13 @@ fn main() -> anyhow::Result<()> {
       eprintln!("selecting display {id}");
       client.select_display(id);
       selected = true;
+    }
+    if let Some(&(w, h, s)) = sizes.get(1) &&
+      start.elapsed() >= Duration::from_secs(4) &&
+      start.elapsed() < Duration::from_secs(5)
+    {
+      eprintln!("reporting viewer size {w}x{h} @{s}");
+      client.viewer_size(w, h, s);
     }
     std::thread::sleep(Duration::from_secs(1));
     let s = client.stats();

@@ -6,10 +6,11 @@ use std::collections::VecDeque;
 
 use crate::clock::ClockSync;
 use crate::crypto::{CryptoError, ReplayWindow, Transport};
-use crate::wire::{Control, Message, VideoShard};
+use crate::wire::{AudioPacket, Control, Message, VideoShard};
 
 pub enum Incoming<'a> {
   Video(VideoShard<'a>),
+  Audio(AudioPacket<'a>),
   Control(Control)
 }
 
@@ -73,6 +74,12 @@ impl Session {
     self.seal(&Message::Video(*shard), out)
   }
 
+  pub fn seal_audio(
+    &mut self, packet: &AudioPacket<'_>, out: &mut Vec<u8>
+  ) -> Result<(), CryptoError> {
+    self.seal(&Message::Audio(*packet), out)
+  }
+
   /// Encode a control message into a datagram. Reliable messages are kept
   /// and retransmitted from [`poll`](Self::poll) until acked.
   pub fn send_control(
@@ -109,6 +116,7 @@ impl Session {
     };
     Ok(match msg {
       Message::Video(s) => Some(Incoming::Video(s)),
+      Message::Audio(a) => Some(Incoming::Audio(a)),
       Message::Control { reliable_seq: None, control } => Some(Incoming::Control(control)),
       Message::Control { reliable_seq: Some(seq), control } => {
         let mut ack = Vec::new();

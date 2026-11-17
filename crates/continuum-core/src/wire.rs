@@ -39,6 +39,7 @@ mod msg {
   pub const ACK: u8 = 0x04;
   pub const PING: u8 = 0x05;
   pub const PONG: u8 = 0x06;
+  pub const AUDIO: u8 = 0x07;
 }
 
 mod ctl {
@@ -52,6 +53,9 @@ mod ctl {
   pub const REFRESH_REQUEST: u8 = 8;
   pub const CURSOR_SHAPE: u8 = 9;
   pub const CURSOR_STATE: u8 = 10;
+  pub const VIEWER_SIZE: u8 = 11;
+  pub const AUDIO: u8 = 12;
+  pub const RESET_ZOOM: u8 = 13;
 }
 
 mod inp {
@@ -150,7 +154,19 @@ pub struct DisplayInfo {
   pub x: i32,
   pub y: i32,
   pub width: u32,
-  pub height: u32
+  pub height: u32,
+  /// A host-side virtual output that follows the viewer's window size
+  /// ([`Control::ViewerSize`]) instead of a physical monitor.
+  pub is_virtual: bool
+}
+
+/// Viewer → host: the size of the viewer's video area in pixels and its
+/// backing scale, so the host can size a virtual display to match.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewerSize {
+  pub width: u32,
+  pub height: u32,
+  pub scale: f32
 }
 
 /// Host → viewer: what can be streamed and what currently is.
@@ -210,7 +226,26 @@ pub enum Control {
   RefreshRequest,
   /// Host cursor drawn by the viewer (host captures without the cursor).
   CursorShape(CursorShapeChunk),
-  CursorState(CursorState)
+  CursorState(CursorState),
+  ViewerSize(ViewerSize),
+  /// Viewer → host: stream the host's audio output (or stop: muted).
+  Audio {
+    enabled: bool
+  },
+  /// Viewer → host: undo the compositor's desktop zoom (KWin's Zoom effect,
+  /// easy to trigger by accident: ⌘ arrives as Meta, and Meta+scroll zooms).
+  ResetZoom
+}
+
+/// One Opus frame of host audio (unreliable). `prev` repeats the previous
+/// frame (`seq - 1`) so a single lost packet costs nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioPacket<'a> {
+  pub seq: u32,
+  /// Host monotonic clock at capture of the frame's first sample.
+  pub capture_us: u64,
+  pub data: &'a [u8],
+  pub prev: &'a [u8]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +266,7 @@ pub struct VideoShard<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message<'a> {
   Video(VideoShard<'a>),
+  Audio(AudioPacket<'a>),
   Control {
     reliable_seq: Option<u32>,
     control: Control
@@ -433,6 +469,7 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
         out.i32(d.y);
         out.u32(d.width);
         out.u32(d.height);
+        out.u8(d.is_virtual as u8);
         // Truncate on a char boundary.
         let mut end = d.name.len().min(MAX_DISPLAY_NAME);
         while !d.name.is_char_boundary(end) {
@@ -465,6 +502,17 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.f32(c.x);
       out.f32(c.y);
     }
+    Control::ViewerSize(v) => {
+      out.u8(ctl::VIEWER_SIZE);
+      out.u32(v.width);
+      out.u32(v.height);
+      out.f32(v.scale);
+    }
+    Control::Audio { enabled } => {
+      out.u8(ctl::AUDIO);
+      out.u8(*enabled as u8);
+    }
+    Control::ResetZoom => out.u8(ctl::RESET_ZOOM)
   }
 }
 
@@ -499,11 +547,12 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
         let y = r.i32()?;
         let width = r.u32()?;
         let height = r.u32()?;
+        let is_virtual = r.u8()? != 0;
         let len = r.u8()? as usize;
         let name = std::str::from_utf8(r.take(len)?)
           .map_err(|_| WireError::Invalid)?
           .to_owned();
-        displays.push(DisplayInfo { id, name, x, y, width, height });
+        displays.push(DisplayInfo { id, name, x, y, width, height, is_virtual });
       }
       Control::DisplayList(DisplayList { active, displays })
     }
@@ -530,6 +579,11 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       x: r.f32()?,
       y: r.f32()?
     }),
+    ctl::VIEWER_SIZE => {
+      Control::ViewerSize(ViewerSize { width: r.u32()?, height: r.u32()?, scale: r.f32()? })
+    }
+    ctl::AUDIO => Control::Audio { enabled: r.u8()? != 0 },
+    ctl::RESET_ZOOM => Control::ResetZoom,
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -540,6 +594,15 @@ impl<'a> Message<'a> {
       Message::Video(s) => {
         s.encode_header(out);
         out.extend_from_slice(s.payload);
+      }
+      Message::Audio(a) => {
+        out.u8(msg::AUDIO);
+        out.u32(a.seq);
+        out.u64(a.capture_us);
+        out.u16(a.data.len() as u16);
+        out.extend_from_slice(a.data);
+        out.u16(a.prev.len() as u16);
+        out.extend_from_slice(a.prev);
       }
       Message::Control { reliable_seq: None, control } => {
         out.u8(msg::CONTROL);
@@ -589,6 +652,15 @@ impl<'a> Message<'a> {
           return Err(WireError::Invalid);
         }
         Message::Video(s)
+      }
+      msg::AUDIO => {
+        let seq = r.u32()?;
+        let capture_us = r.u64()?;
+        let n = r.u16()? as usize;
+        let data = r.take(n)?;
+        let n = r.u16()? as usize;
+        let prev = r.take(n)?;
+        Message::Audio(AudioPacket { seq, capture_us, data, prev })
       }
       msg::CONTROL => Message::Control {
         reliable_seq: None,
@@ -661,7 +733,8 @@ mod tests {
             x: 0,
             y: 1953,
             width: 2560,
-            height: 1440
+            height: 1440,
+            is_virtual: false
           },
           DisplayInfo {
             id: 1,
@@ -669,7 +742,8 @@ mod tests {
             x: 2560,
             y: 0,
             width: 2160,
-            height: 3840
+            height: 3840,
+            is_virtual: true
           },
         ]
       })
@@ -697,6 +771,21 @@ mod tests {
     roundtrip(Message::Control {
       reliable_seq: None,
       control: Control::CursorState(CursorState { serial: 3, visible: true, x: 0.25, y: 0.75 })
+    });
+    roundtrip(Message::Audio(AudioPacket {
+      seq: 7,
+      capture_us: 123_456,
+      data: &[1, 2, 3],
+      prev: &[]
+    }));
+    roundtrip(Message::Control {
+      reliable_seq: Some(7),
+      control: Control::Audio { enabled: false }
+    });
+    roundtrip(Message::Control { reliable_seq: Some(8), control: Control::ResetZoom });
+    roundtrip(Message::Control {
+      reliable_seq: Some(6),
+      control: Control::ViewerSize(ViewerSize { width: 3024, height: 1890, scale: 2.0 })
     });
     roundtrip(Message::Ack { seq: 42 });
     roundtrip(Message::Pong { id: 1, t0: 2, t1: 3 });

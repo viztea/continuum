@@ -12,6 +12,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
   private(set) var streamView: StreamView?
   private var homeFrame: NSRect?
   private var subscriptions = Set<AnyCancellable>()
+  private var sizeReport: DispatchWorkItem?
+  private var lastReported: (UInt32, UInt32, Float)?
+  private static let streamSizeKey = "streamContentSize"
 
   init(model: AppModel) {
     self.model = model
@@ -60,16 +63,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     if homeFrame == nil || model.phase == .connecting {
       homeFrame = window.frame
     }
+    lastReported = nil
+    setStreamWindowSize()
     let container = StreamContainer(model: model)
     window.contentView = container
     window.isMovableByWindowBackground = false
     window.makeFirstResponder(container.streamView)
     streamView = container.streamView
     setTitlebarHidden(true)
+    if window.styleMask.contains(.fullScreen) {
+      NSApp.presentationOptions = Self.streamingFullScreen
+    }
     return container.streamView.renderer
   }
 
   func endStream() {
+    sizeReport?.cancel()
+    if let window, !window.styleMask.contains(.fullScreen), let view = window.contentView {
+      UserDefaults.standard.set(NSStringFromSize(view.bounds.size), forKey: Self.streamSizeKey)
+    }
     streamView?.setPointerLock(false)
     streamView = nil
     if window?.styleMask.contains(.fullScreen) == true {
@@ -77,6 +89,58 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
     showHome()
   }
+
+  /// Start a stream at the last stream window size (or a large 16:10 one),
+  /// not the home screen's: with a virtual display the host adopts it.
+  private func setStreamWindowSize() {
+    guard let window, !window.styleMask.contains(.fullScreen),
+      let screen = window.screen ?? NSScreen.main
+    else { return }
+    let visible = screen.visibleFrame
+    var size = UserDefaults.standard.string(forKey: Self.streamSizeKey).map(NSSizeFromString)
+      ?? .zero
+    if size.width < 480 || size.height < 300 {
+      let w = visible.width * 0.8
+      size = NSSize(width: w, height: (w / 1.6).rounded())
+    }
+    size.width = min(size.width, visible.width)
+    size.height = min(size.height, visible.height)
+    window.contentResizeIncrements = NSSize(width: 1, height: 1)
+    let current = window.frame
+    var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+    frame.origin = NSPoint(x: current.midX - frame.width / 2, y: current.midY - frame.height / 2)
+    frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
+    frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
+    window.setFrame(frame, display: true, animate: false)
+  }
+
+  /// The stream follows the window (virtual display): any size goes.
+  func followWindowSize() {
+    window?.contentResizeIncrements = NSSize(width: 1, height: 1)
+  }
+
+  /// Tell the host the stream area's pixel size, debounced while resizing.
+  func reportViewerSize(immediately: Bool = false) {
+    sizeReport?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, let window = self.window, let view = self.streamView,
+        self.model.phase == .streaming
+      else { return }
+      let scale = Float(window.backingScaleFactor)
+      let px = view.convertToBacking(view.bounds).size
+      let size = (UInt32(px.width.rounded()), UInt32(px.height.rounded()), scale)
+      guard size.0 > 0, size.1 > 0, self.lastReported.map({ $0 != size }) ?? true else { return }
+      self.lastReported = size
+      NSLog("continuum: viewer size %dx%d @%.0fx", size.0, size.1, scale)
+      self.model.viewerSizeChanged(width: size.0, height: size.1, scale: scale)
+    }
+    sizeReport = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + (immediately ? 0 : 0.3), execute: work)
+  }
+
+  func windowDidResize(_ notification: Notification) { reportViewerSize() }
+  func windowDidEndLiveResize(_ notification: Notification) { reportViewerSize() }
+  func windowDidChangeBackingProperties(_ notification: Notification) { reportViewerSize() }
 
   /// Resize the window to the remote display's aspect ratio, as large as fits.
   func fitToVideo(_ size: CGSize) {
@@ -120,6 +184,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     guard model.phase != .home else { return }
     setTitlebarHidden(!visible)
     streamView?.hudVisible = visible
+  }
+
+  /// Full screen while streaming: no menu bar (and so no Dock, which macOS
+  /// requires along with it) sliding down at the top edge, which belongs to
+  /// the remote desktop and the controls bar.
+  private static let streamingFullScreen: NSApplication.PresentationOptions = [
+    .fullScreen, .hideDock, .hideMenuBar,
+  ]
+
+  func window(
+    _ window: NSWindow,
+    willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions = []
+  ) -> NSApplication.PresentationOptions {
+    guard model.phase != .home else { return proposedOptions }
+    return proposedOptions.subtracting([.autoHideMenuBar, .autoHideDock])
+      .union(Self.streamingFullScreen)
   }
 
   func windowWillClose(_ notification: Notification) {

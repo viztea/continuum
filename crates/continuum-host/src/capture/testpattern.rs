@@ -18,7 +18,8 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
       x: 0,
       y: 0,
       width,
-      height
+      height,
+      is_virtual: false
     },
     DisplayInfo {
       id: 1,
@@ -26,7 +27,8 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
       x: width as i32,
       y: 0,
       width: 1080,
-      height: 1920
+      height: 1920,
+      is_virtual: false
     },
   ];
   let slot = FrameSlot::new(0);
@@ -39,7 +41,9 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
   Source {
     slot,
     description: format!("test pattern {width}x{height}@{fps} + portrait"),
-    displays,
+    displays: super::DisplayRegistry::new(displays),
+    virtual_display: None,
+    audio: None,
     cursor: None
   }
 }

@@ -9,7 +9,7 @@ name = "continuum_viewer"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-continuum-core.workspace = true
+continuum-core = { workspace = true, features = ["opus"] }
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true

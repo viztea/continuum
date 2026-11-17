@@ -25,6 +25,11 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "scre
 tokio = { version = "1", features = ["rt", "macros"] }
 pipewire = { version = "0.10", features = ["v1_0_0"] }
 ash = "0.38"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+serde_json = "1"
+continuum-core = { workspace = true, features = ["opus"] }
 
 [target.'cfg(target_os = "linux")'.build-dependencies]
 bindgen = "0.72"

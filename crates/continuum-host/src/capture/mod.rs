@@ -2,6 +2,7 @@
 //! [`FrameSlot`]. The encoder only ever sees the active display, and never
 //! queues behind a stale frame.
 
+pub mod audio;
 pub mod cursor;
 pub mod testpattern;
 
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use continuum_core::wire::DisplayInfo;
+use continuum_core::wire::{DisplayInfo, ViewerSize};
 
 /// Packed 32-bit pixel layouts (byte order in memory).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -149,10 +150,85 @@ impl FrameSlot {
   }
 }
 
+/// Id of the virtual display that follows the viewer's window (physical
+/// displays are numbered from 0).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const VIRTUAL_DISPLAY_ID: u32 = 1000;
+
+#[derive(Default)]
+struct RegistryInner {
+  list: Vec<DisplayInfo>,
+  generation: u64
+}
+
+/// The displays a source can stream. Changes at runtime when a virtual
+/// display comes and goes; the generation lets the server notice and
+/// re-send the list.
+#[derive(Clone, Default)]
+pub struct DisplayRegistry {
+  inner: Arc<Mutex<RegistryInner>>
+}
+
+impl DisplayRegistry {
+  pub fn new(list: Vec<DisplayInfo>) -> Self {
+    let r = Self::default();
+    r.inner.lock().unwrap().list = list;
+    r
+  }
+
+  pub fn snapshot(&self) -> (Vec<DisplayInfo>, u64) {
+    let g = self.inner.lock().unwrap();
+    (g.list.clone(), g.generation)
+  }
+
+  pub fn get(&self, id: u32) -> Option<DisplayInfo> {
+    let g = self.inner.lock().unwrap();
+    g.list.iter().find(|d| d.id == id).cloned()
+  }
+
+  /// Add or replace a display. Virtual displays are listed first.
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub fn upsert(&self, d: DisplayInfo) {
+    let mut g = self.inner.lock().unwrap();
+    if let Some(cur) = g.list.iter_mut().find(|x| x.id == d.id) {
+      if *cur == d {
+        return;
+      }
+      *cur = d;
+    } else if d.is_virtual {
+      g.list.insert(0, d);
+    } else {
+      g.list.push(d);
+    }
+    g.generation += 1;
+  }
+
+  /// First physical display (fallback when a virtual one goes away).
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub fn first_physical(&self) -> Option<u32> {
+    let g = self.inner.lock().unwrap();
+    g.list.iter().find(|d| !d.is_virtual).map(|d| d.id)
+  }
+}
+
+/// A host display that follows the viewer's window size (a compositor
+/// virtual output), so the stream is pixel-exact and keeps working while
+/// the physical monitors are off.
+pub trait VirtualDisplay: Send + Sync {
+  /// The viewer reported its video area. `first` is the first report of a
+  /// new connection: the virtual display then becomes the active one.
+  fn viewer_size(&self, size: ViewerSize, first: bool);
+  /// The viewer went away; the display is removed after a grace period.
+  fn viewer_left(&self);
+}
+
 pub struct Source {
   pub slot: FrameSlot,
   pub description: String,
-  pub displays: Vec<DisplayInfo>,
+  pub displays: DisplayRegistry,
+  pub virtual_display: Option<Arc<dyn VirtualDisplay>>,
+  /// Host audio output, when the platform can capture it.
+  pub audio: Option<audio::AudioCapture>,
   /// Set when the cursor is captured as metadata (not baked into frames),
   /// so the viewer should draw it.
   pub cursor: Option<cursor::CursorFeed>
@@ -195,6 +271,31 @@ mod tests {
     // back to a display that was already consumed and is static
     slot.select(0);
     assert_eq!(slot.take(Duration::ZERO).unwrap().width, 10);
+  }
+
+  fn info(id: u32, is_virtual: bool) -> DisplayInfo {
+    DisplayInfo {
+      id,
+      name: String::new(),
+      x: 0,
+      y: 0,
+      width: 1,
+      height: 1,
+      is_virtual
+    }
+  }
+
+  #[test]
+  fn registry_lists_virtual_first_and_tracks_changes() {
+    let r = DisplayRegistry::new(vec![info(0, false), info(1, false)]);
+    let g0 = r.snapshot().1;
+    r.upsert(info(VIRTUAL_DISPLAY_ID, true));
+    assert_eq!(r.snapshot().0[0].id, VIRTUAL_DISPLAY_ID);
+    assert!(r.snapshot().1 > g0);
+    let g1 = r.snapshot().1;
+    r.upsert(info(VIRTUAL_DISPLAY_ID, true)); // unchanged
+    assert_eq!(r.snapshot().1, g1);
+    assert_eq!(r.first_physical(), Some(0));
   }
 
   #[test]
