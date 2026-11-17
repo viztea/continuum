@@ -62,6 +62,7 @@ mod ctl {
   pub const TARGET_BITRATE: u8 = 17;
   pub const TILE: u8 = 18;
   pub const LOSSLESS_TILES: u8 = 19;
+  pub const DISPLAY_TIMING: u8 = 20;
 }
 
 mod inp {
@@ -375,7 +376,24 @@ pub enum Control {
   /// invalidations), or stop.
   LosslessTiles {
     enabled: bool
-  }
+  },
+  /// Viewer → host, a few times a second while frame timing is on: when
+  /// the viewer's display refreshes, so the host can send each refresh the
+  /// newest frame that still makes it (see `DisplayTiming`).
+  DisplayTiming(DisplayTiming)
+}
+
+/// The viewer's display refresh, in the host's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayTiming {
+  /// Refresh period.
+  pub period_us: u32,
+  /// A refresh (the next one when sent), host clock.
+  pub vsync_us: u64,
+  /// Capture → ready to present on the viewer (decoded), a high
+  /// percentile: a frame captured at `t` can show at the first refresh
+  /// after `t + ready_us`.
+  pub ready_us: u32
 }
 
 /// One Opus frame of host audio (unreliable). `prev` repeats the previous
@@ -695,6 +713,12 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u8(ctl::LOSSLESS_TILES);
       out.u8(*enabled as u8);
     }
+    Control::DisplayTiming(t) => {
+      out.u8(ctl::DISPLAY_TIMING);
+      out.u32(t.period_us);
+      out.u64(t.vsync_us);
+      out.u32(t.ready_us);
+    }
   }
 }
 
@@ -812,6 +836,13 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       })
     }
     ctl::LOSSLESS_TILES => Control::LosslessTiles { enabled: r.u8()? != 0 },
+    ctl::DISPLAY_TIMING => {
+      let period_us = r.u32()?;
+      if period_us == 0 {
+        return Err(WireError::Invalid);
+      }
+      Control::DisplayTiming(DisplayTiming { period_us, vsync_us: r.u64()?, ready_us: r.u32()? })
+    }
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -937,6 +968,14 @@ mod tests {
     roundtrip(Message::Control {
       reliable_seq: Some(4),
       control: Control::LosslessTiles { enabled: true }
+    });
+    roundtrip(Message::Control {
+      reliable_seq: None,
+      control: Control::DisplayTiming(DisplayTiming {
+        period_us: 16_667,
+        vsync_us: 123_456_789,
+        ready_us: 9_000
+      })
     });
     for inv in [
       tiles::Invalidate::All,

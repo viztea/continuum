@@ -190,6 +190,28 @@ impl Client {
     );
   }
 
+  /// Report this display's refresh (period, the next refresh on the local
+  /// clock) and capture → ready-to-present time, for frame timing. Sent
+  /// once the clocks are synced.
+  pub fn display_timing(&self, period_us: u32, next_vsync_local_us: u64, ready_us: u32) {
+    let vsync = {
+      let guard = self.inner.session.lock().unwrap();
+      guard
+        .as_ref()
+        .and_then(|s| s.clock.local_to_remote(next_vsync_local_us))
+    };
+    if let Some(vsync_us) = vsync {
+      self.send_control(
+        Control::DisplayTiming(continuum_core::wire::DisplayTiming {
+          period_us,
+          vsync_us,
+          ready_us
+        }),
+        false
+      );
+    }
+  }
+
   /// Fill planar 48 kHz stereo output with host audio (silence when there
   /// is none). Called from the audio render thread.
   pub fn read_audio(&self, left: &mut [f32], right: &mut [f32]) {

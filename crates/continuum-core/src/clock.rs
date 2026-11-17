@@ -60,6 +60,13 @@ impl ClockSync {
     self.best.map(|s| s.rtt_us)
   }
 
+  /// Convert a timestamp from the local clock into the remote clock.
+  pub fn local_to_remote(&self, local_us: u64) -> Option<u64> {
+    self
+      .offset_us()
+      .map(|off| (local_us as i64 + off).max(0) as u64)
+  }
+
   /// Convert a timestamp from the remote clock into the local clock.
   pub fn remote_to_local(&self, remote_us: u64) -> Option<u64> {
     self

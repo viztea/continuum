@@ -455,6 +455,18 @@ pub extern "C" fn cn_request_keyframe(client: *const CnClient) {
   with(client, |c| c.request_keyframe());
 }
 
+/// Frame timing: this display's refresh period, its next refresh
+/// (`cn_now_us` clock) and capture → ready-to-present (a high percentile).
+/// Call a few times a second while frame timing is on.
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_report_display_timing(
+  client: *const CnClient, period_us: u32, next_vsync_us: u64, ready_us: u32
+) {
+  with(client, |c| {
+    c.display_timing(period_us, next_vsync_us, ready_us)
+  });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cn_report_decode_time(client: *const CnClient, micros: u64) {
   with(client, |c| c.report_decode_time(micros));

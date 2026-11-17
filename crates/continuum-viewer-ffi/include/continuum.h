@@ -150,6 +150,11 @@ void cn_reset_zoom(const CnClient *client);
 void cn_send_viewer_size(const CnClient *client, uint32_t width, uint32_t height, float scale,
                          uint16_t refresh_hz);
 void cn_report_decode_time(const CnClient *client, uint64_t micros);
+// Frame timing: this display's refresh period, its next refresh (cn_now_us
+// clock) and capture -> ready-to-present (a high percentile). Call a few times
+// a second while frame timing is on.
+void cn_report_display_timing(const CnClient *client, uint32_t period_us, uint64_t next_vsync_us,
+                              uint32_t ready_us);
 void cn_get_stats(const CnClient *client, CnStats *out);
 uint64_t cn_now_us(void);
 

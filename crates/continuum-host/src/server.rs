@@ -19,8 +19,8 @@ use continuum_core::fec::{FecConfig, Fragmenter};
 use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
-  AudioPacket, CURSOR_CHUNK, Control, CursorShapeChunk, CursorState, DisplayList, StreamConfig,
-  frame_flags, kind, shard_bytes_for, tiles
+  AudioPacket, CURSOR_CHUNK, Control, CursorShapeChunk, CursorState, DisplayList, DisplayTiming,
+  StreamConfig, frame_flags, kind, shard_bytes_for, tiles
 };
 use continuum_core::{net, now_us};
 
@@ -70,6 +70,22 @@ pub struct Refine {
   pub frames: u32,
   pub delta: i8,
   pub boost: f32
+}
+
+/// Frame timing: slack kept before the viewer's refresh (decode and network
+/// jitter beyond the reported percentile).
+const TIMING_MARGIN_US: u64 = 2_000;
+
+/// Frame timing: a new frame captured at `capture_us` can wait for the next
+/// one (`source_us` later) when that one still makes the same refresh on the
+/// viewer.
+fn next_makes_same_refresh(t: &DisplayTiming, capture_us: u64, source_us: u64) -> bool {
+  let period = t.period_us as i64;
+  let ready = t.ready_us as i64 + TIMING_MARGIN_US as i64;
+  // Index of the first refresh at or after `x`.
+  let refresh = |x: i64| (x - t.vsync_us as i64 + period - 1).div_euclid(period);
+  let c = capture_us as i64;
+  refresh(c + ready) == refresh(c + source_us as i64 + ready)
 }
 
 /// No refinement for this long after adaptive bitrate cuts (congestion).
@@ -189,7 +205,9 @@ struct Shared {
   /// Configured bitrate: the adaptive bitrate's ceiling.
   max_bps: AtomicU64,
   /// Adaptive bitrate mode (None: off).
-  abr_mode: Mutex<Option<Sensitivity>>
+  abr_mode: Mutex<Option<Sensitivity>>,
+  /// The viewer's display refresh (frame timing) and when it was reported.
+  display_timing: Mutex<Option<(DisplayTiming, Instant)>>
 }
 
 impl Shared {
@@ -383,6 +401,7 @@ fn net_loop(
             }
             let _ = input.send(SinkCmd::Input(InputEvent::ReleaseAll));
             shared.keyframe.store(true, Ordering::Relaxed);
+            *shared.display_timing.lock().unwrap() = None;
             // Each viewer starts at the configured bitrate.
             let max = shared.max_bps.load(Ordering::Relaxed);
             let abr = *shared.abr_mode.lock().unwrap();
@@ -433,6 +452,9 @@ fn net_loop(
                   log::debug!("viewer clipboard: kind {kind}, {} bytes", data.len());
                   let _ = tx.send((kind, data));
                 }
+              }
+              Some(Incoming::Control(Control::DisplayTiming(t))) => {
+                *shared.display_timing.lock().unwrap() = Some((t, Instant::now()));
               }
               Some(Incoming::Control(Control::LosslessTiles { enabled })) => {
                 log::info!(
@@ -755,6 +777,8 @@ struct Stats {
   /// New frames: capture → encode start (sum, sum of squares, max, count).
   /// Its spread is uneven frame pacing, which shows as judder.
   wait: (u64, u64, u64, u32),
+  /// New frames skipped by frame timing (a newer one made the same refresh).
+  held: u32,
   since: Option<Instant>
 }
 
@@ -781,7 +805,7 @@ impl Stats {
       log::info!(
         "{:.1} fps, {:.1} Mbps, encode avg {:.2} ms / max {:.2} ms, first part after {:.2} ms, \
          {:.1} parts/frame, {} keyframes, target {:.1} Mbps, FEC {:.0}%, new frames wait {:.2} ± \
-         {:.2} ms (max {:.2})",
+         {:.2} ms (max {:.2}), {} held for frame timing",
         self.frames as f64 / secs,
         self.bytes as f64 * 8.0 / secs / 1e6,
         self.encode_us as f64 / n / 1000.0,
@@ -793,7 +817,8 @@ impl Stats {
         self.fec * 100.0,
         self.wait_avg_ms(),
         self.wait_sd_ms(),
-        self.wait.2 as f64 / 1000.0
+        self.wait.2 as f64 / 1000.0,
+        self.held
       );
       *self = Self::default();
     }
@@ -848,6 +873,10 @@ fn video_loop(
   let mut motion_gap = interval;
   let mut rc_fps = enc_cfg.fps;
   let mut rc_checked = Instant::now();
+  let mut last_fresh_encode: Option<Instant> = None;
+  // Frame timing: a new frame held back because the next one will still
+  // make the same refresh on the viewer (encoded anyway if none comes).
+  let mut hold_until: Option<Instant> = None;
   // Frames still owed for a requested refresh wave. While > 0 the last frame
   // is re-encoded even if the screen is static, so a damaged picture heals.
   let mut refresh_left: u32 = 0;
@@ -894,7 +923,9 @@ fn video_loop(
   loop {
     let tail = tail_until.is_some_and(|t| Instant::now() < t);
     let wait = if pending {
-      fresh_due.saturating_duration_since(Instant::now())
+      hold_until
+        .map_or(fresh_due, |h| h.max(fresh_due))
+        .saturating_duration_since(Instant::now())
     } else if refresh_left > 0 || refine_left > 0 || tail {
       next_due.saturating_duration_since(Instant::now())
     } else {
@@ -912,11 +943,25 @@ fn video_loop(
       if let Some(t) = last_fresh_at {
         let gap = at.duration_since(t).min(Duration::from_millis(100));
         fresh_gap = fresh_gap.mul_f32(0.875) + gap.mul_f32(0.125);
-        if gap < Duration::from_millis(40) {
-          motion_gap = motion_gap.mul_f32(0.9) + gap.mul_f32(0.1);
-        }
       }
       last_fresh_at = Some(at);
+      hold_until = None;
+      let timing = shared
+        .display_timing
+        .lock()
+        .unwrap()
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(1))
+        .map(|(t, _)| t);
+      if let Some(t) = timing {
+        let source_us = fresh_gap.as_micros() as u64;
+        // Only when frames come clearly faster than the viewer refreshes.
+        if source_us * 3 / 2 < t.period_us as u64 &&
+          next_makes_same_refresh(&t, f.capture_us, source_us)
+        {
+          hold_until = Some(at + Duration::from_micros(source_us * 5 / 4));
+          stats.held += 1;
+        }
+      }
       pending = true;
       add_damage(&mut damage, &d);
       if !cfg.idle_tail.is_zero() {
@@ -1075,7 +1120,7 @@ fn video_loop(
     let tail_now = tail_until.is_some_and(|t| now < t) &&
       last_fresh_at.is_none_or(|t| now.duration_since(t) >= fresh_gap.mul_f32(1.5));
     let flush = (refresh_left > 0 || refine_left > 0 || tail_now) && now >= next_due;
-    let fresh_ready = pending && now >= fresh_due;
+    let fresh_ready = pending && now >= fresh_due && hold_until.is_none_or(|h| now >= h);
     if !force_key && !recovered && !flush && !fresh_ready {
       continue;
     }
@@ -1090,6 +1135,15 @@ fn video_loop(
     if pending {
       fresh_due = now + interval.mul_f32(0.9);
       next_due = now + fill;
+      // The encoded frame rate (not the source's: frame timing skips some).
+      if let Some(t) = last_fresh_encode {
+        let gap = now.duration_since(t);
+        if gap < Duration::from_millis(40) {
+          motion_gap = motion_gap.mul_f32(0.9) + gap.mul_f32(0.1);
+        }
+      }
+      last_fresh_encode = Some(now);
+      hold_until = None;
     } else {
       next_due = (next_due + fill).max(now + fill.mul_f32(0.9));
     }
@@ -1339,5 +1393,29 @@ fn video_loop(
         dirty.subtract(&refine_mask);
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod timing_tests {
+  use super::*;
+
+  #[test]
+  fn holds_a_frame_only_if_the_next_still_makes_the_refresh() {
+    // Viewer refreshes every 16 ms at 1000, 1016, ...; frames take 6 ms
+    // (+2 ms margin) to be ready; the source runs every 8 ms.
+    let t = DisplayTiming {
+      period_us: 16_000,
+      vsync_us: 1_000_000,
+      ready_us: 6_000
+    };
+    let ms = |m: u64| 1_000_000 + m * 1000;
+    // Captured at +0: ready by +8 → refresh +16. The next (+8) is ready
+    // by +16 → also refresh +16: hold this one.
+    assert!(next_makes_same_refresh(&t, ms(0), 8_000));
+    // Captured at +8: next (+16) would only make refresh +32: send.
+    assert!(!next_makes_same_refresh(&t, ms(8), 8_000));
+    // Refresh times before the reported one work too.
+    assert!(next_makes_same_refresh(&t, ms(0) - 32_000, 8_000));
   }
 }
