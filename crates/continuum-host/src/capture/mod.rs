@@ -212,6 +212,12 @@ impl DisplayRegistry {
   }
 }
 
+/// Told what's being streamed: `Some(display)` while a viewer watches it,
+/// `None` when nobody is.
+pub trait StreamHooks: Send + Sync {
+  fn streaming(&self, display: Option<u32>);
+}
+
 /// A host display that follows the viewer's window size (a compositor
 /// virtual output), so the stream is pixel-exact and keeps working while
 /// the physical monitors are off.
@@ -232,6 +238,8 @@ pub struct Source {
   pub audio: Option<audio::AudioCapture>,
   /// Host clipboard, when the platform can watch it.
   pub clipboard: Option<clipboard::ClipboardChannel>,
+  /// Platform reactions to what's streamed (VRR off on that monitor).
+  pub hooks: Option<Arc<dyn StreamHooks>>,
   /// Set when the cursor is captured as metadata (not baked into frames),
   /// so the viewer should draw it.
   pub cursor: Option<cursor::CursorFeed>

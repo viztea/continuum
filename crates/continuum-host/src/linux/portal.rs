@@ -206,7 +206,7 @@ async fn open_portal(
 /// `audio_bitrate`: capture the default output as Opus at this rate.
 pub fn start(
   fps: u32, zero_copy: bool, virtual_display: bool, audio_bitrate: Option<i32>, clipboard: bool,
-  move_windows: bool, libei: bool
+  move_windows: bool, libei: bool, vrr_off: bool
 ) -> Result<(Source, Box<dyn InputSink>)> {
   let rt = tokio::runtime::Builder::new_current_thread()
     .enable_all()
@@ -290,6 +290,9 @@ pub fn start(
     wheel: WheelAccumulator::default()
   };
   let n = registry.snapshot().0.len();
+  let hooks = vrr_off.then(|| {
+    super::vrr::VrrGuard::new(&registry.snapshot().0) as Arc<dyn crate::capture::StreamHooks>
+  });
   Ok((
     Source {
       slot,
@@ -301,6 +304,7 @@ pub fn start(
       virtual_display: kwin.map(|k| k as Arc<dyn VirtualDisplay>),
       audio: audio_bitrate.and_then(super::audio::start),
       clipboard: clipboard.then(super::clipboard::start).flatten(),
+      hooks,
       cursor
     },
     Box::new(sink)
@@ -930,8 +934,9 @@ impl PortalInput {
         let Some(t) = self.targets.get(active as usize) else {
           return true;
         };
-        let gx = t.x + (x as f64).clamp(0.0, 1.0) * (t.w - 0.5);
-        let gy = t.y + (y as f64).clamp(0.0, 1.0) * (t.h - 0.5);
+        let (ox, oy) = eis.region_origin(t.x, t.y, t.w, t.h).unwrap_or((t.x, t.y));
+        let gx = ox + (x as f64).clamp(0.0, 1.0) * (t.w - 0.5);
+        let gy = oy + (y as f64).clamp(0.0, 1.0) * (t.h - 0.5);
         eis.motion_abs(gx as f32, gy as f32)
       }
       InputEvent::MoveRel { dx, dy } => eis.motion_rel(dx, dy),

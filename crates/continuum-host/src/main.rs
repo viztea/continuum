@@ -7,6 +7,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod linux;
 mod server;
+mod shutdown;
 mod trust;
 
 use std::net::SocketAddr;
@@ -24,6 +25,26 @@ enum SourceKind {
   Testpattern,
   /// xdg-desktop-portal ScreenCast + RemoteDesktop via PipeWire (Linux)
   Portal
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AbrArg {
+  /// Back off on light loss or queueing (wired / good Wi-Fi).
+  Sensitive,
+  /// Tolerate more loss and jitter before backing off, and back off gently
+  /// (flaky Wi-Fi).
+  Relaxed,
+  /// Fixed bitrate.
+  Off
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Aq {
+  Off,
+  /// Spatial: more bits to flat areas and edges within a frame.
+  Spatial,
+  /// Spatial plus temporal (static regions accumulate quality).
+  Temporal
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -127,6 +148,24 @@ struct Args {
   /// so splitting gains nothing. Worth trying on GPUs where they stream.
   #[arg(long, default_value_t = 1)]
   slices: u32,
+  /// Direct NVENC preset: 1 (fastest) to 7 (best quality per bit, slowest).
+  #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=7))]
+  nvenc_preset: u8,
+  /// Keep encoding the last frame for this long after the screen stops
+  /// changing (tiny P-frames), so the viewer's pipeline stays warm. 0 = off.
+  #[arg(long, default_value_t = 150)]
+  idle_tail_ms: u32,
+  /// Adaptive bitrate (the ceiling is --bitrate-mbps).
+  #[arg(long, value_enum, default_value_t = AbrArg::Sensitive)]
+  abr: AbrArg,
+  /// Lowest QP (highest quality) the encoder may use, 0-51; 0 = no floor.
+  /// Caps how big frames (keyframes, refinement) can get, which smooths
+  /// bursts on the network. Direct NVENC only.
+  #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(0..=51))]
+  min_qp: u8,
+  /// Direct NVENC adaptive quantization.
+  #[arg(long, value_enum, default_value_t = Aq::Off)]
+  aq: Aq,
   /// Use FFmpeg's NVENC wrapper instead of driving NVENC directly (no
   /// per-slice sending).
   #[arg(long)]
@@ -139,6 +178,10 @@ struct Args {
   /// a KWin virtual output; needs `--install-desktop-file` once).
   #[arg(long)]
   no_virtual_display: bool,
+  /// Press Enter on the host (KWin fake input), e.g. to accept a dialog
+  /// while the monitors are off, then exit.
+  #[arg(long)]
+  press_enter: bool,
   /// Install the .desktop file that lets KWin grant this binary the
   /// virtual-display and pointer protocols, then exit.
   #[arg(long)]
@@ -155,6 +198,10 @@ struct Args {
   /// (default: move them onto it while streaming, and back afterwards).
   #[arg(long)]
   no_move_windows: bool,
+  /// Leave variable refresh rate alone (default: off on a physical monitor
+  /// while it's streamed, for an even capture cadence; restored afterwards).
+  #[arg(long)]
+  keep_vrr: bool,
   /// Inject input through the portal's D-Bus calls instead of libei.
   #[arg(long)]
   no_libei: bool,
@@ -308,6 +355,7 @@ fn install_service() -> Result<()> {
 
 fn main() -> Result<()> {
   env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+  shutdown::install();
   let args = Args::parse();
   if args.install_service {
     #[cfg(target_os = "linux")]
@@ -317,6 +365,16 @@ fn main() -> Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     anyhow::bail!("--install-service is for Linux (systemd)");
+  }
+  if args.press_enter {
+    #[cfg(target_os = "linux")]
+    {
+      linux::kwin::press_enter()?;
+      println!("pressed Enter");
+      return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("--press-enter is for KDE Plasma on Linux");
   }
   if args.install_desktop_file {
     #[cfg(target_os = "linux")]
@@ -358,7 +416,8 @@ fn main() -> Result<()> {
         (!args.no_audio).then_some(args.audio_kbps.clamp(16, 510) as i32 * 1000),
         !args.no_clipboard,
         !args.no_move_windows,
-        !args.no_libei
+        !args.no_libei,
+        !args.keep_vrr
       )?
     }
     #[cfg(not(target_os = "linux"))]
@@ -382,16 +441,26 @@ fn main() -> Result<()> {
       args.yuv444 && codec == Codec::Hevc
     },
     slices: args.slices.clamp(1, 32),
-    direct_nvenc: !args.no_direct_nvenc
+    direct_nvenc: !args.no_direct_nvenc,
+    nvenc_preset: args.nvenc_preset,
+    min_qp: args.min_qp,
+    aq_spatial: args.aq != Aq::Off,
+    aq_temporal: args.aq == Aq::Temporal
   };
   let server_cfg = server::ServerConfig {
     bind: args.bind,
     max_datagram: args.mtu,
     parity_ratio: args.fec,
+    idle_tail: std::time::Duration::from_millis(args.idle_tail_ms as u64),
     pace_bps: args
       .pace_mbps
       .map(|m| m as u64 * 1_000_000)
-      .unwrap_or((bitrate * 4).max(200_000_000))
+      .unwrap_or((bitrate * 4).max(200_000_000)),
+    abr: match args.abr {
+      AbrArg::Sensitive => Some(continuum_core::abr::Sensitivity::Sensitive),
+      AbrArg::Relaxed => Some(continuum_core::abr::Sensitivity::Relaxed),
+      AbrArg::Off => None
+    }
   };
 
   let _mdns = if args.no_mdns {

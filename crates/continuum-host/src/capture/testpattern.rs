@@ -45,6 +45,7 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
     virtual_display: None,
     audio: None,
     clipboard: None,
+    hooks: None,
     cursor: None
   }
 }

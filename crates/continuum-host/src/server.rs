@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use continuum_core::abr::{RateController, Report};
+use continuum_core::abr::{RateController, Report, Sensitivity};
 use continuum_core::clipboard::{self, ClipboardAssembler};
 use continuum_core::crypto::{Identity, Responder, fingerprint};
 use continuum_core::fec::{FecConfig, Fragmenter};
@@ -28,7 +28,7 @@ use crate::capture::audio::EncodedAudio;
 use crate::capture::clipboard::Content;
 use crate::capture::cursor::{CursorFeed, CursorPos};
 use crate::capture::{
-  DisplayRegistry, Frame, FrameSlot, Source, VIRTUAL_DISPLAY_ID, VirtualDisplay
+  DisplayRegistry, Frame, FrameSlot, Source, StreamHooks, VIRTUAL_DISPLAY_ID, VirtualDisplay
 };
 use crate::encode::{EncodedPart, EncoderConfig, VideoEncoder, open_encoder};
 use crate::input::{InputSink, SinkCmd};
@@ -38,7 +38,11 @@ pub struct ServerConfig {
   pub bind: SocketAddr,
   pub max_datagram: usize,
   pub parity_ratio: f32,
-  pub pace_bps: u64
+  pub pace_bps: u64,
+  /// Keep encoding the last frame this long after the screen stops changing.
+  pub idle_tail: Duration,
+  /// Adaptive bitrate (None: fixed at the configured bitrate).
+  pub abr: Option<Sensitivity>
 }
 
 const PEER_TIMEOUT_US: u64 = 5_000_000;
@@ -150,7 +154,9 @@ struct Shared {
   /// Encoded video bytes sent so far (adaptive bitrate's actual rate).
   sent_bytes: AtomicU64,
   /// Configured bitrate: the adaptive bitrate's ceiling.
-  max_bps: AtomicU64
+  max_bps: AtomicU64,
+  /// Adaptive bitrate mode (None: off).
+  abr_mode: Mutex<Option<Sensitivity>>
 }
 
 impl Shared {
@@ -171,6 +177,7 @@ pub fn run(
   );
   let shared = Arc::new(Shared::default());
   shared.max_bps.store(enc_cfg.bitrate, Ordering::Relaxed);
+  *shared.abr_mode.lock().unwrap() = cfg.abr;
   shared.target_bps.store(enc_cfg.bitrate, Ordering::Relaxed);
   shared
     .fec_ratio
@@ -214,7 +221,9 @@ pub fn run(
       cursor: source.cursor.clone(),
       virt: source.virtual_display.clone(),
       audio_active,
-      clipboard_remote
+      clipboard_remote,
+      hooks: source.hooks.clone(),
+      hooks_told: Mutex::new(None)
     };
     std::thread::Builder::new()
       .name("net".into())
@@ -241,7 +250,10 @@ struct Displays {
   /// Host audio capture switch: on while a viewer wants audio.
   audio_active: Option<Arc<AtomicBool>>,
   /// Puts viewer clipboard text on the host clipboard.
-  clipboard_remote: Option<mpsc::Sender<Content>>
+  clipboard_remote: Option<mpsc::Sender<Content>>,
+  hooks: Option<Arc<dyn StreamHooks>>,
+  /// Last value given to `hooks` (outer None: never told).
+  hooks_told: Mutex<Option<Option<u32>>>
 }
 
 impl Displays {
@@ -340,7 +352,8 @@ fn net_loop(
             shared.keyframe.store(true, Ordering::Relaxed);
             // Each viewer starts at the configured bitrate.
             let max = shared.max_bps.load(Ordering::Relaxed);
-            *shared.abr.lock().unwrap() = Some(RateController::new(max));
+            let abr = *shared.abr_mode.lock().unwrap();
+            *shared.abr.lock().unwrap() = abr.map(|s| RateController::with_sensitivity(max, s));
             shared.target_bps.store(max, Ordering::Relaxed);
             log::info!("viewer {} connected from {from}", fingerprint(&key));
           }
@@ -490,6 +503,16 @@ fn net_loop(
 
     // Timers: retransmits, pings, liveness.
     let mut guard = shared.peer.lock().unwrap();
+    if let Some(h) = &displays.hooks {
+      let now_streaming = guard.as_ref().map(|_| displays.slot.active());
+      let mut told = displays.hooks_told.lock().unwrap();
+      if *told != Some(now_streaming) {
+        *told = Some(now_streaming);
+        // kscreen-doctor takes ~50 ms; keep it off the network thread.
+        let h = h.clone();
+        std::thread::spawn(move || h.streaming(now_streaming));
+      }
+    }
     if let Some(a) = &displays.audio_active {
       a.store(
         guard.as_ref().is_some_and(|p| p.audio_enabled),
@@ -747,6 +770,10 @@ fn video_loop(
   // Frames still owed for a requested refresh wave. While > 0 the last frame
   // is re-encoded even if the screen is static, so a damaged picture heals.
   let mut refresh_left: u32 = 0;
+  // After the last new frame, keep re-encoding it at the frame-rate cap for
+  // a short while (tiny P-frames). The viewer's decode/present pipeline
+  // then doesn't go cold, so the first frame after a pause isn't slow.
+  let mut tail_until: Option<Instant> = None;
   // Bitrate the encoder currently runs at (adaptive bitrate applies the
   // controller's target when the encoder supports live changes).
   let mut applied_bps = enc_cfg.bitrate;
@@ -756,7 +783,8 @@ fn video_loop(
   let mut encoder_base: u32 = 0;
 
   loop {
-    let wait = if pending || refresh_left > 0 {
+    let tail = tail_until.is_some_and(|t| Instant::now() < t);
+    let wait = if pending || refresh_left > 0 || tail {
       next_due.saturating_duration_since(Instant::now())
     } else {
       Duration::from_millis(20)
@@ -764,6 +792,9 @@ fn video_loop(
     let fresh = source.slot.take(wait.max(Duration::from_micros(200)));
     if let Some(f) = fresh {
       pending = true;
+      if !cfg.idle_tail.is_zero() {
+        tail_until = Some(Instant::now() + cfg.idle_tail);
+      }
       if let Some(old) = last.replace(f) {
         source.slot.recycle(old);
       }
@@ -805,7 +836,7 @@ fn video_loop(
       }
     }
     let now = Instant::now();
-    let flush = refresh_left > 0 && now >= next_due;
+    let flush = (refresh_left > 0 || tail_until.is_some_and(|t| now < t)) && now >= next_due;
     if !force_key && !recovered && !flush && (!pending || now < next_due) {
       continue;
     }

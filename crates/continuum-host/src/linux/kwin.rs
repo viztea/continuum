@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,29 @@ const GRACE: Duration = Duration::from_secs(10);
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
 const DESKTOP_FILE: &str = "dev.continuum.host.desktop";
+
+/// Press and release Enter through KWin's fake input (this binary is
+/// granted it by the `.desktop` file). For answering a dialog on a host whose
+/// monitors are off, e.g. the portal's "Remote Control Requested".
+pub fn press_enter() -> Result<()> {
+  let conn = Connection::connect_to_env().context("no Wayland session")?;
+  let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+  let qh = queue.handle();
+  let fake = globals
+    .bind::<OrgKdeKwinFakeInput, _, _>(&qh, 4..=5, ())
+    .context("KWin didn't grant org_kde_kwin_fake_input (run --install-desktop-file)")?;
+  fake.authenticate("Continuum".into(), "Answer a dialog".into());
+  const KEY_ENTER: u32 = 28;
+  fake.keyboard_key(KEY_ENTER, 1);
+  fake.keyboard_key(KEY_ENTER, 0);
+  let mut state = State {
+    xdg_manager: None,
+    outputs: HashMap::new(),
+    events: Vec::new()
+  };
+  queue.roundtrip(&mut state)?;
+  Ok(())
+}
 
 /// Write the `.desktop` file that grants this executable the privileged KWin
 /// protocols. KWin matches its `Exec` against the client's executable path,
@@ -200,6 +224,15 @@ impl KwinVirtual {
     registry.upsert(placeholder());
     let geometry = Arc::new(Mutex::new(None));
     let (tx, rx) = mpsc::channel();
+    let windows_moved = Arc::new(AtomicBool::new(false));
+    {
+      let moved = windows_moved.clone();
+      crate::shutdown::on_exit(move || {
+        if moved.swap(false, Ordering::Relaxed) {
+          restore_windows();
+        }
+      });
+    }
     let mut manager = Manager {
       conn: conn.clone(),
       screencast,
@@ -211,7 +244,7 @@ impl KwinVirtual {
       refresh_hz: fps.clamp(30, 240),
       kscreen: in_path("kscreen-doctor"),
       move_windows,
-      windows_moved: false,
+      windows_moved: windows_moved.clone(),
       current: None,
       generation: 0
     };
@@ -459,7 +492,8 @@ struct Manager {
   kscreen: bool,
   /// Move windows onto the virtual display while streaming, and back.
   move_windows: bool,
-  windows_moved: bool,
+  /// Shared with the exit hook, which puts windows back on SIGTERM.
+  windows_moved: Arc<AtomicBool>,
   current: Option<Stream>,
   generation: u64
 }
@@ -717,8 +751,10 @@ impl Manager {
         remove_stale_modes(&name, (w, h), hz);
       }
       // Once the output has its final size, bring the desktop onto it.
-      if self.move_windows && !self.windows_moved {
-        self.windows_moved = move_windows_to(&name);
+      if self.move_windows && !self.windows_moved.load(Ordering::Relaxed) {
+        self
+          .windows_moved
+          .store(move_windows_to(&name), Ordering::Relaxed);
       }
       return;
     }
@@ -763,7 +799,7 @@ impl Manager {
   fn close_current(&mut self) {
     // Put windows back on their monitors before the output disappears
     // (KWin would otherwise pile them onto one).
-    if std::mem::take(&mut self.windows_moved) {
+    if self.windows_moved.swap(false, Ordering::Relaxed) {
       restore_windows();
     }
     if let Some(s) = self.current.take() {

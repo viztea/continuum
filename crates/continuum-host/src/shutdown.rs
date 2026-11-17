@@ -1,0 +1,45 @@
+//! Clean exit on SIGTERM/SIGINT (`systemctl stop`, Ctrl-C): registered
+//! restores run first (VRR policy, windows moved to the virtual display),
+//! so stopping the host leaves the desktop as it found it.
+
+use std::sync::Mutex;
+
+type Hook = Box<dyn FnOnce() + Send>;
+static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+/// Run `f` when the host is asked to exit.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn on_exit(f: impl FnOnce() + Send + 'static) {
+  HOOKS.lock().unwrap().push(Box::new(f));
+}
+
+/// Call first in `main`, before any other thread exists: the signals are
+/// blocked everywhere and taken by one thread with `sigwait`.
+#[cfg(unix)]
+pub fn install() {
+  // SAFETY: plain libc signal-mask calls on a local sigset.
+  unsafe {
+    let mut set: libc::sigset_t = std::mem::zeroed();
+    libc::sigemptyset(&mut set);
+    libc::sigaddset(&mut set, libc::SIGTERM);
+    libc::sigaddset(&mut set, libc::SIGINT);
+    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    let _ = std::thread::Builder::new()
+      .name("signals".into())
+      .spawn(move || {
+        let mut sig = 0;
+        libc::sigwait(&set, &mut sig);
+        log::info!("signal {sig}: cleaning up");
+        let hooks = std::mem::take(&mut *HOOKS.lock().unwrap());
+        for h in hooks {
+          h();
+        }
+        // _exit, not exit: C atexit handlers (CUDA, NVENC, PipeWire) can
+        // deadlock against threads still using them.
+        libc::_exit(0);
+      });
+  }
+}
+
+#[cfg(not(unix))]
+pub fn install() {}

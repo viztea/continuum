@@ -5,3 +5,4 @@ pub mod gpu;
 pub mod kwin;
 pub mod nvenc;
 pub mod portal;
+pub mod vrr;

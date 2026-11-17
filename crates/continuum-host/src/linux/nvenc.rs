@@ -82,12 +82,51 @@ const PROFILE_HEVC_FREXT: GUID = guid(
   0x453c,
   [0x9c, 0xbd, 0xb6, 0x16, 0xbd, 0x62, 0x13, 0x41]
 );
-const PRESET_P1: GUID = guid(
-  0xfc0a8d3e,
-  0x45f8,
-  0x4cf8,
-  [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf]
-);
+/// NVENC presets P1 (fastest) .. P7 (slowest, best quality).
+const PRESETS: [GUID; 7] = [
+  guid(
+    0xfc0a8d3e,
+    0x45f8,
+    0x4cf8,
+    [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf]
+  ),
+  guid(
+    0xf581cfb8,
+    0x88d6,
+    0x4381,
+    [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab]
+  ),
+  guid(
+    0x36850110,
+    0x3a07,
+    0x441f,
+    [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6]
+  ),
+  guid(
+    0x90a7b826,
+    0xdf06,
+    0x4862,
+    [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]
+  ),
+  guid(
+    0x21c6e6b4,
+    0x297a,
+    0x4cba,
+    [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]
+  ),
+  guid(
+    0x8e75c279,
+    0x6299,
+    0x4ab6,
+    [0x83, 0x02, 0x0b, 0x21, 0x5a, 0x33, 0x5c, 0xf5]
+  ),
+  guid(
+    0x84848c12,
+    0x6f71,
+    0x4c13,
+    [0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74]
+  )
+];
 
 const SUCCESS: NVENCSTATUS = _NVENCSTATUS_NV_ENC_SUCCESS;
 const LOCK_BUSY: NVENCSTATUS = _NVENCSTATUS_NV_ENC_ERR_LOCK_BUSY;
@@ -176,6 +215,11 @@ pub struct NvencEncoder {
   rfi: bool,
   /// HEVC 4:4:4 (Range Extensions profile).
   yuv444: bool,
+  preset: GUID,
+  /// Average QP over a stats window: (sum, frames, window start).
+  qp: (u64, u32, Instant),
+  /// "P1", "P4 + spatial AQ", ... for logs.
+  quality_label: String,
   /// The session's configuration, kept to reconfigure the bitrate live.
   /// `init.encodeConfig` points into `config`.
   config: Box<NV_ENC_CONFIG>,
@@ -244,6 +288,17 @@ impl NvencEncoder {
           .filter(|_| cfg.codec == Codec::H264 && !cfg.invalidation),
         rfi: false,
         yuv444: false,
+        preset: PRESETS[cfg.nvenc_preset.clamp(1, 7) as usize - 1],
+        qp: (0, 0, Instant::now()),
+        quality_label: format!(
+          "P{}{}",
+          cfg.nvenc_preset.clamp(1, 7),
+          match (cfg.aq_spatial || cfg.aq_temporal, cfg.aq_temporal) {
+            (true, true) => " + spatial/temporal AQ",
+            (true, false) => " + spatial AQ",
+            _ => ""
+          }
+        ),
         config: Box::default(),
         init: NV_ENC_INITIALIZE_PARAMS::default(),
         fps: cfg.fps,
@@ -258,9 +313,10 @@ impl NvencEncoder {
       enc.pop();
       r?;
       log::info!(
-        "encoder direct NVENC {:?}{} {}x{}@{} {} Mbps, {} slices{}, zero-copy input, {}",
+        "encoder direct NVENC {:?}{} {} {}x{}@{} {} Mbps, {} slices{}, zero-copy input, {}",
         cfg.codec,
         if enc.yuv444 { " 4:4:4" } else { "" },
+        enc.quality_label,
         frame.width,
         frame.height,
         cfg.fps,
@@ -363,7 +419,7 @@ impl NvencEncoder {
       check(
         nv!(
           self.api,
-          nvEncGetEncodePresetConfigEx(self.encoder, codec, PRESET_P1, tuning, &mut preset)
+          nvEncGetEncodePresetConfigEx(self.encoder, codec, self.preset, tuning, &mut preset)
         ),
         "preset config"
       )?;
@@ -386,6 +442,21 @@ impl NvencEncoder {
       rc.multiPass = _NV_ENC_MULTI_PASS_NV_ENC_MULTI_PASS_DISABLED;
       rc.set_zeroReorderDelay(1);
       rc.set_enableLookahead(0);
+      if cfg.min_qp > 0 {
+        // Quality floor: frames can't get bigger than this QP allows.
+        rc.set_enableMinQP(1);
+        let q = cfg.min_qp as u32;
+        rc.minQP = NV_ENC_QP { qpInterP: q, qpInterB: q, qpIntra: q };
+      }
+      if cfg.aq_spatial || cfg.aq_temporal {
+        // Spend bits where the eye notices (flat areas, text edges) rather
+        // than evenly; strength 0 = auto.
+        rc.set_enableAQ(1);
+        rc.set_aqStrength(0);
+      }
+      if cfg.aq_temporal {
+        rc.set_enableTemporalAQ(1);
+      }
 
       let slice_mode = 3; // fixed number of slices per picture
       let slice_data = self.slices;
@@ -442,7 +513,7 @@ impl NvencEncoder {
       self.init = NV_ENC_INITIALIZE_PARAMS {
         version: INITIALIZE_PARAMS_VER,
         encodeGUID: codec,
-        presetGUID: PRESET_P1,
+        presetGUID: self.preset,
         encodeWidth: self.width,
         encodeHeight: self.height,
         darWidth: self.width,
@@ -477,6 +548,21 @@ impl NvencEncoder {
       )?;
       self.bitstream = bs.bitstreamBuffer;
       Ok(())
+    }
+  }
+
+  /// Average QP per 5 s (quality at a given bitrate: lower is better).
+  fn note_qp(&mut self, qp: u32) {
+    self.qp.0 += qp as u64;
+    self.qp.1 += 1;
+    if self.qp.2.elapsed() >= Duration::from_secs(5) {
+      log::info!(
+        "NVENC {}: average QP {:.1} over {} frames",
+        self.quality_label,
+        self.qp.0 as f64 / self.qp.1.max(1) as f64,
+        self.qp.1
+      );
+      self.qp = (0, 0, Instant::now());
     }
   }
 
@@ -600,6 +686,9 @@ impl NvencEncoder {
         check(status, "lock bitstream")?;
         let size = lock.bitstreamSizeInBytes as usize;
         let done = blocking || lock.numSlices >= self.slices;
+        if done {
+          self.note_qp(lock.frameAvgQP);
+        }
         if trace {
           log::debug!(
             "NVENC readback t={}us slices={} bytes={} hwStatus={} done={done}",

@@ -133,6 +133,24 @@ impl Eis {
     Ok(Eis { conn, inner, alive })
   }
 
+  /// Origin (logical, global) of the absolute device's region for a
+  /// `w`×`h` output, nearest to `(x, y)` if several match. Regions track the
+  /// live layout; portal stream positions are as of session start.
+  pub fn region_origin(&self, x: f64, y: f64, w: f64, h: f64) -> Option<(f64, f64)> {
+    let g = self.inner.lock().unwrap();
+    g.devices
+      .values()
+      .filter(|d| d.device.has_capability(DeviceCapability::PointerAbsolute))
+      .flat_map(|d| d.device.regions())
+      .filter(|r| (r.width as f64 - w).abs() <= 2.0 && (r.height as f64 - h).abs() <= 2.0)
+      .map(|r| {
+        let (dx, dy) = (r.x as f64 - x, r.y as f64 - y);
+        (dx * dx + dy * dy, (r.x as f64, r.y as f64))
+      })
+      .min_by(|a, b| a.0.total_cmp(&b.0))
+      .map(|(_, o)| o)
+  }
+
   pub fn alive(&self) -> bool {
     self.alive.load(Ordering::Relaxed)
   }

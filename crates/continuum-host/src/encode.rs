@@ -35,7 +35,18 @@ pub struct EncoderConfig {
   pub slices: u32,
   /// Use the direct NVENC encoder (sub-frame output) for GPU frames.
   #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-  pub direct_nvenc: bool
+  pub direct_nvenc: bool,
+  /// Lowest QP allowed (0: no floor). Direct NVENC.
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub min_qp: u8,
+  /// Direct NVENC preset, 1 (fastest) to 7 (best quality).
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub nvenc_preset: u8,
+  /// Direct NVENC adaptive quantization: spatial, and also temporal.
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub aq_spatial: bool,
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub aq_temporal: bool
 }
 
 /// A piece of an encoded frame, handed out as soon as it exists.

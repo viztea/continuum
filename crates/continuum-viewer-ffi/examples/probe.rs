@@ -5,10 +5,10 @@
 //!
 //! `CONTINUUM_PROBE_WIGGLE=1` sweeps the host pointer diagonally across the
 //! middle of the screen (motion only: no clicks or keys) to test injection.
-//! `CONTINUUM_PROBE_SELECT=<id>` switches to that display after 2 s.
-//! `CONTINUUM_PROBE_CURSOR=1` prints the host cursor position updates.
-//! `CONTINUUM_PROBE_SIZE=<w>x<h>@<scale>[,<w>x<h>@<scale> after 4 s]` reports
-//! a viewer size (the host sizes its virtual display to it).
+//! `CONTINUUM_PROBE_SELECT=<id>` switches to that display right after
+//! connecting. `CONTINUUM_PROBE_CURSOR=1` prints the host cursor position
+//! updates. `CONTINUUM_PROBE_SIZE=<w>x<h>@<scale>[,<w>x<h>@<scale> after 4 s]`
+//! reports a viewer size (the host sizes its virtual display to it).
 
 use std::fs::File;
 use std::io::Write;
@@ -93,6 +93,14 @@ fn main() -> anyhow::Result<()> {
     eprintln!("reporting viewer size {w}x{h} @{s}");
     client.viewer_size(w, h, s, 0);
   }
+  let select: Option<u32> = std::env::var("CONTINUUM_PROBE_SELECT")
+    .ok()
+    .and_then(|s| s.parse().ok());
+  if let Some(id) = select {
+    std::thread::sleep(Duration::from_millis(700));
+    eprintln!("selecting display {id}");
+    client.select_display(id);
+  }
   if std::env::var_os("CONTINUUM_PROBE_WIGGLE").is_some() {
     std::thread::sleep(Duration::from_secs(1));
     // 0.3 → 0.7 along the diagonal over ~2 s, ending at 0.7, 0.7.
@@ -102,10 +110,7 @@ fn main() -> anyhow::Result<()> {
       std::thread::sleep(Duration::from_millis(16));
     }
   }
-  let select: Option<u32> = std::env::var("CONTINUUM_PROBE_SELECT")
-    .ok()
-    .and_then(|s| s.parse().ok());
-  let mut selected = false;
+  let mut selected = true;
   while start.elapsed() < Duration::from_secs(secs) {
     if let Some(id) = select &&
       !selected &&

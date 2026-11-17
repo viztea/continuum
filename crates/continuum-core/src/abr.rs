@@ -28,11 +28,54 @@ pub struct Report {
   pub sent_bps: Option<u64>
 }
 
-const LOSSY: f32 = 0.03;
+/// How readily the controller treats loss and queueing as congestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Sensitivity {
+  /// Loss over 3% in 2 of the last 3 windows, or over 20 ms of queueing for
+  /// 2 windows; cut ×0.7.
+  #[default]
+  Sensitive,
+  /// For flaky Wi-Fi: loss over 8% in 3 of the last 4 windows, or over
+  /// 40 ms of queueing for 3 windows; cut ×0.85.
+  Relaxed
+}
+
+#[derive(Clone, Copy)]
+struct Params {
+  lossy: f32,
+  /// Lossy windows needed among the last `loss_window` (current included).
+  loss_needed: u32,
+  loss_window: u32,
+  queue_us: u32,
+  queue_windows: u32,
+  decrease: f64
+}
+
+impl Sensitivity {
+  fn params(self) -> Params {
+    match self {
+      Sensitivity::Sensitive => Params {
+        lossy: 0.03,
+        loss_needed: 2,
+        loss_window: 3,
+        queue_us: 20_000,
+        queue_windows: 2,
+        decrease: 0.7
+      },
+      Sensitivity::Relaxed => Params {
+        lossy: 0.08,
+        loss_needed: 3,
+        loss_window: 4,
+        queue_us: 40_000,
+        queue_windows: 3,
+        decrease: 0.85
+      }
+    }
+  }
+}
+
 const BLACKOUT_LOSS: f32 = 0.5;
-const QUEUE_US: u32 = 20_000;
 const CALM_QUEUE_US: u32 = 8_000;
-const DECREASE: f64 = 0.7;
 const DECREASE_HOLD_US: u64 = 400_000;
 const INCREASE_EVERY_US: u64 = 1_000_000;
 const INCREASE_STEP: f64 = 0.03;
@@ -44,6 +87,7 @@ const CUT_FROM_SENT: f64 = 1.2;
 const CUT_MIN_BASE: f64 = 0.5;
 
 pub struct RateController {
+  params: Params,
   max: u64,
   min: u64,
   target: u64,
@@ -59,8 +103,13 @@ pub struct RateController {
 impl RateController {
   /// Starts at the ceiling; the floor is a tenth of it (at least 2 Mbps).
   pub fn new(max_bps: u64) -> Self {
+    Self::with_sensitivity(max_bps, Sensitivity::default())
+  }
+
+  pub fn with_sensitivity(max_bps: u64, sensitivity: Sensitivity) -> Self {
     let min = (max_bps / 10).max(2_000_000).min(max_bps);
     Self {
+      params: sensitivity.params(),
       max: max_bps,
       min,
       target: max_bps,
@@ -104,7 +153,8 @@ impl RateController {
   /// Feed one report; returns the new target if it changed.
   pub fn update(&mut self, r: Report) -> Option<u64> {
     let now = r.now_us;
-    let lossy = r.loss > LOSSY;
+    let p = self.params;
+    let lossy = r.loss > p.lossy;
     let previous = self.lossy_history;
     self.lossy_history = (self.lossy_history << 1) | lossy as u8;
     // A lone total-loss window is a blackout: don't let it drive FEC up.
@@ -115,11 +165,13 @@ impl RateController {
 
     let queue = self.queueing(now, r.delay_us);
     self.queued_windows = match queue {
-      Some(q) if q > QUEUE_US => self.queued_windows + 1,
+      Some(q) if q > p.queue_us => self.queued_windows + 1,
       _ => 0
     };
-    let persistent_loss = lossy && previous & 0b11 != 0;
-    let congested = persistent_loss || self.queued_windows >= 2;
+    let window_mask = (1u8 << p.loss_window) - 1;
+    let persistent_loss = lossy && (self.lossy_history & window_mask).count_ones() >= p.loss_needed;
+    let congested = persistent_loss || self.queued_windows >= p.queue_windows;
+    let decrease = p.decrease;
 
     let before = self.target;
     if congested {
@@ -129,7 +181,7 @@ impl RateController {
         let base = r.sent_bps.map_or(self.target, |s| {
           ((s as f64 * CUT_FROM_SENT) as u64).clamp(floor, self.target)
         });
-        self.target = ((base as f64 * DECREASE) as u64).max(self.min);
+        self.target = ((base as f64 * decrease) as u64).max(self.min);
         self.last_decrease_us = now;
       }
     } else if !lossy && queue.is_none_or(|q| q < CALM_QUEUE_US) {
@@ -252,6 +304,45 @@ mod tests {
     feed(&mut c, &mut t, 10, 5_000);
     feed(&mut c, &mut t, 2, 60_000); // one big change
     assert_eq!(c.target(), 7_000_000);
+  }
+
+  fn run_mode(c: &mut RateController, t: &mut u64, n: usize, loss: f32, delay_us: u32) {
+    for _ in 0..n {
+      *t += 200 * MS;
+      c.update(Report {
+        now_us: *t,
+        loss,
+        delay_us: Some(delay_us),
+        sent_bps: None
+      });
+    }
+  }
+
+  #[test]
+  fn relaxed_rides_out_moderate_loss_and_queueing() {
+    let mut c = RateController::with_sensitivity(20_000_000, Sensitivity::Relaxed);
+    let mut t = 0;
+    run_mode(&mut c, &mut t, 5, 0.0, 5_000);
+    run_mode(&mut c, &mut t, 10, 0.05, 5_000); // 5% loss: sensitive would cut
+    run_mode(&mut c, &mut t, 10, 0.0, 35_000); // +30 ms queue: also under 40
+    assert_eq!(c.target(), 20_000_000);
+
+    let mut s = RateController::new(20_000_000);
+    let mut t = 0;
+    run_mode(&mut s, &mut t, 5, 0.0, 5_000);
+    run_mode(&mut s, &mut t, 10, 0.05, 5_000);
+    assert!(s.target() < 20_000_000, "sensitive cuts at 5%");
+  }
+
+  #[test]
+  fn relaxed_cuts_gently_on_heavy_loss() {
+    let mut c = RateController::with_sensitivity(20_000_000, Sensitivity::Relaxed);
+    let mut t = 0;
+    run_mode(&mut c, &mut t, 5, 0.0, 5_000);
+    run_mode(&mut c, &mut t, 2, 0.12, 5_000);
+    assert_eq!(c.target(), 20_000_000, "needs 3 lossy windows of 4");
+    run_mode(&mut c, &mut t, 1, 0.12, 5_000);
+    assert_eq!(c.target(), 17_000_000, "×0.85");
   }
 
   #[test]
