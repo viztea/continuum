@@ -128,6 +128,29 @@ Measured on an RTX 3060 at 4720×3840 (two monitors): encode 36 ms → 9.5 ms an
 capture → received 65 ms → ~22 ms after switching to zero-copy, with GPU
 import ~2.5 ms.
 
+## Direct NVENC and progressive frames
+
+On Linux with zero-copy GPU frames, the host drives NVENC directly
+(`linux/nvenc.rs`; bindings generated at build time from the vendored
+`nvenc/nvEncodeAPI.h`, `libnvidia-encode` loaded at runtime) instead of going
+through FFmpeg. It registers the pooled CUDA frames once and maps them per
+frame, and keeps the same H.264 intra-refresh, CBR and BT.709 settings. FFmpeg
+remains the fallback (`--no-direct-nvenc`).
+
+Frames can travel as **parts**: each `VideoShard` carries a part index, and
+`frame_flags::LAST_PART` marks the last one. Each part is its own FEC block,
+and the viewer assembles parts in order. This is meant for sub-frame readback:
+with `--slices N`, NVENC splits the frame and the host sends each slice as soon
+as `nvEncLockBitstream(doNotWait)` reports it finished.
+
+**Measured (RTX 3060, driver 615, 1440p):** sub-frame readback does not stream
+on this GPU. The first non-blocking lock returns only after ~2.6 ms (≈ the whole
+encode), with 3 of 4 slices already done. With intra refresh enabled it reports
+no partial slices at all. So slicing saves nothing here and `--slices` defaults
+to 1. Direct NVENC still matches FFmpeg's latency and doesn't pad CBR: on the
+same desktop it ran at ~9 Mbps against FFmpeg's ~24 Mbps, which matters on
+Wi-Fi.
+
 ## Cursor
 
 The portal is asked for `CursorMode::METADATA` (falls back to embedded;

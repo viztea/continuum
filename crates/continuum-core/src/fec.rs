@@ -59,10 +59,12 @@ impl Fragmenter {
     Self { cfg, encoder: None, tail: Vec::new() }
   }
 
-  /// Split `frame` into shards, calling `emit` for each (data shards first,
-  /// then parity).
+  /// Split one part of a frame into shards, calling `emit` for each (data
+  /// shards first, then parity). Each part is its own FEC block; set
+  /// `frame_flags::LAST_PART` in `flags` on a frame's final part (a frame sent
+  /// whole is part 0 with LAST_PART).
   pub fn fragment(
-    &mut self, frame_id: u32, flags: u8, capture_us: u64, frame: &[u8],
+    &mut self, frame_id: u32, part: u8, flags: u8, capture_us: u64, frame: &[u8],
     mut emit: impl FnMut(&VideoShard<'_>)
   ) -> Result<(), FecError> {
     let s = self.cfg.shard_bytes;
@@ -73,6 +75,7 @@ impl Fragmenter {
     let m = self.cfg.parity_for(k);
     let base = VideoShard {
       frame_id,
+      part,
       shard_index: 0,
       data_shards: k as u16,
       parity_shards: m as u16,
@@ -188,8 +191,22 @@ impl Partial {
   }
 }
 
+/// A frame whose parts are arriving.
+struct Assembly {
+  parts: BTreeMap<u8, Vec<u8>>,
+  /// Index of the final part, once it has been seen.
+  last: Option<u8>,
+  flags: u8,
+  capture_us: u64,
+  first_us: u64,
+  recovered: bool
+}
+
 pub struct Reassembler {
-  partial: BTreeMap<u32, Partial>,
+  /// FEC blocks being received, per (frame, part).
+  partial: BTreeMap<(u32, u8), Partial>,
+  /// Frames with at least one completed part.
+  assembling: BTreeMap<u32, Assembly>,
   ready: BTreeMap<u32, CompleteFrame>,
   next: Option<u32>,
   awaiting_keyframe: bool,
@@ -208,6 +225,7 @@ impl Default for Reassembler {
   fn default() -> Self {
     Self {
       partial: BTreeMap::new(),
+      assembling: BTreeMap::new(),
       ready: BTreeMap::new(),
       next: None,
       awaiting_keyframe: true,
@@ -233,11 +251,17 @@ impl Reassembler {
     if s.frame_id - next > MAX_AHEAD {
       log::warn!("frame id jumped {} → {}; resetting", next, s.frame_id);
       self.partial.clear();
+      self.assembling.clear();
       self.ready.clear();
       self.next = Some(s.frame_id);
       self.set_awaiting(out);
     }
-    if self.ready.contains_key(&s.frame_id) {
+    if self.ready.contains_key(&s.frame_id) ||
+      self
+        .assembling
+        .get(&s.frame_id)
+        .is_some_and(|a| a.parts.contains_key(&s.part))
+    {
       return; // already reconstructed, surplus shard
     }
     self.self_healing = frame_flags::is_refresh(s.flags);
@@ -248,7 +272,8 @@ impl Reassembler {
     if sb == 0 || sb % 2 != 0 || k > MAX_DATA_SHARDS || s.frame_len as usize > k * sb {
       return;
     }
-    let p = self.partial.entry(s.frame_id).or_insert_with(|| Partial {
+    let key = (s.frame_id, s.part);
+    let p = self.partial.entry(key).or_insert_with(|| Partial {
       k,
       m,
       shard_bytes: sb,
@@ -280,12 +305,48 @@ impl Reassembler {
     }
 
     if p.decodable() {
-      let p = self.partial.remove(&s.frame_id).unwrap();
-      match self.finish(s.frame_id, p, now_us) {
-        Some(f) => {
-          self.ready.insert(s.frame_id, f);
+      let p = self.partial.remove(&key).unwrap();
+      let (flags, capture_us, first_us) = (p.flags, p.capture_us, p.first_us);
+      match self.finish(p) {
+        Some((data, recovered)) => {
+          let a = self
+            .assembling
+            .entry(s.frame_id)
+            .or_insert_with(|| Assembly {
+              parts: BTreeMap::new(),
+              last: None,
+              flags: flags & !frame_flags::LAST_PART,
+              capture_us,
+              first_us,
+              recovered: false
+            });
+          a.first_us = a.first_us.min(first_us);
+          a.recovered |= recovered;
+          if flags & frame_flags::LAST_PART != 0 {
+            a.last = Some(s.part);
+          }
+          a.parts.insert(s.part, data);
+          if a.last.is_some_and(|l| a.parts.len() == l as usize + 1) {
+            let a = self.assembling.remove(&s.frame_id).unwrap();
+            let mut data = Vec::with_capacity(a.parts.values().map(Vec::len).sum());
+            for part in a.parts.into_values() {
+              data.extend_from_slice(&part);
+            }
+            self.ready.insert(
+              s.frame_id,
+              CompleteFrame {
+                frame_id: s.frame_id,
+                flags: a.flags,
+                capture_us: a.capture_us,
+                first_shard_us: a.first_us,
+                completed_us: now_us,
+                recovered: a.recovered,
+                data
+              }
+            );
+          }
         }
-        None => log::warn!("FEC decode failed for frame {}", s.frame_id)
+        None => log::warn!("FEC decode failed for frame {} part {}", s.frame_id, s.part)
       }
     }
     self.drain(out);
@@ -294,12 +355,20 @@ impl Reassembler {
   /// Call periodically (every few ms) to time out stalled frames.
   pub fn tick(&mut self, now_us: u64, out: &mut Vec<ReassemblyEvent>) {
     let Some(next) = self.next else { return };
+    let old = |first_us: u64| now_us.saturating_sub(first_us) > self.timeout_us;
     let stale = self
       .partial
       .iter()
-      .filter(|(_, p)| now_us.saturating_sub(p.first_us) > self.timeout_us)
-      .map(|(id, _)| *id)
-      .next_back();
+      .filter(|(_, p)| old(p.first_us))
+      .map(|((id, _), _)| *id)
+      .chain(
+        self
+          .assembling
+          .iter()
+          .filter(|(_, a)| old(a.first_us))
+          .map(|(id, _)| *id)
+      )
+      .max();
     if let Some(id) = stale {
       for lost in next..=id {
         self.mark_lost(lost, out);
@@ -309,7 +378,8 @@ impl Reassembler {
     }
   }
 
-  fn finish(&mut self, id: u32, mut p: Partial, now_us: u64) -> Option<CompleteFrame> {
+  /// Reconstruct one part's bytes (running FEC if data shards are missing).
+  fn finish(&mut self, mut p: Partial) -> Option<(Vec<u8>, bool)> {
     let recovered = p.n_data < p.k;
     if recovered {
       let dec = match &mut self.decoder {
@@ -337,15 +407,7 @@ impl Reassembler {
       self.stats.frames_recovered += 1;
     }
     p.buf.truncate(p.frame_len);
-    Some(CompleteFrame {
-      frame_id: id,
-      flags: p.flags,
-      capture_us: p.capture_us,
-      first_shard_us: p.first_us,
-      completed_us: now_us,
-      recovered,
-      data: p.buf
-    })
+    Some((p.buf, recovered))
   }
 
   fn set_awaiting(&mut self, out: &mut Vec<ReassemblyEvent>) {
@@ -356,15 +418,30 @@ impl Reassembler {
   }
 
   fn mark_lost(&mut self, id: u32, out: &mut Vec<ReassemblyEvent>) {
-    match self.partial.remove(&id) {
-      Some(p) => log::debug!(
-        "frame {id} lost: {}/{} data + {}/{} parity received",
-        p.n_data,
-        p.k,
-        p.parity.len(),
-        p.m
-      ),
-      None => log::debug!("frame {id} lost: no shards received")
+    let partial: Vec<(u8, Partial)> = {
+      let keys: Vec<(u32, u8)> = self
+        .partial
+        .range((id, 0)..=(id, u8::MAX))
+        .map(|(k, _)| *k)
+        .collect();
+      keys
+        .into_iter()
+        .filter_map(|k| self.partial.remove(&k).map(|p| (k.1, p)))
+        .collect()
+    };
+    let done = self.assembling.remove(&id).map_or(0, |a| a.parts.len());
+    if partial.is_empty() && done == 0 {
+      log::debug!("frame {id} lost: no shards received");
+    } else {
+      for (part, p) in &partial {
+        log::debug!(
+          "frame {id} lost: part {part} {}/{} data + {}/{} parity ({done} parts complete)",
+          p.n_data,
+          p.k,
+          p.parity.len(),
+          p.m
+        );
+      }
     }
     if self.ready.remove(&id).is_none() {
       self.stats.frames_lost += 1;
@@ -410,6 +487,7 @@ mod tests {
 
   struct Owned {
     frame_id: u32,
+    part: u8,
     idx: u16,
     k: u16,
     m: u16,
@@ -422,6 +500,7 @@ mod tests {
     fn shard(&self) -> VideoShard<'_> {
       VideoShard {
         frame_id: self.frame_id,
+        part: self.part,
         shard_index: self.idx,
         data_shards: self.k,
         parity_shards: self.m,
@@ -436,9 +515,10 @@ mod tests {
   fn frag(f: &mut Fragmenter, id: u32, key: bool, data: &[u8]) -> Vec<Owned> {
     let mut v = Vec::new();
     let flags = if key { frame_flags::KEYFRAME } else { 0 };
-    f.fragment(id, flags, 0, data, |s| {
+    f.fragment(id, 0, flags | frame_flags::LAST_PART, 0, data, |s| {
       v.push(Owned {
         frame_id: s.frame_id,
+        part: s.part,
         idx: s.shard_index,
         k: s.data_shards,
         m: s.parity_shards,
@@ -552,17 +632,25 @@ mod tests {
     let mut push_all =
       |r: &mut Reassembler, id: u32, flags: u8, skip_first: bool, ev: &mut Vec<_>| {
         let mut v = Vec::new();
-        f.fragment(id, flags, 0, &payload(100, id as u8), |s| {
-          v.push(Owned {
-            frame_id: s.frame_id,
-            idx: s.shard_index,
-            k: s.data_shards,
-            m: s.parity_shards,
-            len: s.frame_len,
-            flags: s.flags,
-            payload: s.payload.to_vec()
-          })
-        })
+        f.fragment(
+          id,
+          0,
+          flags | frame_flags::LAST_PART,
+          0,
+          &payload(100, id as u8),
+          |s| {
+            v.push(Owned {
+              frame_id: s.frame_id,
+              part: s.part,
+              idx: s.shard_index,
+              k: s.data_shards,
+              m: s.parity_shards,
+              len: s.frame_len,
+              flags: s.flags,
+              payload: s.payload.to_vec()
+            })
+          }
+        )
         .unwrap();
         for s in v.iter().skip(skip_first as usize) {
           r.push(&s.shard(), 0, ev);
@@ -580,6 +668,103 @@ mod tests {
         .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe))
     );
     assert!(!r.awaiting_keyframe());
+  }
+
+  fn frag_parts(f: &mut Fragmenter, id: u32, flags: u8, parts: &[&[u8]]) -> Vec<Vec<Owned>> {
+    parts
+      .iter()
+      .enumerate()
+      .map(|(i, data)| {
+        let last = if i + 1 == parts.len() {
+          frame_flags::LAST_PART
+        } else {
+          0
+        };
+        let mut v = Vec::new();
+        f.fragment(id, i as u8, flags | last, 0, data, |s| {
+          v.push(Owned {
+            frame_id: s.frame_id,
+            part: s.part,
+            idx: s.shard_index,
+            k: s.data_shards,
+            m: s.parity_shards,
+            len: s.frame_len,
+            flags: s.flags,
+            payload: s.payload.to_vec()
+          })
+        })
+        .unwrap();
+        v
+      })
+      .collect()
+  }
+
+  #[test]
+  fn parts_assemble_in_any_order() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, ..Default::default() });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let (a, b, c) = (payload(70, 1), payload(5, 2), payload(130, 3));
+    let parts = frag_parts(&mut f, 0, frame_flags::KEYFRAME, &[&a, &b, &c]);
+    // last part first, then the others
+    for s in parts[2].iter().chain(&parts[0]).chain(&parts[1]) {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    let ReassemblyEvent::Frame(fr) = &ev[0] else {
+      panic!("{ev:?}")
+    };
+    assert_eq!(fr.data, [a, b, c].concat());
+    assert_eq!(fr.flags & frame_flags::LAST_PART, 0);
+    assert!(fr.is_keyframe());
+  }
+
+  #[test]
+  fn lost_part_loses_frame() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, parity_ratio: 0.0, min_parity: 0 });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let f0 = frag_parts(
+      &mut f,
+      0,
+      frame_flags::KEYFRAME,
+      &[&payload(64, 0), &payload(64, 1)]
+    );
+    let f1 = frag_parts(&mut f, 1, 0, &[&payload(64, 2), &payload(64, 3)]);
+    let f2 = frag_parts(
+      &mut f,
+      2,
+      frame_flags::KEYFRAME,
+      &[&payload(64, 4), &payload(64, 5)]
+    );
+    for s in f0.iter().flatten() {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    for s in &f1[0] {
+      r.push(&s.shard(), 0, &mut ev); // part 1 of frame 1 never arrives
+    }
+    for s in f2.iter().flatten() {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    assert_eq!(frames(&ev), vec![(0, false), (2, false)]);
+    assert!(ev.iter().any(|e| matches!(e, ReassemblyEvent::Lost(1))));
+  }
+
+  #[test]
+  fn parts_recover_independently() {
+    let mut f = Fragmenter::new(FecConfig { shard_bytes: 32, parity_ratio: 0.5, min_parity: 1 });
+    let mut r = Reassembler::default();
+    let mut ev = Vec::new();
+    let (a, b) = (payload(128, 7), payload(96, 8));
+    let parts = frag_parts(&mut f, 0, frame_flags::KEYFRAME, &[&a, &b]);
+    // drop the first data shard of each part; parity fills in
+    for s in parts.iter().flat_map(|p| p.iter().skip(1)) {
+      r.push(&s.shard(), 0, &mut ev);
+    }
+    let ReassemblyEvent::Frame(fr) = &ev[0] else {
+      panic!("{ev:?}")
+    };
+    assert!(fr.recovered);
+    assert_eq!(fr.data, [a, b].concat());
   }
 
   #[test]

@@ -111,6 +111,16 @@ struct Args {
   /// Intra-refresh period in frames (one full wave of intra blocks).
   #[arg(long, default_value_t = 30)]
   refresh_period: u32,
+  /// Slices per frame with direct NVENC; each is sent as soon as NVENC
+  /// reports it done (sub-frame readback). Default 1: on an RTX 3060 /
+  /// driver 615 slices only become readable at the very end of the frame,
+  /// so splitting gains nothing. Worth trying on GPUs where they stream.
+  #[arg(long, default_value_t = 1)]
+  slices: u32,
+  /// Use FFmpeg's NVENC wrapper instead of driving NVENC directly (no
+  /// per-slice sending).
+  #[arg(long)]
+  no_direct_nvenc: bool,
   /// Name advertised on the LAN.
   #[arg(long)]
   name: Option<String>
@@ -193,7 +203,9 @@ fn main() -> Result<()> {
     fps: args.fps,
     bitrate,
     vaapi_device: args.vaapi_device.clone(),
-    refresh_period: refresh_period(&args)
+    refresh_period: refresh_period(&args),
+    slices: args.slices.clamp(1, 32),
+    direct_nvenc: !args.no_direct_nvenc
   };
   let server_cfg = server::ServerConfig {
     bind: args.bind,

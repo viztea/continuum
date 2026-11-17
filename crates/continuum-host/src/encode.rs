@@ -21,7 +21,70 @@ pub struct EncoderConfig {
   pub vaapi_device: Option<String>,
   /// Recover from loss with periodic intra refresh (a wave every this many
   /// frames) instead of keyframes, where the encoder supports it.
-  pub refresh_period: Option<u32>
+  pub refresh_period: Option<u32>,
+  /// Slices per frame for the direct NVENC encoder; each slice is sent as
+  /// soon as it's encoded.
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub slices: u32,
+  /// Use the direct NVENC encoder (sub-frame output) for GPU frames.
+  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+  pub direct_nvenc: bool
+}
+
+/// A piece of an encoded frame, handed out as soon as it exists.
+pub struct EncodedPart<'a> {
+  pub data: &'a [u8],
+  pub keyframe: bool,
+  /// Final part of the frame.
+  pub last: bool
+}
+
+pub trait VideoEncoder: Send {
+  /// Can this encoder take `frame` (same size/format/pool)?
+  fn matches(&self, frame: &Frame) -> bool;
+  /// Set when the stream heals by intra refresh.
+  fn refresh_period(&self) -> Option<u32>;
+  /// Encode `frame`, calling `emit` for each part as it becomes available
+  /// (the last one flagged).
+  fn encode(
+    &mut self, frame: &Frame, force_keyframe: bool, emit: &mut dyn FnMut(EncodedPart<'_>)
+  ) -> Result<()>;
+}
+
+/// Best encoder for `frame`: direct NVENC (sub-frame output) for GPU frames
+/// on Linux, otherwise FFmpeg.
+pub fn open_encoder(cfg: &EncoderConfig, frame: &Frame) -> Result<Box<dyn VideoEncoder>> {
+  #[cfg(target_os = "linux")]
+  if cfg.direct_nvenc &&
+    frame.gpu.is_some() &&
+    cfg.encoder.as_deref().is_none_or(|e| e.ends_with("_nvenc")) &&
+    matches!(cfg.codec, Codec::H264 | Codec::Hevc)
+  {
+    match crate::linux::nvenc::NvencEncoder::open(cfg, frame) {
+      Ok(e) => return Ok(Box::new(e)),
+      Err(e) => log::warn!("direct NVENC unavailable, using FFmpeg: {e:#}")
+    }
+  }
+  Ok(Box::new(Encoder::open(cfg, frame)?))
+}
+
+impl VideoEncoder for Encoder {
+  fn matches(&self, frame: &Frame) -> bool {
+    Encoder::matches(self, frame)
+  }
+
+  fn refresh_period(&self) -> Option<u32> {
+    self.refresh_period
+  }
+
+  fn encode(
+    &mut self, frame: &Frame, force_keyframe: bool, emit: &mut dyn FnMut(EncodedPart<'_>)
+  ) -> Result<()> {
+    // FFmpeg hands out whole frames: one part each.
+    self.encode_packets(frame, force_keyframe, |data, keyframe| {
+      emit(EncodedPart { data, keyframe, last: true })
+    })
+  }
 }
 
 /// Encoders whose FFmpeg wrappers implement periodic intra refresh.
@@ -429,7 +492,7 @@ impl Encoder {
   /// Encode one frame; `emit(data, is_keyframe)` is called for each packet
   /// produced (normally exactly one: the encoders are configured for zero
   /// delay).
-  pub fn encode(
+  pub fn encode_packets(
     &mut self, frame: &Frame, force_keyframe: bool, mut emit: impl FnMut(&[u8], bool)
   ) -> Result<()> {
     debug_assert!(self.matches(frame));

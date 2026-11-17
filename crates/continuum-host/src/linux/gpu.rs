@@ -26,8 +26,8 @@ use crate::capture::PixelLayout;
 
 // ---------------------------------------------------------------- CUDA (dlsym)
 
-type CuResult = i32;
-type CuCtx = *mut c_void;
+pub(crate) type CuResult = i32;
+pub(crate) type CuCtx = *mut c_void;
 type CuStream = *mut c_void;
 type CuExtMem = *mut c_void;
 
@@ -72,9 +72,9 @@ const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: u32 = 1;
 const CUDA_EXTERNAL_MEMORY_DEDICATED: u32 = 1;
 const CU_MEMORYTYPE_DEVICE: u32 = 2;
 
-struct Cuda {
-  ctx_push: unsafe extern "C" fn(CuCtx) -> CuResult,
-  ctx_pop: unsafe extern "C" fn(*mut CuCtx) -> CuResult,
+pub(crate) struct Cuda {
+  pub(crate) ctx_push: unsafe extern "C" fn(CuCtx) -> CuResult,
+  pub(crate) ctx_pop: unsafe extern "C" fn(*mut CuCtx) -> CuResult,
   import_external_memory:
     unsafe extern "C" fn(*mut CuExtMem, *const CuExtMemHandleDesc) -> CuResult,
   get_mapped_buffer:
@@ -87,7 +87,7 @@ struct Cuda {
 }
 
 impl Cuda {
-  fn load() -> Result<Self> {
+  pub(crate) fn load() -> Result<Self> {
     unsafe {
       let lib = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
       if lib.is_null() {
@@ -116,7 +116,7 @@ impl Cuda {
     }
   }
 
-  fn check(&self, r: CuResult, what: &str) -> Result<()> {
+  pub(crate) fn check(&self, r: CuResult, what: &str) -> Result<()> {
     if r == 0 {
       return Ok(());
     }

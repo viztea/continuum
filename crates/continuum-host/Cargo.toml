@@ -25,3 +25,6 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "scre
 tokio = { version = "1", features = ["rt", "macros"] }
 pipewire = { version = "0.10", features = ["v1_0_0"] }
 ash = "0.38"
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+bindgen = "0.72"

@@ -24,7 +24,7 @@ use continuum_core::{net, now_us};
 
 use crate::capture::cursor::{CursorFeed, CursorPos};
 use crate::capture::{Frame, FrameSlot, Source};
-use crate::encode::{Encoder, EncoderConfig};
+use crate::encode::{EncodedPart, EncoderConfig, VideoEncoder, open_encoder};
 use crate::input::InputSink;
 use crate::trust::TrustStore;
 
@@ -420,25 +420,33 @@ struct Stats {
   keyframes: u32,
   encode_us: u64,
   max_encode_us: u64,
+  first_part_us: u64,
+  parts: u32,
   since: Option<Instant>
 }
 
 impl Stats {
-  fn record(&mut self, bytes: usize, key: bool, encode_us: u64) {
+  fn record(&mut self, bytes: usize, key: bool, encode_us: u64, first_part_us: u64, parts: u32) {
     self.frames += 1;
     self.bytes += bytes as u64;
     self.keyframes += key as u32;
     self.encode_us += encode_us;
     self.max_encode_us = self.max_encode_us.max(encode_us);
+    self.first_part_us += first_part_us;
+    self.parts += parts;
     let since = *self.since.get_or_insert_with(Instant::now);
     let secs = since.elapsed().as_secs_f64();
     if secs >= 5.0 {
+      let n = self.frames.max(1) as f64;
       log::info!(
-        "{:.1} fps, {:.1} Mbps, encode avg {:.2} ms / max {:.2} ms, {} keyframes",
+        "{:.1} fps, {:.1} Mbps, encode avg {:.2} ms / max {:.2} ms, first part after {:.2} ms, \
+         {:.1} parts/frame, {} keyframes",
         self.frames as f64 / secs,
         self.bytes as f64 * 8.0 / secs / 1e6,
-        self.encode_us as f64 / self.frames.max(1) as f64 / 1000.0,
+        self.encode_us as f64 / n / 1000.0,
         self.max_encode_us as f64 / 1000.0,
+        self.first_part_us as f64 / n / 1000.0,
+        self.parts as f64 / n,
         self.keyframes
       );
       *self = Self::default();
@@ -455,7 +463,7 @@ fn video_loop(
     min_parity: 1
   });
   let mut pacer = Pacer::new(cfg.pace_bps);
-  let mut encoder: Option<Encoder> = None;
+  let mut encoder: Option<Box<dyn VideoEncoder>> = None;
   let mut last: Option<Arc<Frame>> = None;
   let mut frame_id: u32 = 0;
   let mut datagrams: Vec<Vec<u8>> = Vec::new();
@@ -493,7 +501,7 @@ fn video_loop(
     // viewer needs a keyframe so it can recover.
     let mut force_key = shared.keyframe.swap(false, Ordering::Relaxed);
     if shared.refresh.swap(false, Ordering::Relaxed) {
-      match encoder.as_ref().and_then(|e| e.refresh_period) {
+      match encoder.as_ref().and_then(|e| e.refresh_period()) {
         Some(p) => refresh_left = refresh_left.max(p),
         None => force_key = true
       }
@@ -510,7 +518,7 @@ fn video_loop(
 
     if encoder.as_ref().is_none_or(|e| !e.matches(frame)) {
       drop(encoder.take()); // release the hardware session before opening a new one
-      let e = Encoder::open(enc_cfg, frame)?;
+      let e = open_encoder(enc_cfg, frame)?;
       let sc = StreamConfig {
         codec: enc_cfg.codec,
         width: frame.width as u16,
@@ -532,30 +540,41 @@ fn video_loop(
       force_key = true;
     }
     let enc = encoder.as_mut().unwrap();
+    let refresh = enc.refresh_period().is_some();
 
+    // Parts go out the moment the encoder produces them (one per slice with
+    // direct NVENC), so transmission overlaps the rest of the encode.
     let t0 = now_us();
-    let mut packets: Vec<(Vec<u8>, bool)> = Vec::with_capacity(1);
-    enc.encode(frame, force_key, |data, key| {
-      packets.push((data.to_vec(), key))
-    })?;
-    let encode_us = now_us() - t0;
-
-    for (data, key) in packets {
-      let flags = frame_flags::new(enc_cfg.codec, key, enc.refresh_period.is_some());
+    let mut part: u8 = 0;
+    let mut frame_bytes = 0usize;
+    let mut first_part_us = 0u64;
+    let mut fec_err = None;
+    enc.encode(frame, force_key, &mut |p: EncodedPart<'_>| {
+      if part == 0 {
+        first_part_us = now_us() - t0;
+      }
+      let mut flags = frame_flags::new(enc_cfg.codec, p.keyframe, refresh);
+      if p.last {
+        flags |= frame_flags::LAST_PART;
+      }
       {
         let mut guard = shared.peer.lock().unwrap();
-        let Some(peer) = guard.as_mut().filter(|p| p.addr == addr) else {
-          break;
+        let Some(peer) = guard.as_mut().filter(|x| x.addr == addr) else {
+          return;
         };
         let session = &mut peer.session;
         let mut seal_err = None;
-        fragmenter.fragment(frame_id, flags, frame.capture_us, &data, |shard| {
+        let r = fragmenter.fragment(frame_id, part, flags, frame.capture_us, p.data, |shard| {
           let mut dg = pool.pop().unwrap_or_default();
           match session.seal_video(shard, &mut dg) {
             Ok(()) => datagrams.push(dg),
             Err(e) => seal_err = Some(e)
           }
-        })?;
+        });
+        if let Err(e) = r {
+          fec_err = Some(e);
+          return;
+        }
         if let Some(e) = seal_err {
           log::warn!("seal: {e}");
         }
@@ -565,11 +584,27 @@ fn video_loop(
         send_retrying(socket, &dg, addr);
         pool.push(dg);
       }
-      if key {
-        log::debug!("keyframe {frame_id}: {} KiB", data.len() / 1024);
+      frame_bytes += p.data.len();
+      if p.last {
+        if p.keyframe {
+          log::debug!("keyframe {frame_id}: {} KiB", frame_bytes / 1024);
+        }
+        stats.record(
+          frame_bytes,
+          p.keyframe,
+          now_us() - t0,
+          first_part_us,
+          part as u32 + 1
+        );
+        frame_id = frame_id.wrapping_add(1);
+        part = 0;
+        frame_bytes = 0;
+      } else {
+        part = part.saturating_add(1);
       }
-      frame_id = frame_id.wrapping_add(1);
-      stats.record(data.len(), key, encode_us);
+    })?;
+    if let Some(e) = fec_err {
+      return Err(e.into());
     }
   }
 }

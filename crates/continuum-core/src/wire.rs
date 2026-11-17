@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_DATAGRAM: usize = 1400;
 pub const DATA_OVERHEAD: usize = 1 + 8 + 16;
 
 /// Encoded size of a [`VideoShard`] header (including the message type byte).
-pub const VIDEO_SHARD_HEADER: usize = 1 + 4 + 2 + 2 + 2 + 4 + 1 + 8;
+pub const VIDEO_SHARD_HEADER: usize = 1 + 4 + 1 + 2 + 2 + 2 + 4 + 1 + 8;
 
 /// Largest (even, as Reed-Solomon requires) shard payload for a datagram
 /// budget.
@@ -74,6 +74,9 @@ pub mod frame_flags {
   /// decoding and the picture heals within one refresh period, so no
   /// keyframe is needed.
   pub const REFRESH: u8 = 1 << 1;
+  /// This part is the frame's last (frames can be sent progressively in
+  /// parts, e.g. one per encoder slice, each with its own FEC block).
+  pub const LAST_PART: u8 = 1 << 2;
   const CODEC_SHIFT: u8 = 4;
 
   pub fn new(codec: Codec, keyframe: bool, refresh: bool) -> u8 {
@@ -213,6 +216,8 @@ pub enum Control {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoShard<'a> {
   pub frame_id: u32,
+  /// Which part of the frame this FEC block carries (0-based).
+  pub part: u8,
   pub shard_index: u16,
   pub data_shards: u16,
   pub parity_shards: u16,
@@ -333,6 +338,7 @@ impl VideoShard<'_> {
   pub fn encode_header(&self, out: &mut Vec<u8>) {
     out.u8(msg::VIDEO);
     out.u32(self.frame_id);
+    out.u8(self.part);
     out.u16(self.shard_index);
     out.u16(self.data_shards);
     out.u16(self.parity_shards);
@@ -568,6 +574,7 @@ impl<'a> Message<'a> {
       msg::VIDEO => {
         let s = VideoShard {
           frame_id: r.u32()?,
+          part: r.u8()?,
           shard_index: r.u16()?,
           data_shards: r.u16()?,
           parity_shards: r.u16()?,
@@ -617,6 +624,7 @@ mod tests {
     let payload = [1u8, 2, 3, 4];
     roundtrip(Message::Video(VideoShard {
       frame_id: 7,
+      part: 1,
       shard_index: 2,
       data_shards: 3,
       parity_shards: 1,
@@ -699,6 +707,7 @@ mod tests {
     let mut buf = Vec::new();
     VideoShard {
       frame_id: 0,
+      part: 0,
       shard_index: 0,
       data_shards: 1,
       parity_shards: 0,
