@@ -10,6 +10,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 
 use client::{Client, Frame, Handler, State};
+use continuum_core::clipboard;
 use continuum_core::input::{InputEvent, MouseButton};
 use continuum_core::wire::{DisplayList, StreamConfig};
 
@@ -63,7 +64,9 @@ pub struct CnCallbacks {
     Option<extern "C" fn(ctx: *mut c_void, displays: *const CnDisplay, count: usize, active: u32)>,
   pub on_cursor_shape: Option<extern "C" fn(ctx: *mut c_void, shape: *const CnCursorShape)>,
   pub on_cursor_state:
-    Option<extern "C" fn(ctx: *mut c_void, serial: u32, visible: bool, x: f32, y: f32)>
+    Option<extern "C" fn(ctx: *mut c_void, serial: u32, visible: bool, x: f32, y: f32)>,
+  /// The host clipboard changed: `kind` 1 = UTF-8 text (not NUL-terminated).
+  pub on_clipboard: Option<extern "C" fn(ctx: *mut c_void, kind: u8, data: *const u8, len: usize)>
 }
 
 #[repr(C)]
@@ -173,6 +176,12 @@ impl Handler for FfiHandler {
   fn cursor_state(&mut self, s: continuum_core::wire::CursorState) {
     if let Some(cb) = self.cbs.on_cursor_state {
       cb(self.cbs.ctx, s.serial, s.visible, s.x, s.y);
+    }
+  }
+
+  fn clipboard(&mut self, kind: u8, data: &[u8]) {
+    if let Some(cb) = self.cbs.on_clipboard {
+      cb(self.cbs.ctx, kind, data.as_ptr(), data.len());
     }
   }
 
@@ -351,6 +360,47 @@ pub unsafe extern "C" fn cn_audio_read(
     return;
   }
   with(client, |c| c.read_audio(l, r));
+}
+
+/// Send local clipboard content to the host: `kind` 1 = UTF-8 text (up to
+/// 512 KiB), 2 = PNG (up to 16 MiB). The bytes are copied.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cn_send_clipboard(
+  client: *const CnClient, kind: u8, data: *const u8, len: usize
+) {
+  if data.is_null() {
+    return;
+  }
+  // SAFETY: caller guarantees `len` bytes.
+  let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+  with(client, |c| c.send_clipboard(kind, bytes));
+}
+
+/// Old name for `cn_send_clipboard` with kind 1.
+///
+/// # Safety
+/// `text` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cn_send_clipboard_text(
+  client: *const CnClient, text: *const u8, len: usize
+) {
+  if text.is_null() {
+    return;
+  }
+  // SAFETY: caller guarantees `len` bytes.
+  let bytes = unsafe { std::slice::from_raw_parts(text, len) };
+  with(client, |c| {
+    c.send_clipboard(clipboard::KIND_TEXT, bytes.to_vec())
+  });
+}
+
+/// Clipboard sync on/off for this session (both directions).
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_set_clipboard_sync(client: *const CnClient, enabled: bool) {
+  with(client, |c| c.set_clipboard_sync(enabled));
 }
 
 /// Mute/unmute host audio (muted: the host stops capturing and sending).

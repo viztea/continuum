@@ -67,7 +67,7 @@ pub fn install_desktop_file() -> Result<PathBuf> {
     format!(
       "[Desktop Entry]\nType=Application\nName=Continuum Host\nComment=Low-latency remote desktop \
        host\nExec={}\nNoDisplay=true\nX-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,\
-       org_kde_kwin_fake_input\n",
+       org_kde_kwin_fake_input,ext_data_control_manager_v1\n",
       exe.display()
     )
   )?;

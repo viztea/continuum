@@ -3,6 +3,7 @@
 //! queues behind a stale frame.
 
 pub mod audio;
+pub mod clipboard;
 pub mod cursor;
 pub mod testpattern;
 
@@ -229,6 +230,8 @@ pub struct Source {
   pub virtual_display: Option<Arc<dyn VirtualDisplay>>,
   /// Host audio output, when the platform can capture it.
   pub audio: Option<audio::AudioCapture>,
+  /// Host clipboard, when the platform can watch it.
+  pub clipboard: Option<clipboard::ClipboardChannel>,
   /// Set when the cursor is captured as metadata (not baked into frames),
   /// so the viewer should draw it.
   pub cursor: Option<cursor::CursorFeed>

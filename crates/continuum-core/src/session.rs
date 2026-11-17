@@ -57,6 +57,11 @@ impl Session {
     self.transport.remote_static()
   }
 
+  /// Reliable messages sent but not acked yet (for pacing bulk transfers).
+  pub fn unacked(&self) -> usize {
+    self.unacked.len()
+  }
+
   /// Microseconds since anything authentic was received.
   pub fn idle_us(&self, now_us: u64) -> u64 {
     now_us.saturating_sub(self.last_recv_us)

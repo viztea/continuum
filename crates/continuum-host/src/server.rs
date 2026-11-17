@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use continuum_core::clipboard::{self, ClipboardAssembler};
 use continuum_core::crypto::{Identity, Responder, fingerprint};
 use continuum_core::fec::{FecConfig, Fragmenter};
 use continuum_core::input::InputEvent;
@@ -23,6 +24,7 @@ use continuum_core::wire::{
 use continuum_core::{net, now_us};
 
 use crate::capture::audio::EncodedAudio;
+use crate::capture::clipboard::Content;
 use crate::capture::cursor::{CursorFeed, CursorPos};
 use crate::capture::{
   DisplayRegistry, Frame, FrameSlot, Source, VIRTUAL_DISPLAY_ID, VirtualDisplay
@@ -53,7 +55,11 @@ struct Peer {
   /// The viewer has reported its size at least once.
   sized: bool,
   /// The viewer wants host audio (not muted).
-  audio_enabled: bool
+  audio_enabled: bool,
+  /// Clipboard sync on for this viewer.
+  clipboard_enabled: bool,
+  clipboard_in: ClipboardAssembler,
+  clipboard_serial: u32
 }
 
 impl Peer {
@@ -66,7 +72,10 @@ impl Peer {
       cursor_pos_us: 0,
       displays_sent: None,
       sized: false,
-      audio_enabled: true
+      audio_enabled: true,
+      clipboard_enabled: true,
+      clipboard_in: ClipboardAssembler::default(),
+      clipboard_serial: 0
     }
   }
 
@@ -157,6 +166,14 @@ pub fn run(
     })?;
 
   let audio_active = source.audio.as_ref().map(|a| a.active.clone());
+  let clipboard_remote = source.clipboard.as_ref().map(|c| c.remote.clone());
+  if let Some(clip) = source.clipboard.take() {
+    let socket = socket.clone();
+    let shared = shared.clone();
+    std::thread::Builder::new()
+      .name("clipboard-send".into())
+      .spawn(move || clipboard_loop(&socket, &shared, clip.local))?;
+  }
   if let Some(audio) = source.audio.take() {
     let socket = socket.clone();
     let shared = shared.clone();
@@ -173,7 +190,8 @@ pub fn run(
       slot: source.slot.clone(),
       cursor: source.cursor.clone(),
       virt: source.virtual_display.clone(),
-      audio_active
+      audio_active,
+      clipboard_remote
     };
     std::thread::Builder::new()
       .name("net".into())
@@ -198,7 +216,9 @@ struct Displays {
   cursor: Option<CursorFeed>,
   virt: Option<Arc<dyn VirtualDisplay>>,
   /// Host audio capture switch: on while a viewer wants audio.
-  audio_active: Option<Arc<AtomicBool>>
+  audio_active: Option<Arc<AtomicBool>>,
+  /// Puts viewer clipboard text on the host clipboard.
+  clipboard_remote: Option<mpsc::Sender<Content>>
 }
 
 impl Displays {
@@ -327,6 +347,22 @@ fn net_loop(
                 log::info!("viewer {} audio", if enabled { "enabled" } else { "muted" });
                 peer.audio_enabled = enabled;
               }
+              Some(Incoming::Control(Control::Clipboard(c))) => {
+                if let Some((kind, data)) = peer.clipboard_in.push(c) &&
+                  peer.clipboard_enabled &&
+                  let Some(tx) = &displays.clipboard_remote
+                {
+                  log::debug!("viewer clipboard: kind {kind}, {} bytes", data.len());
+                  let _ = tx.send((kind, data));
+                }
+              }
+              Some(Incoming::Control(Control::ClipboardSync { enabled })) => {
+                log::info!(
+                  "viewer clipboard sync {}",
+                  if enabled { "on" } else { "off" }
+                );
+                peer.clipboard_enabled = enabled;
+              }
               Some(Incoming::Control(Control::ResetZoom)) => {
                 log::info!("viewer asked to reset the desktop zoom");
                 let _ = input.send(SinkCmd::ResetZoom);
@@ -449,6 +485,56 @@ fn audio_loop(socket: &UdpSocket, shared: &Shared, frames: mpsc::Receiver<Encode
       send(socket, &dg, addr);
     }
     prev = f.data;
+  }
+}
+
+// ---------------------------------------------------------------- clipboard
+
+/// Send host clipboard changes to the viewer as reliable chunks, keeping at
+/// most `SEND_WINDOW` unacked so a big image doesn't flood the session.
+fn clipboard_loop(socket: &UdpSocket, shared: &Shared, local: mpsc::Receiver<Content>) {
+  'next: for (kind, data) in local {
+    let (addr, serial) = {
+      let mut guard = shared.peer.lock().unwrap();
+      let Some(peer) = guard.as_mut().filter(|p| p.clipboard_enabled) else {
+        continue;
+      };
+      peer.clipboard_serial = peer.clipboard_serial.wrapping_add(1);
+      (peer.addr, peer.clipboard_serial)
+    };
+    let started = Instant::now();
+    for c in clipboard::chunks(serial, kind, &data) {
+      loop {
+        let mut guard = shared.peer.lock().unwrap();
+        // Gone, replaced, or a newer copy started: drop this one.
+        let Some(peer) = guard
+          .as_mut()
+          .filter(|p| p.addr == addr && p.clipboard_serial == serial)
+        else {
+          continue 'next;
+        };
+        if peer.session.unacked() >= clipboard::SEND_WINDOW {
+          drop(guard);
+          std::thread::sleep(Duration::from_millis(2));
+          continue;
+        }
+        let mut dg = Vec::new();
+        if peer
+          .session
+          .send_control(c, true, now_us(), &mut dg)
+          .is_ok()
+        {
+          drop(guard);
+          send(socket, &dg, addr);
+        }
+        break;
+      }
+    }
+    log::debug!(
+      "host clipboard → viewer: kind {kind}, {} bytes in {:.0} ms",
+      data.len(),
+      started.elapsed().as_secs_f64() * 1000.0
+    );
   }
 }
 

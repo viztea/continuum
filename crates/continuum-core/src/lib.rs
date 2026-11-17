@@ -10,6 +10,7 @@
 
 #[cfg(feature = "opus")]
 pub mod audio;
+pub mod clipboard;
 pub mod clock;
 pub mod crypto;
 pub mod fec;

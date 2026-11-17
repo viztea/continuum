@@ -177,7 +177,7 @@ async fn open_portal(restore_token: Option<String>) -> Result<(Portal, Option<St
 
 /// `audio_bitrate`: capture the default output as Opus at this rate.
 pub fn start(
-  fps: u32, zero_copy: bool, virtual_display: bool, audio_bitrate: Option<i32>
+  fps: u32, zero_copy: bool, virtual_display: bool, audio_bitrate: Option<i32>, clipboard: bool
 ) -> Result<(Source, Box<dyn InputSink>)> {
   let rt = tokio::runtime::Builder::new_current_thread()
     .enable_all()
@@ -260,6 +260,7 @@ pub fn start(
       displays: registry,
       virtual_display: kwin.map(|k| k as Arc<dyn VirtualDisplay>),
       audio: audio_bitrate.and_then(super::audio::start),
+      clipboard: clipboard.then(super::clipboard::start).flatten(),
       cursor
     },
     Box::new(sink)

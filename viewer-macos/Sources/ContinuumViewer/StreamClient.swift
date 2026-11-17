@@ -17,6 +17,8 @@ final class StreamClient {
   var onCursorShape: ((CGImage, CGPoint) -> Void)?
   /// Host cursor shown/hidden (main thread).
   var onCursorVisible: ((Bool) -> Void)?
+  /// Host clipboard content: kind (1 text, 2 PNG) and bytes (main thread).
+  var onClipboard: ((UInt8, Data) -> Void)?
 
   private let address: String
   private let renderer: MetalRenderer
@@ -91,6 +93,12 @@ final class StreamClient {
         guard let ctx else { return }
         let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
         DispatchQueue.main.async { me.onCursorVisible?(visible) }
+      },
+      on_clipboard: { ctx, kind, data, len in
+        guard let ctx, let data else { return }
+        let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+        let bytes = Data(bytes: data, count: len)
+        DispatchQueue.main.async { me.onClipboard?(kind, bytes) }
       })
     raw = address.withCString { cn_client_connect($0, nil, callbacks) }
     return raw != nil
@@ -104,6 +112,18 @@ final class StreamClient {
       cn_client_free(raw)
     }
     raw = nil
+  }
+
+  func sendClipboard(kind: UInt8, _ data: Data) {
+    guard let raw else { return }
+    data.withUnsafeBytes { buf in
+      cn_send_clipboard(raw, kind, buf.bindMemory(to: UInt8.self).baseAddress, buf.count)
+    }
+  }
+
+  func setClipboardSync(_ enabled: Bool) {
+    guard let raw else { return }
+    cn_set_clipboard_sync(raw, enabled)
   }
 
   /// Host audio on/off. Off also tells the host to stop capturing.

@@ -75,6 +75,8 @@ Decrypted `Data` payload starts with a `u8` message type — see
   (reliable), for the virtual display.
 - **Audio** — one 10 ms Opus frame plus a copy of the previous frame
   (unreliable, separate from video). **Audio { enabled }** (reliable) mutes it.
+- **Clipboard** — clipboard contents in reliable chunks, either direction;
+  **ClipboardSync { enabled }** turns it off for a session.
 - **ResetZoom** — undo KWin's desktop zoom (⌘ arrives as Meta, so ⌘ + scroll
   zooms KDE).
 - **KeyframeRequest**, **Feedback** (loss/jitter stats → host adapts bitrate
@@ -209,6 +211,31 @@ powering the physical monitors off while streaming, and GNOME (Mutter
   video each run at minimum latency.
 - libopus links dynamically on Linux and statically on macOS (from
   Homebrew), so the viewer's staticlib carries it.
+
+## Clipboard
+
+Text (up to 512 KiB) and images as PNG (up to 16 MiB), both directions,
+sent as reliable 1200-byte chunks of one serial
+(`continuum-core/src/clipboard.rs`). Senders keep at most 256 chunks unacked
+(a 2 MB screenshot takes a fraction of a second on the LAN), and a newer copy
+cancels one still in flight. Only changes made during the session sync;
+nothing is pushed on connect.
+
+- **Host** (`linux/clipboard.rs`): `ext_data_control_v1` (KWin ≥ 6.3,
+  wlroots). The selection is read when it changes, as text if offered,
+  otherwise `image/png`. The host takes the selection to serve what the
+  viewer sends. This needs no portal session or
+  approval dialog, which matters when the host's screen is off. The portal
+  Clipboard interface would be the GNOME route.
+- **Viewer** (`ClipboardSync.swift`): polls `NSPasteboard.changeCount` every
+  250 ms. Images go as PNG (TIFF is converted), unless the copy is a file.
+  Host images are written as PNG plus TIFF, since many Mac apps only paste
+  TIFF. Items marked concealed, transient or auto-generated
+  (nspasteboard.org, used by password managers) are never sent.
+- **No echo**: both sides remember the fingerprint (host) or `changeCount`
+  (viewer) of what they just applied.
+- Toggle: ⌃⌥⌘C / Stream menu / HUD, remembered by the viewer;
+  `--no-clipboard` on the host.
 
 ## Cursor
 

@@ -85,6 +85,8 @@ typedef struct {
   // `visible` false = host hid the cursor or it's on another display. x/y are
   // normalized to the streamed display.
   void (*on_cursor_state)(void *ctx, uint32_t serial, bool visible, float x, float y);
+  // Host clipboard changed: kind 1 = UTF-8 text (not NUL-terminated), 2 = PNG.
+  void (*on_clipboard)(void *ctx, uint8_t kind, const uint8_t *data, size_t len);
 } CnCallbacks;
 
 typedef struct {
@@ -121,6 +123,13 @@ void cn_select_display(const CnClient *client, uint32_t id);
 // Host audio, 48 kHz: fill `frames` samples into planar left/right buffers
 // (silence when none). Callable from the audio render thread.
 void cn_audio_read(const CnClient *client, float *left, float *right, size_t frames);
+// Send local clipboard content to the host (copied): kind 1 = UTF-8 text (up
+// to 512 KiB), 2 = PNG image (up to 16 MiB). Sent in the background.
+void cn_send_clipboard(const CnClient *client, uint8_t kind, const uint8_t *data, size_t len);
+// Same as cn_send_clipboard with kind 1.
+void cn_send_clipboard_text(const CnClient *client, const uint8_t *text, size_t len);
+// Clipboard sync on/off for this session (both directions).
+void cn_set_clipboard_sync(const CnClient *client, bool enabled);
 // Mute (host stops capturing/sending) or unmute host audio.
 void cn_set_audio_enabled(const CnClient *client, bool enabled);
 // Reset the host desktop's zoom (KWin Zoom effect).

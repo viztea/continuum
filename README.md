@@ -63,7 +63,7 @@ open viewer-macos/Continuum.app --args 192.168.1.20:9870
 Without an argument the app asks for an address. Hotkeys (also in the Stream
 menu): ⌃⌥⌘Q quit, ⌃⌥⌘D disconnect, ⌃⌥⌘1–9 display, ⌃⌥⌘F full screen, ⌃⌥⌘L
 pointer lock (relative mouse), ⌃⌥⌘S stats overlay, ⌃⌥⌘M controls, ⌃⌥⌘A mute
-host audio, ⌃⌥⌘0 reset
+host audio, ⌃⌥⌘C clipboard sync (text and images, both ways), ⌃⌥⌘0 reset
 the host's desktop zoom (⌘ arrives as Meta, so ⌘ + scroll zooms KDE). In full
 screen the menu bar and Dock stay hidden so the top edge belongs to the stream.
 

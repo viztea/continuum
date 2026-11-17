@@ -56,6 +56,7 @@ final class StreamMenu: NSObject, NSMenuDelegate {
     menu.addItem(item("Pointer Lock", "l", #selector(togglePointerLock), on: model.pointerLocked))
     menu.addItem(item("Show Controls", "m", #selector(toggleControls), on: model.hudVisible))
     menu.addItem(item("Mute Audio", "a", #selector(toggleAudio), on: model.audioMuted))
+    menu.addItem(item("Sync Clipboard", "c", #selector(toggleClipboard), on: model.clipboardSync))
     menu.addItem(item("Reset Host Zoom", "0", #selector(resetZoom)))
     let fullScreen = model.window?.window?.styleMask.contains(.fullScreen) == true
     menu.addItem(
@@ -82,5 +83,6 @@ final class StreamMenu: NSObject, NSMenuDelegate {
   @objc private func toggleFullScreen() { model.toggleFullScreen() }
   @objc private func resetZoom() { model.resetHostZoom() }
   @objc private func toggleAudio() { model.toggleAudio() }
+  @objc private func toggleClipboard() { model.toggleClipboardSync() }
   @objc private func selectDisplay(_ sender: NSMenuItem) { model.selectDisplay(UInt32(sender.tag)) }
 }

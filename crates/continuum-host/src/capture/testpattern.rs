@@ -44,6 +44,7 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
     displays: super::DisplayRegistry::new(displays),
     virtual_display: None,
     audio: None,
+    clipboard: None,
     cursor: None
   }
 }

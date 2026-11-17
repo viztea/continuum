@@ -132,6 +132,9 @@ struct Args {
   /// Don't stream the host's audio output.
   #[arg(long)]
   no_audio: bool,
+  /// Don't sync the clipboard with the viewer.
+  #[arg(long)]
+  no_clipboard: bool,
   /// Opus bitrate for host audio.
   #[arg(long, default_value_t = 128)]
   audio_kbps: u32,
@@ -221,7 +224,8 @@ fn main() -> Result<()> {
         args.fps,
         !args.no_zero_copy && nvenc_ok && nvidia,
         !args.no_virtual_display,
-        (!args.no_audio).then_some(args.audio_kbps.clamp(16, 510) as i32 * 1000)
+        (!args.no_audio).then_some(args.audio_kbps.clamp(16, 510) as i32 * 1000),
+        !args.no_clipboard
       )?
     }
     #[cfg(not(target_os = "linux"))]

@@ -6,13 +6,14 @@
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use continuum_core::audio::{AudioReceiver, AudioStats};
+use continuum_core::clipboard::{self, ClipboardAssembler};
 use continuum_core::crypto::{Identity, Initiator, fingerprint};
 use continuum_core::fec::{CompleteFrame, Reassembler, ReassemblyEvent};
 use continuum_core::input::InputEvent;
@@ -57,6 +58,9 @@ pub trait Handler: Send + 'static {
   /// without the cursor; draw this one locally.
   fn cursor_shape(&mut self, _shape: &CursorShape) {}
   fn cursor_state(&mut self, _state: CursorState) {}
+  /// The host's clipboard changed (`kind`: `clipboard::KIND_TEXT` /
+  /// `KIND_PNG`).
+  fn clipboard(&mut self, _kind: u8, _data: &[u8]) {}
   fn frame(&mut self, frame: &Frame<'_>);
 }
 
@@ -82,6 +86,8 @@ struct Inner {
   /// Host audio, pulled by the audio output; created on the first packet.
   audio: Mutex<Option<AudioReceiver>>,
   audio_enabled: AtomicBool,
+  clipboard_enabled: AtomicBool,
+  clipboard_serial: AtomicU32,
   stop: AtomicBool
 }
 
@@ -116,6 +122,8 @@ impl Client {
       decode_us: Mutex::new((0, 0)),
       audio: Mutex::new(None),
       audio_enabled: AtomicBool::new(true),
+      clipboard_enabled: AtomicBool::new(true),
+      clipboard_serial: AtomicU32::new(0),
       stop: AtomicBool::new(false)
     });
     let ctx = Ctx {
@@ -190,6 +198,61 @@ impl Client {
 
   pub fn audio_stats(&self) -> Option<AudioStats> {
     self.inner.audio.lock().unwrap().as_ref().map(|r| r.stats())
+  }
+
+  /// Send local clipboard content (`clipboard::KIND_*`) to the host. Runs
+  /// on its own thread, keeping at most `SEND_WINDOW` chunks unacked; a
+  /// newer copy cancels one still being sent.
+  pub fn send_clipboard(&self, kind: u8, data: Vec<u8>) {
+    if !self.inner.clipboard_enabled.load(Ordering::Relaxed) ||
+      data.len() > clipboard::max_size(kind)
+    {
+      return;
+    }
+    let serial = self
+      .inner
+      .clipboard_serial
+      .fetch_add(1, Ordering::Relaxed)
+      .wrapping_add(1);
+    let inner = self.inner.clone();
+    let _ = std::thread::Builder::new()
+      .name("clipboard-send".into())
+      .spawn(move || {
+        for c in clipboard::chunks(serial, kind, &data) {
+          let mut dg = Vec::with_capacity(1300);
+          loop {
+            if inner.clipboard_serial.load(Ordering::Relaxed) != serial ||
+              inner.stop.load(Ordering::Relaxed)
+            {
+              return;
+            }
+            let mut guard = inner.session.lock().unwrap();
+            let Some(session) = guard.as_mut() else {
+              return;
+            };
+            if session.unacked() >= clipboard::SEND_WINDOW {
+              drop(guard);
+              std::thread::sleep(Duration::from_millis(2));
+              continue;
+            }
+            let ok = session.send_control(c, true, now_us(), &mut dg).is_ok();
+            drop(guard);
+            if ok {
+              let _ = inner.socket.send(&dg);
+            }
+            break;
+          }
+        }
+      });
+  }
+
+  /// Turn clipboard sync on/off for this session (both directions).
+  pub fn set_clipboard_sync(&self, enabled: bool) {
+    self
+      .inner
+      .clipboard_enabled
+      .store(enabled, Ordering::Relaxed);
+    self.send_control(Control::ClipboardSync { enabled }, true);
   }
 
   /// Undo the host desktop's zoom (KWin's Zoom effect).
@@ -320,6 +383,7 @@ impl Ctx {
     let mut events = Vec::new();
     let mut ready = Vec::new();
     let mut cursor = CursorAssembler::default();
+    let mut clip_in = ClipboardAssembler::default();
     let mut reasm = Reassembler::default();
     let mut au = AccessUnit::default();
     let mut confirmed = false;
@@ -339,6 +403,7 @@ impl Ctx {
       let mut displays = None;
       let mut cursor_shape = None;
       let mut cursor_state = None;
+      let mut clipboard_in = None;
       let mut disconnected = false;
 
       {
@@ -384,6 +449,13 @@ impl Ctx {
                   }
                 }
                 Some(Incoming::Control(Control::CursorState(s))) => cursor_state = Some(s),
+                Some(Incoming::Control(Control::Clipboard(c))) => {
+                  if let Some(content) = clip_in.push(c) &&
+                    self.inner.clipboard_enabled.load(Ordering::Relaxed)
+                  {
+                    clipboard_in = Some(content);
+                  }
+                }
                 Some(Incoming::Control(Control::Disconnect)) => disconnected = true,
                 _ => {}
               }
@@ -479,6 +551,9 @@ impl Ctx {
       }
       if let Some(s) = cursor_shape {
         handler.cursor_shape(&s);
+      }
+      if let Some((kind, data)) = clipboard_in.take() {
+        handler.clipboard(kind, &data);
       }
       if let Some(s) = cursor_state {
         handler.cursor_state(s);

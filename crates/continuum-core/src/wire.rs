@@ -56,6 +56,8 @@ mod ctl {
   pub const VIEWER_SIZE: u8 = 11;
   pub const AUDIO: u8 = 12;
   pub const RESET_ZOOM: u8 = 13;
+  pub const CLIPBOARD: u8 = 14;
+  pub const CLIPBOARD_SYNC: u8 = 15;
 }
 
 mod inp {
@@ -195,6 +197,21 @@ pub struct CursorShapeChunk {
 /// Bytes of cursor image per chunk (fits a 1400-byte datagram with headers).
 pub const CURSOR_CHUNK: usize = 1200;
 
+/// Part of a clipboard's contents (see [`crate::clipboard`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardChunk {
+  /// Identifies one clipboard change; chunks of a serial assemble together.
+  pub serial: u32,
+  /// Content type ([`crate::clipboard::KIND_TEXT`]).
+  pub kind: u8,
+  pub total: u32,
+  pub offset: u32,
+  pub data: Vec<u8>
+}
+
+/// Bytes of clipboard content per chunk.
+pub const CLIPBOARD_CHUNK: usize = 1200;
+
 /// Where the host cursor is and whether it's shown (hidden by apps, or on
 /// another display). Position is normalized to the streamed display.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,7 +251,13 @@ pub enum Control {
   },
   /// Viewer → host: undo the compositor's desktop zoom (KWin's Zoom effect,
   /// easy to trigger by accident: ⌘ arrives as Meta, and Meta+scroll zooms).
-  ResetZoom
+  ResetZoom,
+  /// Either direction: the sender's clipboard changed.
+  Clipboard(ClipboardChunk),
+  /// Viewer → host: sync the clipboard (default) or not.
+  ClipboardSync {
+    enabled: bool
+  }
 }
 
 /// One Opus frame of host audio (unreliable). `prev` repeats the previous
@@ -512,7 +535,20 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u8(ctl::AUDIO);
       out.u8(*enabled as u8);
     }
-    Control::ResetZoom => out.u8(ctl::RESET_ZOOM)
+    Control::ResetZoom => out.u8(ctl::RESET_ZOOM),
+    Control::Clipboard(c) => {
+      out.u8(ctl::CLIPBOARD);
+      out.u32(c.serial);
+      out.u8(c.kind);
+      out.u32(c.total);
+      out.u32(c.offset);
+      out.u16(c.data.len() as u16);
+      out.extend_from_slice(&c.data);
+    }
+    Control::ClipboardSync { enabled } => {
+      out.u8(ctl::CLIPBOARD_SYNC);
+      out.u8(*enabled as u8);
+    }
   }
 }
 
@@ -584,6 +620,19 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
     }
     ctl::AUDIO => Control::Audio { enabled: r.u8()? != 0 },
     ctl::RESET_ZOOM => Control::ResetZoom,
+    ctl::CLIPBOARD => {
+      let serial = r.u32()?;
+      let kind = r.u8()?;
+      let total = r.u32()?;
+      let offset = r.u32()?;
+      let n = r.u16()? as usize;
+      let data = r.take(n)?.to_vec();
+      if offset as usize + data.len() > total as usize {
+        return Err(WireError::Invalid);
+      }
+      Control::Clipboard(ClipboardChunk { serial, kind, total, offset, data })
+    }
+    ctl::CLIPBOARD_SYNC => Control::ClipboardSync { enabled: r.u8()? != 0 },
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -783,6 +832,20 @@ mod tests {
       control: Control::Audio { enabled: false }
     });
     roundtrip(Message::Control { reliable_seq: Some(8), control: Control::ResetZoom });
+    roundtrip(Message::Control {
+      reliable_seq: Some(9),
+      control: Control::Clipboard(ClipboardChunk {
+        serial: 2,
+        kind: 1,
+        total: 10,
+        offset: 4,
+        data: b"hello".to_vec()
+      })
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(10),
+      control: Control::ClipboardSync { enabled: true }
+    });
     roundtrip(Message::Control {
       reliable_seq: Some(6),
       control: Control::ViewerSize(ViewerSize { width: 3024, height: 1890, scale: 2.0 })

@@ -57,6 +57,14 @@ struct StreamHUD: View {
       ) {
         model.toggleAudio()
       }
+      HUDButton(
+        systemImage: model.clipboardSync ? "doc.on.clipboard" : "clipboard",
+        help: model.clipboardSync
+          ? "Clipboard sync on: turn off (⌃⌥⌘C)" : "Clipboard sync off: turn on (⌃⌥⌘C)",
+        active: model.clipboardSync
+      ) {
+        model.toggleClipboardSync()
+      }
       HUDButton(systemImage: "1.magnifyingglass", help: "Reset the host's desktop zoom (⌃⌥⌘0)") {
         model.resetHostZoom()
       }

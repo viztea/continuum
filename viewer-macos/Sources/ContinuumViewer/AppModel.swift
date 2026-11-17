@@ -43,6 +43,10 @@ final class AppModel: ObservableObject {
   @Published var showHint = false
   /// Display picker popover is open: keep the HUD (its anchor) up.
   @Published var displayPickerOpen = false
+  /// Clipboard sync on (remembered; defaults on).
+  @Published private(set) var clipboardSync =
+    UserDefaults.standard.object(forKey: "clipboardSync") as? Bool ?? true
+  private var clipboard: ClipboardSync?
   /// Host audio muted (remembered across sessions).
   @Published private(set) var audioMuted = UserDefaults.standard.bool(forKey: "audioMuted")
   private let pinHUD = ProcessInfo.processInfo.environment["CONTINUUM_DEBUG_HUD"] != nil
@@ -99,6 +103,12 @@ final class AppModel: ObservableObject {
     client.onCursorVisible = { [weak self] visible in
       self?.window?.streamView?.setRemoteCursorVisible(visible)
     }
+    let sync = ClipboardSync { [weak client] kind, data in client?.sendClipboard(kind: kind, data) }
+    clipboard = sync
+    client.onClipboard = { [weak self, weak sync] kind, data in
+      guard let self, self.generation == gen, self.clipboardSync else { return }
+      sync?.apply(kind: kind, data: data)
+    }
     self.client = client
     window?.streamView?.client = client
     guard client.start() else {
@@ -137,6 +147,8 @@ final class AppModel: ObservableObject {
       startStats()
       window?.reportViewerSize(immediately: true)
       client?.setAudio(enabled: !audioMuted)
+      client?.setClipboardSync(clipboardSync)
+      if clipboardSync { clipboard?.start() }
       // Debugging aid: keep the HUD (and stats) up without hovering.
       if pinHUD {
         showStats = true
@@ -158,6 +170,8 @@ final class AppModel: ObservableObject {
     generation += 1
     statsTimer?.invalidate()
     statsTimer = nil
+    clipboard?.stop()
+    clipboard = nil
     client?.stop()
     client = nil
     pointerLocked = false
@@ -234,6 +248,14 @@ final class AppModel: ObservableObject {
 
   func pointerLockChanged(_ locked: Bool) {
     pointerLocked = locked
+  }
+
+  func toggleClipboardSync() {
+    clipboardSync.toggle()
+    UserDefaults.standard.set(clipboardSync, forKey: "clipboardSync")
+    guard phase == .streaming else { return }
+    client?.setClipboardSync(clipboardSync)
+    if clipboardSync { clipboard?.start() } else { clipboard?.stop() }
   }
 
   func toggleAudio() {
