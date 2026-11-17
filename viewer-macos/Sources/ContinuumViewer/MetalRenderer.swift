@@ -1,3 +1,4 @@
+import CContinuum
 import CoreVideo
 import Metal
 import QuartzCore
@@ -31,7 +32,7 @@ final class MetalRenderer {
   private let pendingCond = NSCondition()
   /// Frame to present, its capture time, and whether it's a redraw of the
   /// last frame (tiles changed) rather than a new one.
-  private var pending: (CVPixelBuffer, UInt64, Bool)?
+  private var pending: (CVPixelBuffer, UInt64, Bool, UInt64)?
   private var lastFrame: CVPixelBuffer?
   private var running = true
 
@@ -48,9 +49,10 @@ final class MetalRenderer {
   private var maskRows = 1
   private var maskChanged = false
 
-  /// Called on the render thread after each present with the frame's host
-  /// capture time (local clock, 0 if unknown).
-  var onPresented: ((UInt64) -> Void)?
+  /// Called once each new frame is on screen: its host capture time, when
+  /// it was handed over decoded, and when it was shown (local `cn_now_us`
+  /// clock; capture 0 if unknown).
+  var onPresented: ((UInt64, UInt64, UInt64) -> Void)?
 
   /// Size of the most recently presented frame (thread-safe).
   var videoSize: CGSize {
@@ -62,7 +64,7 @@ final class MetalRenderer {
   /// Hand over a decoded frame; replaces any frame not yet presented.
   func submit(_ pixelBuffer: CVPixelBuffer, captureLocalUs: UInt64) {
     pendingCond.lock()
-    pending = (pixelBuffer, captureLocalUs, false)
+    pending = (pixelBuffer, captureLocalUs, false, cn_now_us())
     lastFrame = pixelBuffer
     pendingCond.signal()
     pendingCond.unlock()
@@ -73,7 +75,7 @@ final class MetalRenderer {
   private func redraw() {
     pendingCond.lock()
     if pending == nil, let last = lastFrame {
-      pending = (last, 0, true)
+      pending = (last, 0, true, 0)
       pendingCond.signal()
     }
     pendingCond.unlock()
@@ -156,7 +158,7 @@ final class MetalRenderer {
     while true {
       pendingCond.lock()
       while pending == nil && running { pendingCond.wait() }
-      guard running, let (pb, capture, isRedraw) = pending else {
+      guard running, let (pb, capture, isRedraw, submitted) = pending else {
         pendingCond.unlock()
         return
       }
@@ -167,8 +169,7 @@ final class MetalRenderer {
       let show = visible
       lock.unlock()
       if show {
-        present(pb)
-        if !isRedraw { onPresented?(capture) }
+        present(pb, captureLocalUs: isRedraw ? nil : capture, submittedUs: submitted)
       }
     }
   }
@@ -377,7 +378,7 @@ final class MetalRenderer {
   }
 
   /// Render and present (render thread).
-  private func present(_ pixelBuffer: CVPixelBuffer) {
+  private func present(_ pixelBuffer: CVPixelBuffer, captureLocalUs: UInt64?, submittedUs: UInt64) {
     guard let cache = textureCache else { return }
     let w = CVPixelBufferGetWidth(pixelBuffer)
     let h = CVPixelBufferGetHeight(pixelBuffer)
@@ -449,6 +450,14 @@ final class MetalRenderer {
     }
     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     enc.endEncoding()
+    if let capture = captureLocalUs, let report = onPresented {
+      // When it actually reached the screen (CACurrentMediaTime) → cn_now_us.
+      drawable.addPresentedHandler { d in
+        guard d.presentedTime > 0 else { return }
+        let shown = Double(cn_now_us()) - (CACurrentMediaTime() - d.presentedTime) * 1e6
+        report(capture, submittedUs, UInt64(max(0, shown)))
+      }
+    }
     cmd.present(drawable)
     cmd.addCompletedHandler { _ in _ = keep }
     cmd.commit()

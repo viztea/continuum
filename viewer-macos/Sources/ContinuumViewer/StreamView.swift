@@ -1,3 +1,4 @@
+import CContinuum
 import AppKit
 import QuartzCore
 
@@ -114,7 +115,23 @@ final class StreamView: NSView {
     refreshPin = link
   }
 
-  @objc private func refreshTick(_ link: CADisplayLink) {}
+  private var timingTicks = 0
+
+  /// Frame timing (Settings, experimental): a few times a second, tell the
+  /// host when this display refreshes, so it sends each refresh the newest
+  /// frame that still makes it.
+  @objc private func refreshTick(_ link: CADisplayLink) {
+    timingTicks += 1
+    guard timingTicks % 15 == 0, UserDefaults.standard.bool(forKey: "frameTiming"), let client
+    else { return }
+    let period = link.targetTimestamp - link.timestamp
+    guard period > 0.002, period < 0.1 else { return }
+    // CACurrentMediaTime → the client's clock (cn_now_us).
+    let nowUs = cn_now_us()
+    let ahead = link.targetTimestamp - CACurrentMediaTime()
+    let next = UInt64(max(0, Double(nowUs) + ahead * 1e6))
+    client.reportDisplayTiming(periodUs: UInt32(period * 1e6), nextVsyncUs: next)
+  }
 
   @objc private func occlusionChanged() {
     // CONTINUUM_DEBUG_RENDER_HIDDEN keeps drawing off-screen (for screenshots).

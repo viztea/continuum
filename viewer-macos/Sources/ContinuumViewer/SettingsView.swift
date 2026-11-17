@@ -12,6 +12,7 @@ struct SettingsView: View {
   @AppStorage("scrollLikeMac") private var scrollLikeMac = true
   @AppStorage("scrollAcceleration") private var scrollAcceleration = 1
   @AppStorage("scrollSpeed") private var scrollSpeed = 0.6
+  @AppStorage("frameTiming") private var frameTiming = false
 
   private static let shortcuts: [(String, String)] = [
     ("M", "Controls"), ("1–9", "Display"), ("S", "Stats"), ("L", "Pointer lock"),
@@ -51,6 +52,8 @@ struct SettingsView: View {
         } label: {
           Text("Trackpad scroll speed")
         }
+        toggle("Align frames to this display (experimental)", $frameTiming,
+          help: "The host runs at twice this display's refresh and sends each refresh the newest frame that still makes it: less waiting, and host apps react sooner. Uses more GPU on the host.")
         toggle("Exact pixels when the screen is still", $losslessTiles,
           help: "Once a region stops changing, the host sends its exact pixels, drawn over the video until it changes again. Uses some extra bandwidth after each change. Applies from the next connection.")
       }

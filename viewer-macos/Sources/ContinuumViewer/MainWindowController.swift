@@ -58,7 +58,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
       .store(in: &subscriptions)
     NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
       .receive(on: DispatchQueue.main)
-      .sink { [weak self] _ in self?.updateKeyTap() }
+      .sink { [weak self] _ in
+        self?.updateKeyTap()
+        self?.reportViewerSize(immediately: true)  // frame timing changes the refresh
+      }
       .store(in: &subscriptions)
     // Edge-to-edge full screen floats over the menu bar only while we're the
     // active app; other apps can come in front after ⌘Tab.
@@ -164,7 +167,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
       let px = view.convertToBacking(view.bounds).size
       // The virtual display runs at this screen's refresh rate, so frames
       // land evenly on its refreshes.
-      let hz = UInt16(clamping: window.screen?.maximumFramesPerSecond ?? 0)
+      // With frame timing (Settings), twice that: the host then picks, for
+      // each refresh here, the newest frame that still makes it.
+      let screenHz = window.screen?.maximumFramesPerSecond ?? 0
+      let hz = UInt16(
+        clamping: UserDefaults.standard.bool(forKey: "frameTiming") && screenHz > 0
+          ? min(screenHz * 2, 240) : screenHz)
       let size = (UInt32(px.width.rounded()), UInt32(px.height.rounded()), scale, hz)
       guard size.0 > 0, size.1 > 0, self.lastReported.map({ $0 != size }) ?? true else { return }
       self.lastReported = size

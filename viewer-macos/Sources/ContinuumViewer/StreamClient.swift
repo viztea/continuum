@@ -37,11 +37,19 @@ final class StreamClient {
   /// First decode failure of the current run (0 = decoding fine).
   private var failingSinceUs: UInt64 = 0
   private var lastStatsUs: UInt64 = 0
+  /// Capture → decoded (ready to present) of recent frames, for frame timing.
+  private var readyUs: [UInt64] = []
+  /// Capture → on screen of this stats window (presented time from Metal).
+  private var presentLatencies: [UInt64] = []
+  /// Decoded → on screen (local clock only).
+  private var decodedToShown: [UInt64] = []
 
   init(address: String, renderer: MetalRenderer) {
     self.address = address
     self.renderer = renderer
-    renderer.onPresented = { [weak self] capture in self?.presented(captureLocalUs: capture) }
+    renderer.onPresented = { [weak self] capture, decoded, shown in
+      self?.presented(captureLocalUs: capture, decodedUs: decoded, presentedUs: shown)
+    }
   }
 
   deinit { stop() }
@@ -180,7 +188,17 @@ final class StreamClient {
       return
     }
     failingSinceUs = 0
-    renderer.submit(out.pixelBuffer, captureLocalUs: frame.pointee.capture_local_us)
+    let capture = frame.pointee.capture_local_us
+    if capture > 0 {
+      let now = cn_now_us()
+      lock.lock()
+      if now > capture {
+        readyUs.append(now - capture)
+        if readyUs.count > 120 { readyUs.removeFirst(readyUs.count - 120) }
+      }
+      lock.unlock()
+    }
+    renderer.submit(out.pixelBuffer, captureLocalUs: capture)
     cn_report_decode_time(raw, out.decodeMicros)
 
     lock.lock()
@@ -189,14 +207,29 @@ final class StreamClient {
     lock.unlock()
   }
 
-  /// Render thread: a frame reached the screen.
-  private func presented(captureLocalUs capture: UInt64) {
-    let now = cn_now_us()
-    guard capture > 0, now > capture else { return }
+  /// A frame reached the screen at `shown` (both on the cn_now_us clock).
+  private func presented(captureLocalUs capture: UInt64, decodedUs: UInt64, presentedUs shown: UInt64) {
     lock.lock()
-    latencySum += now - capture
-    latencyCount += 1
+    if shown > decodedUs { decodedToShown.append(shown - decodedUs) }
     lock.unlock()
+    guard capture > 0, shown > capture else { return }
+    lock.lock()
+    latencySum += shown - capture
+    latencyCount += 1
+    presentLatencies.append(shown - capture)
+    lock.unlock()
+  }
+
+  /// Frame timing: report this display's refresh plus how long frames take
+  /// to become presentable (90th percentile of recent frames).
+  func reportDisplayTiming(periodUs: UInt32, nextVsyncUs: UInt64) {
+    guard let raw else { return }
+    lock.lock()
+    let sorted = readyUs.sorted()
+    lock.unlock()
+    guard sorted.count >= 10 else { return }
+    let p90 = sorted[sorted.count * 9 / 10]
+    cn_report_display_timing(raw, periodUs, nextVsyncUs, UInt32(clamping: p90))
   }
 
   // MARK: input
@@ -233,9 +266,19 @@ final class StreamClient {
     let n = max(frames, 1)
     let decodeMs = Double(decodeSum) / Double(n) / 1000
     // Nothing presented (e.g. window hidden): show a dash, not "nan".
+    let shown = presentLatencies.sorted()
     let e2e =
       latencyCount > 0
-      ? String(format: "%.2f ms", Double(latencySum) / Double(latencyCount) / 1000) : "–"
+      ? String(
+        format: "%.2f ms (p95 %.2f)", Double(latencySum) / Double(latencyCount) / 1000,
+        Double(shown[shown.count * 95 / 100]) / 1000) : "–"
+    presentLatencies.removeAll(keepingCapacity: true)
+    let d2s = decodedToShown.sorted()
+    decodedToShown.removeAll(keepingCapacity: true)
+    let shownLine =
+      d2s.isEmpty
+      ? "" : String(format: "  decoded→shown %.2f ms (p95 %.2f)",
+        Double(d2s.reduce(0, +)) / Double(d2s.count) / 1000, Double(d2s[d2s.count * 95 / 100]) / 1000)
     frames = 0
     decodeSum = 0
     latencySum = 0
@@ -263,6 +306,6 @@ final class StreamClient {
       format:
         "%.0f fps  %.1f Mbps%@  rtt %.2f ms\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
       s.fps, s.mbps, target, Double(s.rtt_us) / 1000, Double(s.network_latency_us) / 1000, decodeMs,
-      e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors) + audioLine
+      e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors) + shownLine + audioLine
   }
 }
