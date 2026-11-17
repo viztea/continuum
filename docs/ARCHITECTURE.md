@@ -295,6 +295,19 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   frame is on screen 3–4 ms after decode, but under a steady ~60 fps
   `nextDrawable()` blocks up to a refresh and about 49 ms (~3 refreshes)
   pass from commit to glass, in both immediate and display-synced mode.
+  **Full screen is the fix:** same stream (vkcube, steady ~60 fps,
+  `CONTINUUM_FULLSCREEN=1` to start in full screen, stats hidden),
+  decoded → shown:
+
+  | | immediate | smooth (display-synced) |
+  |---|---|---|
+  | window | 62–68 ms | 25–60 ms (earlier runs) |
+  | full screen | **7.7–8.2 ms (p95 10)** | 52–56 ms |
+
+  In full screen with immediate presentation macOS shows our frames
+  without compositing them (about half a refresh: the wait for the next
+  scanout), ~55 ms sooner than in a window. Display sync brings the deep
+  queue back even in full screen.
   Tried and reverted: one present in flight (waiting for the previous
   frame's presented callback throttled presents and made it worse), and
   presenting from a `CAMetalDisplayLink` with `preferredFrameLatency = 1`

@@ -112,6 +112,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     if window.styleMask.contains(.fullScreen) {
       NSApp.presentationOptions = Self.streamingFullScreen
     }
+    // CONTINUUM_FULLSCREEN (testing): go full screen once streaming starts.
+    if ProcessInfo.processInfo.environment["CONTINUUM_FULLSCREEN"] != nil, !isFullScreen {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+        guard let self, !self.isFullScreen else { return }
+        self.toggleFullScreen()
+      }
+    }
     return container.streamView.renderer
   }
 
