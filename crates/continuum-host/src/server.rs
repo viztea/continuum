@@ -207,8 +207,20 @@ struct Shared {
   /// Adaptive bitrate mode (None: off).
   abr_mode: Mutex<Option<Sensitivity>>,
   /// The viewer's display refresh (frame timing) and when it was reported.
-  display_timing: Mutex<Option<(DisplayTiming, Instant)>>
+  display_timing: Mutex<Option<(DisplayTiming, Instant)>>,
+  /// The viewer's display refresh rate (Hz, 0 = unknown): frames beyond it
+  /// can't be shown, so encoding and rate control stop there.
+  viewer_hz: AtomicU32,
+  /// Adaptive bitrate ignores delay until this time (`now_us`): just after
+  /// a viewer connects or the encoder reopens, frames captured during the
+  /// setup arrive late (46–408 ms measured), which isn't congestion but
+  /// cut the bitrate to 2 Mbps, and it climbs back slowly.
+  abr_settle_until_us: AtomicU64
 }
+
+/// Delay reports ignored after a viewer connects / the encoder reopens.
+const ABR_SETTLE_CONNECT_US: u64 = 3_000_000;
+const ABR_SETTLE_ENCODER_US: u64 = 1_500_000;
 
 impl Shared {
   fn peer_addr(&self) -> Option<SocketAddr> {
@@ -402,6 +414,10 @@ fn net_loop(
             let _ = input.send(SinkCmd::Input(InputEvent::ReleaseAll));
             shared.keyframe.store(true, Ordering::Relaxed);
             *shared.display_timing.lock().unwrap() = None;
+            shared.viewer_hz.store(0, Ordering::Relaxed);
+            shared
+              .abr_settle_until_us
+              .store(now_us() + ABR_SETTLE_CONNECT_US, Ordering::Relaxed);
             // Each viewer starts at the configured bitrate.
             let max = shared.max_bps.load(Ordering::Relaxed);
             let abr = *shared.abr_mode.lock().unwrap();
@@ -483,10 +499,11 @@ fn net_loop(
                   .filter(|&(t, _)| now > t)
                   .map(|(t, b)| (bytes - b) * 8 * 1_000_000 / (now - t));
                 if let Some(abr) = shared.abr.lock().unwrap().as_mut() {
+                  let settling = now < shared.abr_settle_until_us.load(Ordering::Relaxed);
                   let report = Report {
                     now_us: now,
                     loss: f.loss_ppm as f32 / 1e6,
-                    delay_us: (f.delay_us > 0).then_some(f.delay_us),
+                    delay_us: (f.delay_us > 0 && !settling).then_some(f.delay_us),
                     sent_bps
                   };
                   if let Some(t) = abr.update(report) {
@@ -525,6 +542,11 @@ fn net_loop(
                 peer.displays_sent = None;
               }
               Some(Incoming::Control(Control::ViewerSize(size))) => {
+                if size.refresh_hz > 0 {
+                  shared
+                    .viewer_hz
+                    .store(size.refresh_hz as u32, Ordering::Relaxed);
+                }
                 let first = !peer.sized;
                 peer.sized = true;
                 log::info!(
@@ -853,7 +875,15 @@ fn video_loop(
   // Compositors deliver at display refresh (e.g. 144 Hz); encode at most
   // `fps`, but always encode the newest frame once its slot comes due so the
   // end of a burst (then a static screen) isn't left stale.
-  let interval = Duration::from_secs_f64(1.0 / enc_cfg.fps as f64);
+  // The encode cap: --fps, and the viewer's refresh rate once known (more
+  // frames than it can show only spread the bitrate thinner). Updated each
+  // iteration.
+  let cap_of = |hz: u32| match hz {
+    0 => enc_cfg.fps,
+    hz => enc_cfg.fps.min(hz.max(24))
+  };
+  let mut cap_fps = cap_of(shared.viewer_hz.load(Ordering::Relaxed));
+  let mut interval = Duration::from_secs_f64(1.0 / cap_fps as f64);
   // Re-encodes of the last frame (tail, refinement, refresh waves) are due at
   // `next_due`; a new frame at `fresh_due`, which only new frames move, so a
   // re-encode never pushes a new frame back. Uneven delays there show as
@@ -921,6 +951,20 @@ fn video_loop(
   let mut joined: Vec<u8> = Vec::new();
 
   loop {
+    // Frame timing reports the viewer's true refresh (its size message
+    // then asks for twice that for the virtual display).
+    let timed_hz = shared
+      .display_timing
+      .lock()
+      .unwrap()
+      .filter(|(_, at)| at.elapsed() < Duration::from_secs(1))
+      .map(|(t, _)| (1_000_000.0 / t.period_us as f64).round() as u32);
+    let cap = cap_of(timed_hz.unwrap_or_else(|| shared.viewer_hz.load(Ordering::Relaxed)));
+    if cap != cap_fps {
+      cap_fps = cap;
+      interval = Duration::from_secs_f64(1.0 / cap as f64);
+      log::info!("encoding at most {cap} fps (the viewer's refresh)");
+    }
     let tail = tail_until.is_some_and(|t| Instant::now() < t);
     let wait = if pending {
       hold_until
@@ -1170,6 +1214,9 @@ fn video_loop(
         }
       }
       encoder = Some(e);
+      shared
+        .abr_settle_until_us
+        .store(now_us() + ABR_SETTLE_ENCODER_US, Ordering::Relaxed);
       encoder_base = frame_id;
       applied_bps = enc_cfg.bitrate;
       rc_fps = enc_cfg.fps;
@@ -1191,7 +1238,7 @@ fn video_loop(
     // over 15% only).
     if now.duration_since(rc_checked) >= Duration::from_secs(1) {
       rc_checked = now;
-      let want_fps = ((1.0 / motion_gap.as_secs_f64()).round() as u32).clamp(24, enc_cfg.fps);
+      let want_fps = ((1.0 / motion_gap.as_secs_f64()).round() as u32).clamp(24, cap_fps);
       if want_fps.abs_diff(rc_fps) * 100 > rc_fps * 15 &&
         encoder.as_mut().unwrap().set_frame_rate(want_fps)
       {

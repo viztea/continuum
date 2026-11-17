@@ -323,6 +323,19 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   Reduced |d|^0.75 by default, macOS as is; a 3-point step stays the
   same) and speed (0.25–2×, default 0.6×). Direction follows the Mac's
   setting ("Scroll in the same direction as this Mac").
+- **Encoding stops at the viewer's refresh.** With KWin capture uncapped,
+  frames can arrive faster than the viewer shows them (up to 81–85 fps
+  measured for a 60 Hz Mac); rate control then budgeted bitrate/85 per
+  frame and text got soft again. The encode cap and rate control's frame
+  rate now stop at the viewer's refresh: the period frame timing reports,
+  else the size message's refresh (which asks for twice the real one when
+  frame timing is on). Measured after: rate control at 60 fps, target
+  20 Mbps.
+- **Adaptive bitrate ignores delay while a connection settles** (3 s after a
+  viewer connects, 1.5 s after the encoder reopens). Frames captured while
+  the encoder and virtual display are set up arrive 46–408 ms late; that
+  read as congestion, cut the bitrate to 2 Mbps after every connect, and
+  it took tens of seconds to climb back. Loss still counts.
 - **Encoder frame rate follows the source.** Rate control budgets bitrate /
   fps per frame; told the 144 fps cap while a 60 Hz desktop sends 60
   frames, each frame got a 144th of the bitrate and most of it went
