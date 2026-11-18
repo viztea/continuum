@@ -6,6 +6,8 @@ mod encode;
 mod input;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod server;
 mod shutdown;
 mod tiles;
@@ -25,7 +27,9 @@ enum SourceKind {
   /// Synthetic moving pattern (any OS; for testing the pipeline)
   Testpattern,
   /// xdg-desktop-portal ScreenCast + RemoteDesktop via PipeWire (Linux)
-  Portal
+  Portal,
+  /// ScreenCaptureKit + VideoToolbox + CGEvent (macOS)
+  Screen
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -240,6 +244,15 @@ struct Args {
   /// Opus bitrate for host audio.
   #[arg(long, default_value_t = 128)]
   audio_kbps: u32,
+  /// macOS: capture in 4:2:0 instead of BGRA. Cheaper to encode (no
+  /// conversion pass: ~1.5 ms less per frame at 2560×1664), but there are
+  /// no exact pixels for lossless tiles.
+  #[arg(long)]
+  capture_yuv: bool,
+  /// macOS: VideoToolbox's low-latency rate control (each frame held to its
+  /// share of the bitrate; measured 3–4 ms slower per frame on an M5).
+  #[arg(long)]
+  vt_low_latency: bool,
   /// Name advertised on the LAN.
   #[arg(long)]
   name: Option<String>
@@ -248,6 +261,8 @@ struct Args {
 fn default_source() -> SourceKind {
   if cfg!(target_os = "linux") {
     SourceKind::Portal
+  } else if cfg!(target_os = "macos") {
+    SourceKind::Screen
   } else {
     SourceKind::Testpattern
   }
@@ -277,6 +292,12 @@ fn direct_nvenc(args: &Args) -> bool {
       .is_none_or(|e| e.ends_with("_nvenc"))
 }
 
+/// Will capture frames go to VideoToolbox directly (macOS screen capture
+/// without an FFmpeg encoder named)? It has no intra refresh, so HEVC.
+fn direct_videotoolbox(args: &Args) -> bool {
+  cfg!(target_os = "macos") && matches!(args.source, SourceKind::Screen) && args.encoder.is_none()
+}
+
 /// Codec and loss recovery. Intra refresh only helps if the viewer's decoder
 /// conceals missing references: VideoToolbox does for H.264 but rejects
 /// every HEVC frame after a loss, so HEVC needs reference invalidation (or
@@ -284,7 +305,7 @@ fn direct_nvenc(args: &Args) -> bool {
 fn codec_and_recovery(args: &Args) -> (Codec, Option<u32>, bool) {
   let direct = direct_nvenc(args);
   let codec = match args.codec {
-    CodecArg::Auto if direct => Codec::Hevc,
+    CodecArg::Auto if direct || direct_videotoolbox(args) => Codec::Hevc,
     c => c.into()
   };
   let recovery = match args.recovery {
@@ -467,7 +488,16 @@ fn run() -> Result<()> {
       )?
     }
     #[cfg(not(target_os = "linux"))]
-    SourceKind::Portal => anyhow::bail!("the portal source is only available on Linux")
+    SourceKind::Portal => anyhow::bail!("the portal source is only available on Linux"),
+    #[cfg(target_os = "macos")]
+    SourceKind::Screen => macos::start(
+      args.fps,
+      args.capture_yuv,
+      (!args.no_audio).then_some(args.audio_kbps.clamp(16, 510) as i32 * 1000),
+      !args.no_clipboard
+    )?,
+    #[cfg(not(target_os = "macos"))]
+    SourceKind::Screen => anyhow::bail!("the screen source is only available on macOS")
   };
 
   let bitrate = args.bitrate_mbps as u64 * 1_000_000;
@@ -492,7 +522,8 @@ fn run() -> Result<()> {
     min_qp: args.min_qp,
     aq_spatial: args.aq != Aq::Off,
     aq_temporal: args.aq == Aq::Temporal,
-    region_qp: args.damage_qp.0.is_some() || args.refine_ms > 0
+    region_qp: args.damage_qp.0.is_some() || args.refine_ms > 0,
+    vt_low_latency: args.vt_low_latency
   };
   let server_cfg = server::ServerConfig {
     bind: args.bind,

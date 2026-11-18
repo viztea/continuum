@@ -241,6 +241,10 @@ impl Lossless {
 
 /// Copy `frame`'s pixels (4 bytes each) into `out`; returns the row stride.
 fn read_pixels(frame: &Frame, out: &mut Vec<u8>) -> Result<usize> {
+  #[cfg(target_os = "macos")]
+  if frame.layout == PixelLayout::Nv12 {
+    bail!("4:2:0 capture has no exact pixels (--capture-yuv)");
+  }
   if !frame.data.is_empty() {
     out.clear();
     out.extend_from_slice(&frame.data);
@@ -254,7 +258,23 @@ fn read_pixels(frame: &Frame, out: &mut Vec<u8>) -> Result<usize> {
     crate::linux::gpu::download(gpu, out)?;
     Ok(frame.width as usize * 4)
   }
-  #[cfg(not(target_os = "linux"))]
+  #[cfg(target_os = "macos")]
+  {
+    let Some(pb) = &frame.native else {
+      bail!("frame has no pixels")
+    };
+    // IOSurface memory is shared with the GPU: reading it is a plain copy.
+    let row = frame.width as usize * 4;
+    pb.with_pixels(|px, stride| {
+      out.clear();
+      for y in 0..frame.height as usize {
+        out.extend_from_slice(&px[y * stride..y * stride + row]);
+      }
+    })
+    .ok_or_else(|| anyhow::anyhow!("can't lock the pixel buffer"))?;
+    Ok(row)
+  }
+  #[cfg(not(any(target_os = "linux", target_os = "macos")))]
   bail!("frame has no pixels")
 }
 
@@ -273,6 +293,7 @@ mod tests {
       capture_us: 0,
       data,
       gpu: None,
+      native: None,
       damage: None
     }
   }
@@ -379,5 +400,35 @@ mod tests {
     );
     let rest: Vec<_> = send_all(&mut l).into_iter().map(|c| c.col).collect();
     assert_eq!(rest, vec![2], "tile 2 is still sent");
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn reads_capture_pixel_buffers() {
+    let (w, h) = (70u32, 3u32);
+    let pb = crate::macos::sys::test_buffer(
+      w,
+      h,
+      objc2_core_video::kCVPixelFormatType_32BGRA,
+      |px, stride| {
+        for y in 0..h as usize {
+          for x in 0..w as usize * 4 {
+            px[y * stride + x] = (x + y * 7) as u8;
+          }
+        }
+      }
+    );
+    assert!(pb.stride() >= w as usize * 4);
+    let mut f = frame(w, h);
+    f.data.clear();
+    f.stride = pb.stride();
+    f.native = Some(pb);
+    let mut out = Vec::new();
+    // Rows come out tightly packed.
+    assert_eq!(read_pixels(&f, &mut out).unwrap(), w as usize * 4);
+    assert_eq!(out.len(), (w * h * 4) as usize);
+    assert_eq!(out[(w * 4 + 5) as usize], (5 + 7) as u8);
+    f.layout = PixelLayout::Nv12;
+    assert!(read_pixels(&f, &mut out).is_err());
   }
 }

@@ -76,6 +76,7 @@ fn run(slot: FrameSlot, sizes: &[(u32, u32)], fps: u32) {
         capture_us: now_us(),
         data,
         gpu: None,
+        native: None,
         damage: None
       }
     );

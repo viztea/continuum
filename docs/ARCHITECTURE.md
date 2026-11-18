@@ -4,7 +4,7 @@ Local-first, ultra-low-latency remote desktop. No cloud, no accounts: hosts are
 discovered on the LAN over mDNS and peers authenticate each other with pinned
 Noise static keys.
 
-Initial targets: **host on Wayland Linux**, **viewer on macOS**.
+Targets: **host on Wayland Linux or macOS**, **viewer on macOS**.
 
 ```
  HOST (Linux/Wayland)                                   VIEWER (macOS)
@@ -25,7 +25,7 @@ Initial targets: **host on Wayland Linux**, **viewer on macOS**.
 | Path | What |
 |---|---|
 | `crates/continuum-core` | Sans-IO protocol: wire format, Noise session, FEC fragmenter/reassembler, input keycodes, clock sync. Pure Rust, fully unit-tested. |
-| `crates/continuum-host` | Host binary. Capture sources (`testpattern`, `portal` on Linux), FFmpeg encoder, input sinks, UDP server. |
+| `crates/continuum-host` | Host binary. Capture sources (`testpattern`, `portal` on Linux, `screen` on macOS), encoders (direct NVENC, direct VideoToolbox, FFmpeg), input sinks, UDP server. |
 | `crates/continuum-viewer-ffi` | `staticlib` exposing a C ABI (`include/continuum.h`) to the Swift viewer. Owns the socket + network thread. |
 | `viewer-macos/` | SwiftPM app: decode, render, input capture. |
 
@@ -382,6 +382,116 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
 Measured on an RTX 3060 at 4720×3840 (two monitors): encode 36 ms → 9.5 ms and
 capture → received 65 ms → ~22 ms after switching to zero-copy, with GPU
 import ~2.5 ms.
+
+## Host on macOS
+
+`crates/continuum-host/src/macos/`, on the objc2 framework crates
+(ScreenCaptureKit, VideoToolbox, CoreMedia, CoreVideo, CoreGraphics, AppKit,
+IOKit). `--source screen` is the default on macOS; the server loop is the
+same as on Linux.
+
+- **Capture** (`capture.rs`): one `SCStream` per display (the main display
+  is display 0), at the display mode's pixel size, BGRA, sRGB, cursor
+  excluded, `minimumFrameInterval` = 1/`--fps`, queue depth 6 (the slot's
+  newest frame, one being encoded and the last one kept for re-encodes
+  stay well inside it). Each complete frame's IOSurface-backed
+  `CVPixelBuffer` goes into the `FrameSlot` as `Frame.native`, with no copy.
+  Idle frames (SCK's "nothing changed") aren't published, so a still screen
+  costs nothing. Inactive displays publish a standby frame every 500 ms,
+  as on Linux, so display switching (`FrameSlot::select`) shows current
+  content at once.
+  - **Damage** comes from `SCStreamFrameInfoDirtyRects`. They're in frame
+    pixels: captured at half the display's size, the rects spanned the
+    1280 px frame, not the 2560 pt display. A complete frame with no rects
+    (the first one) counts as all changed.
+  - **Capture time** is the frame's `SCStreamFrameInfoDisplayTime` (when it
+    was composited), not when the callback ran, so "capture → received"
+    includes SCK's own delay.
+  - **Displays that sleep** aren't listed by SCK, and a running stream
+    stops ("Failed to find any displays"). The host wakes them
+    (`IOPMAssertionDeclareUserActivity`) at startup, holds a
+    `PreventUserIdleDisplaySleep` assertion while a viewer watches (through
+    `StreamHooks`), and restarts stopped streams while one does.
+- **Encode** (`vt.rs`): VideoToolbox driven directly, hardware encoder
+  required. HEVC Main (H.264 High with `--codec h264`), real time, no frame
+  reordering, `MaxFrameDelayCount` 0, infinite GOP with keyframes on
+  request, BT.709, `AverageBitRate` plus `DataRateLimits` (1.5× the average
+  per second, one second's worth per 250 ms), `MinAllowedFrameQP` from
+  `--min-qp`. `set_bitrate` (adaptive bitrate) and `set_frame_rate` (the
+  measured source rate) apply live. The output callback's length-prefixed
+  NAL units become Annex B, with VPS/SPS/PPS in band before keyframes.
+  There's no intra refresh or reference invalidation in VideoToolbox, so
+  `--codec auto` picks HEVC with keyframe recovery. The FFmpeg encoders
+  remain the fallback (`--encoder NAME`, or if VideoToolbox fails); they read
+  the capture buffer's memory directly.
+  - **Measured** at 2560×1664 on an M5 (macOS 27), live desktop, probe on
+    the same Mac:
+
+    | Setup | Encode / frame | Capture → received |
+    |---|---|---|
+    | Low-latency rate control, capture surface encoded directly | 12.6 ms | ~13 ms |
+    | Standard rate control, capture surface directly | 9–12 ms | 11–15 ms |
+    | **Default:** BGRA → 4:2:0 with `VTPixelTransferSession`, then encode | 9.2 ms (≈4.4 + 4.5) | 9.3 ms |
+    | **`--capture-yuv`:** SCK delivers 4:2:0, encoded directly | 7.3 ms | 7.6 ms |
+
+  - **Low-latency rate control** (`kVTVideoEncoderSpecification_
+    EnableLowLatencyRateControl`) holds every frame to its share of the
+    bitrate, but cost a fixed ~10 ms per frame for HEVC here, on synthetic
+    and live frames alike, against ~4.5–6 ms without it. It also drops
+    frames that don't fit (with noise frames at 20 Mbps, most of them). It's
+    opt-in: `--vt-low-latency`. `RealTime`, `MaximizePowerEfficiency`,
+    `ReferenceBufferCount` 1 and spatial AQ off changed nothing measurable.
+  - **Capture surfaces are slow to read.** The same frame copied into a
+    VideoToolbox-allocated buffer encoded in 6.0 ms against 9–12 ms straight
+    from the SCK surface. Whatever reads a fresh SCK surface first pays
+    ~4 ms (the copy, the GPU transfer or the encoder), which looks like
+    waiting for the compositor's GPU work on it. Stripping its color
+    attachments helped a little (8.8 ms); the GPU transfer into the
+    encoder's own 4:2:0 pool, which also spares the encoder its RGB → YUV
+    pass, is what the default uses.
+  - **`--capture-yuv`** has SCK convert in its own composition pass (BT.709
+    matrix). It's 1.9 ms faster per frame, but lossless tiles need exact
+    BGRA, so the host turns them off for such frames (`tiles::read_pixels`
+    refuses 4:2:0). The Mac viewer asks for tiles by default, so BGRA is the
+    default.
+- **Input** (`input.rs`): `CGEventPost` at the HID tap from a
+  `HIDSystemState` source. Keys map USB HID usages to `kVK_*` codes;
+  modifiers are posted as `FlagsChanged` and their flags (generic plus
+  left/right device bits) go on every event, so shortcuts work. Mouse
+  buttons carry click counts (same button within 500 ms and 4 pt), so
+  double-clicks select words. Absolute motion maps to the active display's
+  bounds in points; relative motion adds deltas (and sets the event's delta
+  fields, for games). While a button is held, motion is sent as drags.
+  Smooth scrolling goes in pixel units, wheels in whole lines; the viewer's
+  deltas already have macOS's sign. Posting needs the Accessibility
+  permission: the host checks with `CGPreflightPostEventAccess` at startup,
+  asks macOS to prompt, and logs clearly that input is ignored otherwise.
+- **Cursor** (`cursor.rs`): frames are captured without the cursor. A thread
+  reads the position every 4 ms (`CGEventGetLocation`, normalized to the
+  active display) and renders `NSCursor.currentSystemCursor` every 33 ms at
+  the display's pixel scale into premultiplied BGRA for the `CursorFeed`;
+  identical shapes are deduplicated there.
+- **Audio** (`audio.rs`): the first display's stream also captures system
+  audio (48 kHz stereo float, planar; this process excluded), which goes
+  through the same Opus encoder and packets as on Linux. Samples are
+  dropped while no viewer listens.
+- **Clipboard** (`clipboard.rs`): `NSPasteboard.changeCount` polled every
+  250 ms, as the viewer does: text, or images as PNG (TIFF converted).
+  Viewer images are written as PNG plus TIFF. Items marked concealed,
+  transient or auto-generated aren't sent; fingerprints stop echoes.
+
+Verified end to end on one Mac with the probe: the decoded stream against a
+`screencapture` of the same moment (same geometry and colours, cursor
+absent), absolute motion (lands on the exact point), typing with Shift and
+⌘ shortcuts (⌘A, text, ⌘S into TextEdit), double-click word selection,
+smooth scroll direction, cursor shapes (arrow, I-beam), system audio (peaks
+while a sound plays), and the clipboard both ways.
+
+Not done: several displays at once was not tested (one built-in display
+here); display hot-plug and mode changes need a host restart; no virtual
+display (a CGVirtualDisplay equivalent of KWin's); no static refinement
+(VideoToolbox takes no QP maps); input at the login window is refused by
+macOS (secure input).
 
 ## Direct NVENC and progressive frames
 

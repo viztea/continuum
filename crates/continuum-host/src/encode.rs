@@ -49,7 +49,10 @@ pub struct EncoderConfig {
   pub aq_temporal: bool,
   /// Accept per-region QP offsets ([`QpHint`]). Direct NVENC.
   #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-  pub region_qp: bool
+  pub region_qp: bool,
+  /// VideoToolbox low-latency rate control (macOS).
+  #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+  pub vt_low_latency: bool
 }
 
 /// Side of a [`RegionMask`] cell in pixels. Divides the encoders' block
@@ -214,6 +217,18 @@ pub fn open_encoder(cfg: &EncoderConfig, frame: &Frame) -> Result<Box<dyn VideoE
     match crate::linux::nvenc::NvencEncoder::open(cfg, frame) {
       Ok(e) => return Ok(Box::new(e)),
       Err(e) => log::warn!("direct NVENC unavailable, using FFmpeg: {e:#}")
+    }
+  }
+  // macOS: VideoToolbox directly for capture pixel buffers, unless an
+  // FFmpeg encoder was asked for by name.
+  #[cfg(target_os = "macos")]
+  if frame.native.is_some() &&
+    cfg.encoder.is_none() &&
+    matches!(cfg.codec, Codec::H264 | Codec::Hevc)
+  {
+    match crate::macos::vt::VtEncoder::open(cfg, frame) {
+      Ok(e) => return Ok(Box::new(e)),
+      Err(e) => log::warn!("direct VideoToolbox unavailable, using FFmpeg: {e:#}")
     }
   }
   Ok(Box::new(Encoder::open(cfg, frame)?))
@@ -413,7 +428,9 @@ fn rgb_pixel(layout: PixelLayout) -> Pixel {
     PixelLayout::Bgra => Pixel::BGRA,
     PixelLayout::Bgrx => Pixel::BGRZ,
     PixelLayout::Rgba => Pixel::RGBA,
-    PixelLayout::Rgbx => Pixel::RGBZ
+    PixelLayout::Rgbx => Pixel::RGBZ,
+    #[cfg(target_os = "macos")]
+    PixelLayout::Nv12 => Pixel::NV12
   }
 }
 
@@ -441,6 +458,10 @@ impl Encoder {
   /// Open the configured encoder for `frame`, or the first candidate that
   /// works. GPU frames restrict the choice to NVENC.
   pub fn open(cfg: &EncoderConfig, frame: &Frame) -> Result<Self> {
+    #[cfg(target_os = "macos")]
+    if frame.layout == PixelLayout::Nv12 {
+      bail!("the FFmpeg encoders take packed RGB frames (drop --capture-yuv)");
+    }
     ff::init().context("ffmpeg init")?;
     let (width, height, layout) = (frame.width, frame.height, frame.layout);
     let names: Vec<&str> = match &cfg.encoder {
@@ -671,9 +692,31 @@ impl Encoder {
       return self.drain(&mut emit);
     }
 
+    #[cfg(target_os = "macos")]
+    if frame.data.is_empty() &&
+      let Some(pb) = &frame.native
+    {
+      // A capture pixel buffer: convert straight from its memory.
+      let (scaler, staging) = (&mut self.scaler, &mut self.staging);
+      pb.with_pixels(|px, stride| match scaler {
+        Some(s) => s.run(px, stride, frame.height, staging),
+        None => copy_packed(px, stride, frame.width, frame.height, staging)
+      })
+      .ok_or_else(|| anyhow!("can't lock the pixel buffer"))?;
+      self.staging.set_pts(Some(pts));
+      self.staging.set_kind(kind);
+      self.enc.send_frame(&self.staging)?;
+      return self.drain(&mut emit);
+    }
     match &mut self.scaler {
       Some(s) => s.run(&frame.data, frame.stride, frame.height, &mut self.staging),
-      None => copy_packed(frame, &mut self.staging)
+      None => copy_packed(
+        &frame.data,
+        frame.stride,
+        frame.width,
+        frame.height,
+        &mut self.staging
+      )
     }
 
     if let Some(hw) = &self.hw {
@@ -725,13 +768,12 @@ fn frames_ctx_id(f: &ff::frame::Video) -> usize {
 }
 
 /// Copy a packed RGB frame into an ffmpeg frame row by row (strides differ).
-fn copy_packed(src: &Frame, dst: &mut ff::frame::Video) {
-  let row = src.width as usize * 4;
+fn copy_packed(src: &[u8], stride: usize, width: u32, height: u32, dst: &mut ff::frame::Video) {
+  let row = width as usize * 4;
   let dst_stride = dst.stride(0);
   let out = dst.data_mut(0);
-  for y in 0..src.height as usize {
-    out[y * dst_stride..y * dst_stride + row]
-      .copy_from_slice(&src.data[y * src.stride..y * src.stride + row]);
+  for y in 0..height as usize {
+    out[y * dst_stride..y * dst_stride + row].copy_from_slice(&src[y * stride..y * stride + row]);
   }
 }
 

@@ -36,3 +36,19 @@ continuum-core = { workspace = true, features = ["opus"] }
 
 [target.'cfg(target_os = "linux")'.build-dependencies]
 bindgen = "0.72"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"
+objc2-core-graphics = "0.3"
+objc2-app-kit = "0.3"
+objc2-io-kit = "0.3"
+objc2-core-audio-types = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+continuum-core = { workspace = true, features = ["opus"] }

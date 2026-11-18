@@ -14,7 +14,7 @@ to how the Mac presents frames, and latency is measured, not assumed.
 |---|---|
 | **Host: Linux (Wayland)** | Working. KDE Plasma and GNOME through the desktop portal; NVIDIA via direct NVENC, AMD/Intel via VAAPI |
 | **Viewer: macOS** | Working. Native AppKit/Metal app, macOS 14+ |
-| Host: macOS | In progress |
+| **Host: macOS** | Working. ScreenCaptureKit capture, VideoToolbox HEVC, CGEvent input, macOS 14+ (tested on an M5 with macOS 27) |
 | Host: Windows | Planned |
 
 ## Highlights
@@ -127,6 +127,30 @@ scale (otherwise it runs at 60 Hz). While the virtual display is streamed,
 your windows move onto it, and back when you disconnect (`--no-move-windows`
 leaves them where they are).
 
+### Host on macOS
+
+You need Rust, FFmpeg (`brew install ffmpeg`, for the fallback encoders) and
+libopus (`brew install opus`).
+
+```sh
+cargo build --release -p continuum-host
+target/release/continuum-host --pair
+```
+
+macOS asks for two permissions, for the app that runs the host (your
+terminal, or the host binary itself when it's started some other way). Grant
+both in System Settings → Privacy & Security, then restart the host:
+- **Screen & System Audio Recording**, to capture the displays and the
+  system audio;
+- **Accessibility**, to inject the viewer's keyboard and mouse. Without it
+  the picture works but input is ignored; the host says so at startup.
+
+Every display is offered, captured at its native pixel size; the cursor is
+sent as data and drawn on the viewer. The host keeps the displays awake while
+a viewer watches, and wakes them if they slept. `--capture-yuv` captures in
+4:2:0, which encodes about 2 ms faster per frame but can't send exact pixels
+for still regions.
+
 ### Viewer on macOS
 
 You need the Xcode command-line tools, Rust, and libopus (`brew install opus`).
@@ -189,7 +213,7 @@ The defaults suit a fast LAN with an NVIDIA GPU. The most useful options:
 |---|---|---|
 | `--bitrate-mbps N` | 40 | Bitrate ceiling; adaptive bitrate works below it |
 | `--fps N` | 144 | Upper bound on encoded frames per second |
-| `--codec auto\|hevc\|h264\|av1` | auto | HEVC with reference invalidation on direct NVENC, otherwise H.264 with intra refresh |
+| `--codec auto\|hevc\|h264\|av1` | auto | HEVC with reference invalidation on direct NVENC, HEVC on a Mac, otherwise H.264 with intra refresh |
 | `--yuv444` | off | HEVC 4:4:4: sharp coloured text while it moves, a little more bitrate |
 | `--abr sensitive\|relaxed\|off` | sensitive | `relaxed` rides out flaky Wi-Fi; `off` is a fixed bitrate |
 | `--fec F` | 0.10 | Parity as a fraction of data |
@@ -201,6 +225,8 @@ The defaults suit a fast LAN with an NVIDIA GPU. The most useful options:
 | `--keep-vrr` | | Leave variable refresh on (by default it's turned off on a streamed monitor, for even capture timing) |
 | `--name NAME` | | Name advertised on the network |
 | `--bind ADDR` | 0.0.0.0:9870 | UDP address to listen on |
+| `--capture-yuv` | off | macOS: capture in 4:2:0 (faster encode, no lossless tiles) |
+| `--vt-low-latency` | off | macOS: VideoToolbox's low-latency rate control (steadier frame sizes, 3–4 ms slower per frame) |
 
 `continuum-host --help` lists everything else: NVENC preset and AQ, slices,
 recovery mode, pacing, MTU and more. The architecture doc records what each
@@ -223,6 +249,15 @@ MacBook viewer with a 60 Hz display, on Wi-Fi.
 
 On a Mac alone, the loopback test (test pattern host, 1080p60) measures about
 1.5 ms from capture to frame received and about 4 ms to Metal present.
+
+A Mac as host (M5 MacBook, built-in display at 2560×1664, HEVC, viewer on
+the same Mac):
+
+| | |
+|---|---|
+| Encode, default (BGRA capture, GPU conversion) | ~9.2 ms |
+| Encode, `--capture-yuv` | ~7.3 ms |
+| Composited on the display → frame received | 9.3 ms (7.6 ms with `--capture-yuv`) |
 
 ## Troubleshooting
 
@@ -263,12 +298,12 @@ cargo fmt --all
 
 `cargo fmt` uses a 2-space indent; see `rustfmt.toml`.
 
-You can test without a Linux machine. The host runs on macOS with a
-synthetic source, and `probe` is a headless viewer that prints per-second
-stats and can save the stream:
+You can test on one Mac. The host streams the Mac's own screen (or a
+synthetic source with `--source testpattern`), and `probe` is a headless
+viewer that prints per-second stats and can save the stream:
 
 ```sh
-cargo run --release -p continuum-host -- --source testpattern --trust-any --bind 127.0.0.1:9870
+cargo run --release -p continuum-host -- --trust-any --no-mdns --bind 127.0.0.1:9870
 ```
 
 ```sh
@@ -282,6 +317,10 @@ Environment variables for testing:
 | `CONTINUUM_TEST_DROP=every_ms:for_ms` | Viewer: drop all video for `for_ms` once per `every_ms` |
 | `CONTINUUM_TRACE_PRESENT=1` | Viewer: log the present timeline every 30th frame |
 | `CONTINUUM_FULLSCREEN=1` | Viewer: start in full screen |
+
+The probe also drives the host for input and clipboard tests
+(`CONTINUUM_PROBE_WIGGLE`, `_CLICK`, `_TYPE`, `_SCROLL`, `_CLIPBOARD`,
+`_CURSOR`, `_AUDIO`); see the top of `examples/probe.rs`.
 
 ## Licence
 

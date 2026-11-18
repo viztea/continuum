@@ -814,6 +814,7 @@ fn open_stream(
                 capture_us: t0,
                 data: Vec::new(),
                 gpu: Some(frame),
+                native: None,
                 damage: take_damage(&mut ud.damage)
               }
             );
@@ -855,6 +856,7 @@ fn open_stream(
           capture_us: now,
           data: buf,
           gpu: None,
+          native: None,
           damage: take_damage(&mut ud.damage)
         }
       );

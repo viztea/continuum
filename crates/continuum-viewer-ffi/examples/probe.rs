@@ -5,10 +5,22 @@
 //!
 //! `CONTINUUM_PROBE_WIGGLE=1` sweeps the host pointer diagonally across the
 //! middle of the screen (motion only: no clicks or keys) to test injection.
+//! `CONTINUUM_PROBE_CLICK=<x>,<y>[,<n>]` moves to the normalized point and
+//! clicks the left button `n` times (default 1) before typing.
+//! `CONTINUUM_PROBE_TYPE=<text>` types `text` as HID key events after the
+//! wiggle (letters, digits, space, `.`, `,`; `⌘x` presses Command+x).
+//! `CONTINUUM_PROBE_CLIPBOARD=<text>` puts `text` on the host clipboard
+//! after connecting; host clipboard changes are always printed.
+//! `CONTINUUM_PROBE_SCROLL=<dy>[,<steps>]` sends `steps` (default 10) smooth
+//! scroll events of `dy` points each (macOS sign: negative scrolls down).
+//! `CONTINUUM_PROBE_AUDIO=1` reads host audio each second and prints its
+//! stats and peak level.
 //! `CONTINUUM_PROBE_SELECT=<id>` switches to that display right after
 //! connecting. `CONTINUUM_PROBE_CURSOR=1` prints the host cursor position
-//! updates. `CONTINUUM_PROBE_SIZE=<w>x<h>@<scale>[,<w>x<h>@<scale> after 4 s]`
-//! reports a viewer size (the host sizes its virtual display to it).
+//! and shape updates (`CONTINUUM_PROBE_CURSOR=<dir>` also saves each shape
+//! as `cursor-<serial>.ppm`, composited on grey).
+//! `CONTINUUM_PROBE_SIZE=<w>x<h>@<scale>[,<w>x<h>@<scale> after 4 s]` reports a
+//! viewer size (the host sizes its virtual display to it).
 //! `CONTINUUM_PROBE_TILES=<dir>` asks for lossless tiles, assembles them into
 //! a picture, and saves it (`tiles-<n>.ppm`, invalid tiles magenta) each time
 //! a frame invalidates tiles, i.e. the settled state just before a change.
@@ -94,6 +106,37 @@ impl Handler for Probe {
         d.x,
         d.y
       );
+    }
+  }
+
+  fn cursor_shape(&mut self, s: &continuum_viewer::client::CursorShape) {
+    let Some(dir) = std::env::var_os("CONTINUUM_PROBE_CURSOR") else {
+      return;
+    };
+    eprintln!(
+      "cursor shape {}: {}x{}, hotspot {},{}",
+      s.serial, s.width, s.height, s.hot_x, s.hot_y
+    );
+    let dir = PathBuf::from(dir);
+    if dir.is_dir() {
+      // Premultiplied BGRA over mid grey.
+      let mut ppm = format!("P6\n{} {}\n255\n", s.width, s.height).into_bytes();
+      for px in s.bgra.chunks_exact(4) {
+        let a = px[3] as u32;
+        for c in [px[2], px[1], px[0]] {
+          ppm.push((c as u32 + 128 * (255 - a) / 255).min(255) as u8);
+        }
+      }
+      let _ = std::fs::write(dir.join(format!("cursor-{}.ppm", s.serial)), ppm);
+    }
+  }
+
+  fn clipboard(&mut self, kind: u8, data: &[u8]) {
+    match kind {
+      continuum_core::clipboard::KIND_TEXT => {
+        eprintln!("host clipboard: text {:?}", String::from_utf8_lossy(data))
+      }
+      _ => eprintln!("host clipboard: kind {kind}, {} bytes", data.len())
     }
   }
 
@@ -222,6 +265,46 @@ fn main() -> anyhow::Result<()> {
       std::thread::sleep(Duration::from_millis(16));
     }
   }
+  if let Ok(text) = std::env::var("CONTINUUM_PROBE_CLIPBOARD") {
+    std::thread::sleep(Duration::from_millis(500));
+    client.send_clipboard(continuum_core::clipboard::KIND_TEXT, text.into_bytes());
+  }
+  if let Ok(spec) = std::env::var("CONTINUUM_PROBE_CLICK") {
+    let v: Vec<f32> = spec
+      .split(',')
+      .filter_map(|p| p.trim().parse().ok())
+      .collect();
+    if let [x, y, ref rest @ ..] = v[..] {
+      std::thread::sleep(Duration::from_millis(500));
+      client.send_input(InputEvent::MoveAbs { x, y });
+      std::thread::sleep(Duration::from_millis(50));
+      for _ in 0..rest.first().map_or(1, |n| *n as u32) {
+        for down in [true, false] {
+          client.send_input(InputEvent::Button {
+            button: continuum_core::input::MouseButton::Left,
+            down
+          });
+          std::thread::sleep(Duration::from_millis(40));
+        }
+      }
+    }
+  }
+  if let Ok(spec) = std::env::var("CONTINUUM_PROBE_SCROLL") {
+    let v: Vec<f32> = spec
+      .split(',')
+      .filter_map(|p| p.trim().parse().ok())
+      .collect();
+    if let Some(&dy) = v.first() {
+      for _ in 0..v.get(1).map_or(10, |n| *n as u32) {
+        client.send_input(InputEvent::Scroll { dx: 0.0, dy, precise: true });
+        std::thread::sleep(Duration::from_millis(16));
+      }
+    }
+  }
+  if let Ok(text) = std::env::var("CONTINUUM_PROBE_TYPE") {
+    std::thread::sleep(Duration::from_millis(300));
+    type_text(&client, &text);
+  }
   let mut selected = true;
   while start.elapsed() < Duration::from_secs(secs) {
     if let Some(id) = select &&
@@ -240,6 +323,13 @@ fn main() -> anyhow::Result<()> {
       client.viewer_size(w, h, s, 0);
     }
     std::thread::sleep(Duration::from_secs(1));
+    if std::env::var_os("CONTINUUM_PROBE_AUDIO").is_some() {
+      // Drain the jitter buffer as a speaker would, then report.
+      let (mut l, mut r) = (vec![0f32; 48_000], vec![0f32; 48_000]);
+      client.read_audio(&mut l, &mut r);
+      let peak = l.iter().chain(&r).fold(0f32, |m, v| m.max(v.abs()));
+      eprintln!("audio {:?}, peak {peak:.3}", client.audio_stats());
+    }
     let s = client.stats();
     let (n, k, lat) = std::mem::take(&mut *frames.lock().unwrap());
     eprintln!(
@@ -255,4 +345,50 @@ fn main() -> anyhow::Result<()> {
   }
   drop(client);
   Ok(())
+}
+
+/// HID usage (page 7) and shift for a printable ASCII character.
+fn hid_for(c: char) -> Option<(u16, bool)> {
+  Some(match c {
+    'a'..='z' => (0x04 + (c as u16 - 'a' as u16), false),
+    'A'..='Z' => (0x04 + (c as u16 - 'A' as u16), true),
+    '1'..='9' => (0x1e + (c as u16 - '1' as u16), false),
+    '0' => (0x27, false),
+    ' ' => (0x2c, false),
+    '.' => (0x37, false),
+    ',' => (0x36, false),
+    _ => return None
+  })
+}
+
+fn type_text(client: &Client, text: &str) {
+  use continuum_core::input::hid;
+  let key = |usage: u16, down: bool| {
+    client.send_input(InputEvent::Key { usage, down });
+    std::thread::sleep(Duration::from_millis(15));
+  };
+  let mut command = false;
+  for c in text.chars() {
+    if c == '⌘' {
+      command = true;
+      continue;
+    }
+    let Some((usage, shift)) = hid_for(c) else {
+      continue;
+    };
+    let modifier = if command {
+      Some(hid::LEFT_GUI)
+    } else {
+      shift.then_some(hid::LEFT_SHIFT)
+    };
+    if let Some(m) = modifier {
+      key(m, true);
+    }
+    key(usage, true);
+    key(usage, false);
+    if let Some(m) = modifier {
+      key(m, false);
+    }
+    command = false;
+  }
 }

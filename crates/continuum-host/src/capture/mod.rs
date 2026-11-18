@@ -20,7 +20,11 @@ pub enum PixelLayout {
   Bgra,
   Bgrx,
   Rgba,
-  Rgbx
+  Rgbx,
+  /// Biplanar 4:2:0, video range (macOS `--capture-yuv`; only in a native
+  /// frame, never in `data`).
+  #[cfg(target_os = "macos")]
+  Nv12
 }
 
 /// A changed area of a frame, in pixels.
@@ -61,6 +65,13 @@ pub fn add_damage(into: &mut Damage, more: &Damage) {
   }
 }
 
+/// A platform frame the platform encoder takes without copying.
+#[cfg(target_os = "macos")]
+pub type NativeFrame = crate::macos::sys::PixelBuffer;
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+pub enum NativeFrame {}
+
 pub struct Frame {
   pub width: u32,
   pub height: u32,
@@ -72,6 +83,9 @@ pub struct Frame {
   pub data: Vec<u8>,
   /// Zero-copy path: a hardware frame (e.g. CUDA) the encoder takes as-is.
   pub gpu: Option<ffmpeg_next::frame::Video>,
+  /// Zero-copy path on macOS: the capture's IOSurface-backed pixel buffer,
+  /// handed to VideoToolbox as-is.
+  pub native: Option<NativeFrame>,
   /// What changed since the previous frame the source produced.
   pub damage: Damage
 }
@@ -312,6 +326,7 @@ mod tests {
       capture_us: 0,
       data: vec![0; 4],
       gpu: None,
+      native: None,
       damage: Some(vec![Rect { x: w, y: 0, w: 1, h: 1 }])
     }
   }
