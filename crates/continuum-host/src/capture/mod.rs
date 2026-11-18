@@ -85,6 +85,7 @@ pub struct Frame {
   pub gpu: Option<ffmpeg_next::frame::Video>,
   /// Zero-copy path on macOS: the capture's IOSurface-backed pixel buffer,
   /// handed to VideoToolbox as-is.
+  #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
   pub native: Option<NativeFrame>,
   /// What changed since the previous frame the source produced.
   pub damage: Damage

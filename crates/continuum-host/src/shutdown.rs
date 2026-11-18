@@ -8,7 +8,7 @@ type Hook = Box<dyn FnOnce() + Send>;
 static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
 
 /// Run `f` when the host is asked to exit.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn on_exit(f: impl FnOnce() + Send + 'static) {
   HOOKS.lock().unwrap().push(Box::new(f));
 }
