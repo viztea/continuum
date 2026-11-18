@@ -1,37 +1,108 @@
 # Continuum
 
-Local-first, low-latency remote desktop. No accounts or relay servers: the
-host advertises itself on the LAN, peers authenticate with pinned Noise keys,
-and video goes over a custom UDP transport with Reed-Solomon FEC.
+Continuum is a local-first remote desktop built for very low latency. You
+use the computer next to you, or across the house, from your Mac as if you
+were sitting at it.
 
-- **Host:** Wayland Linux (xdg-desktop-portal + PipeWire, VAAPI/NVENC via FFmpeg)
-- **Viewer:** macOS (VideoToolbox + Metal, native AppKit input)
+There are no accounts, cloud services or relay servers. Hosts announce
+themselves on your network, and viewer and host recognise each other by
+pinned keys. Video travels over a custom encrypted UDP transport with
+forward error correction. Every stage is tuned, from zero-copy GPU capture
+to how the Mac presents frames, and latency is measured, not assumed.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
-
-## Layout
-
-| Path | |
+| | Status |
 |---|---|
-| `crates/continuum-core` | Sans-IO protocol: wire format, Noise transport, FEC, sessions |
-| `crates/continuum-host` | Host binary |
-| `crates/continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`) + `probe` CLI |
-| `viewer-macos` | Swift viewer app |
+| **Host: Linux (Wayland)** | Working. KDE Plasma and GNOME through the desktop portal; NVIDIA via direct NVENC, AMD/Intel via VAAPI |
+| **Viewer: macOS** | Working. Native AppKit/Metal app, macOS 14+ |
+| Host: macOS | In progress |
+| Host: Windows | Planned |
 
-## Linux host
+## Highlights
 
-Requires FFmpeg ≥ 7 dev libs (with VAAPI and/or NVENC), PipeWire dev libs, and a
-compositor whose portal implements **RemoteDesktop + ScreenCast** (GNOME ≥ 45,
-KDE Plasma ≥ 6.1).
+- **Zero-copy capture and encode on NVIDIA.** Captured frames go from PipeWire
+  DMA-BUFs through Vulkan into CUDA and straight to NVENC, driven directly
+  rather than through FFmpeg. Encoding takes about 2.5 ms per 1440p frame on
+  an RTX 3060.
+- **Recovery without keyframes.** Reed-Solomon FEC repairs most losses.
+  When a frame is lost anyway, the encoder stops referencing it
+  (reference-frame invalidation) and the stream carries on from the last
+  good frame.
+- **Sharp text.** Once the screen settles, the areas that changed get
+  re-encoded at higher quality (static refinement), then replaced by their
+  exact pixels as lossless tiles drawn over the video. Optional HEVC 4:4:4
+  keeps coloured text crisp while it moves.
+- **Adaptive bitrate** driven by loss and queueing delay, with a gentler
+  mode for flaky Wi-Fi.
+- **Even frame pacing.** The encoder's rate control follows the source's
+  real frame rate and stops at the viewer's refresh, and each frame goes out
+  in one burst.
+- **Virtual display (KDE).** The host can stream a display that matches your
+  viewer window's size and refresh rate, and keeps working while the PC's
+  monitors are off.
+- **Also:**
+  - Host audio (Opus).
+  - Two-way clipboard for text and images.
+  - The host cursor drawn locally on the Mac, so the pointer never waits
+    for the network.
+  - libei input on Wayland.
+  - Multiple displays you can switch between.
+- **A Mac app that feels native:**
+  - A small main window listing hosts on your network and recent ones, in
+    Liquid Glass.
+  - Each stream in its own window, with edge-to-edge full screen.
+  - Searchable settings.
+  - Pointer lock, and system shortcuts sent to the host.
 
-```sh
-cargo run --release -p continuum-host -- --pair
+## How it works
+
+```
+ HOST (Linux/Wayland)                                VIEWER (macOS)
+ ┌───────────────────────────────┐                   ┌───────────────────────────────┐
+ │ xdg-desktop-portal + PipeWire │                   │ Swift app (AppKit, SwiftUI)   │
+ │  └ DMA-BUF → Vulkan → CUDA    │   UDP, Noise XX   │  ├ VideoToolbox decode        │
+ │ NVENC (direct) / FFmpeg       │ ─── video+FEC ──▶ │  ├ Metal presentation         │
+ │ libei input, KWin integration │ ◀── input ─────── │  └ input, cursor, clipboard   │
+ │ Opus audio, clipboard         │ ◀── feedback ──── │ libcontinuum_viewer (Rust):   │
+ └───────────────────────────────┘                   │  reassembly, FEC, crypto      │
+                                                     └───────────────────────────────┘
 ```
 
-The first run shows the portal's screen-share dialog. Later runs reuse the
-restore token. To keep it running across logouts and reboots, install it as a
-systemd user service (started with the graphical session, restarted if it
-exits; it keeps the other flags you pass):
+The protocol crate is sans-IO and unit-tested. Every video packet carries
+the host's capture time, and the viewer keeps an NTP-style clock offset, so
+the stats overlay shows live latency from capture to screen. The design,
+and the measurement behind each decision, is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+**Trust.** Each side has a long-lived X25519 key (the host's is
+`~/.config/continuum/host.key`). Sessions use
+`Noise_XX_25519_ChaChaPoly_BLAKE2s`. Keys are pinned on first use, and the
+host only accepts viewers it has paired with.
+
+## Getting started
+
+### Host on Linux
+
+You need:
+- Rust (stable);
+- FFmpeg 7 or later with development headers (with VAAPI and/or NVENC);
+- PipeWire development headers;
+- libopus;
+- a compositor whose portal implements RemoteDesktop and ScreenCast
+  (KDE Plasma 6.1+ or GNOME 45+);
+- for the zero-copy path, an NVIDIA GPU and driver.
+
+```sh
+cargo build --release -p continuum-host
+target/release/continuum-host --pair
+```
+
+The first run shows the portal's screen-sharing dialog; later runs reuse its
+restore token. `--pair` remembers each new viewer that connects. Run it once
+per viewer, then drop the flag; unknown viewers are refused after that.
+
+To keep the host running across logouts and reboots, install it as a systemd
+user service. It starts with the graphical session, restarts if it exits,
+and keeps the other flags you pass:
 
 ```sh
 target/release/continuum-host --bitrate-mbps 20 --install-service
@@ -40,75 +111,178 @@ target/release/continuum-host --bitrate-mbps 20 --install-service
 ```sh
 journalctl --user -u continuum-host -f
 ```
- `--pair` remembers new viewers, so run it once per viewer and
-drop the flag afterwards. On NVIDIA it streams HEVC and recovers from loss by
-reference-frame invalidation; elsewhere H.264 with intra refresh. Useful
-flags: `--codec auto|hevc|h264|av1`, `--yuv444` (sharper colored text),
-`--encoder hevc_vaapi`, `--bitrate-mbps 60`, `--fps 120`, `--fec 0.15`,
-`--nvenc-preset 1..7` / `--aq spatial` (measured: little gain, more encode
-time; see ARCHITECTURE.md), `--abr relaxed` (flaky Wi-Fi), `--min-qp`,
-`--keep-vrr`, `--refine-ms 0` (no sharpening of what changed once the screen
-settles), `--lossless-ms 0` (no exact-pixel tiles for still regions).
 
-If the portal's "Remote Control Requested" dialog appears while the PC's
-monitors are off (the saved permission stopped working), accept it over SSH
-by pressing Enter on the host:
-
-```sh
-WAYLAND_DISPLAY=wayland-1 target/release/continuum-host --press-enter
-```
-
-### Virtual display (KDE Plasma)
-
-On KDE the host can stream a virtual output that matches the viewer's window
-size exactly and keeps working while the physical monitors are asleep or off.
-KWin only lets listed programs create one, so install the grant once per
-build location, then restart the host:
+**Virtual display (KDE Plasma).** KWin only lets listed programs create
+virtual outputs. Grant it once per build location, then restart the host:
 
 ```sh
 target/release/continuum-host --install-desktop-file
 ```
 
-This writes `~/.local/share/applications/dev.continuum.host.desktop` with
-`X-KDE-Wayland-Interfaces` naming this binary. The viewer then opens on
-"Fit to window"; the physical monitors stay in its display picker.
-`kscreen-doctor` (libkscreen) sets the output's refresh rate and scale; without
-it the output runs at 60 Hz with KWin's chosen scale. While streaming it, the
-desktop's windows are moved onto it, and back when you disconnect
-(`--no-move-windows` to leave them). `--no-virtual-display` turns the feature
-off.
+This writes `~/.local/share/applications/dev.continuum.host.desktop`. The
+viewer then opens on "Fit to window": a virtual output sized and timed to
+your window. The physical monitors stay in the display picker. With
+`kscreen-doctor` installed, the host also sets the output's refresh rate and
+scale (otherwise it runs at 60 Hz). While the virtual display is streamed,
+your windows move onto it, and back when you disconnect (`--no-move-windows`
+leaves them where they are).
 
-## macOS viewer
+### Viewer on macOS
 
-Building needs libopus (`brew install opus`; the host needs `libopus` too).
+You need the Xcode command-line tools, Rust, and libopus (`brew install opus`).
 
 ```sh
 viewer-macos/build.sh
+```
+
+```sh
+open viewer-macos/Continuum.app
+```
+
+The main window lists hosts found on your network and the ones you've used
+recently; click one to connect. **+** in the toolbar connects by name or
+address. Each stream opens in its own window, and closing it disconnects.
+To connect straight away:
+
+```sh
 open viewer-macos/Continuum.app --args 192.168.1.20:9870
 ```
 
-Without an argument the app asks for an address. Hotkeys (also in the Stream
-menu): ⌃⌥⌘Q quit, ⌃⌥⌘D disconnect, ⌃⌥⌘1–9 display, ⌃⌥⌘F full screen, ⌃⌥⌘L
-pointer lock (relative mouse), ⌃⌥⌘S stats overlay, ⌃⌥⌘M controls, ⌃⌥⌘A mute
-host audio, ⌃⌥⌘C clipboard sync (text and images, both ways), ⌃⌥⌘0 reset
-the host's desktop zoom (⌘ arrives as Meta, so ⌘ + scroll zooms KDE). In full
-screen the menu bar and Dock stay hidden so the top edge belongs to the stream.
-Full screen is edge to edge by default, covering the notch strip on notched
-MacBooks; Settings can switch to macOS full screen (its own Space).
+## Using the viewer
 
-Settings (⌘,): smooth presentation (display-synced; a little more latency),
-sending system shortcuts like ⌘Tab to the host (needs Accessibility
-permission), preferring the local network over a VPN such as Tailscale (on
-by default), host audio and clipboard sync.
+Shortcuts while streaming (also in the Stream menu):
 
-## Testing without Linux
+| | |
+|---|---|
+| ⌃⌥⌘F | Full screen |
+| ⌃⌥⌘1–9 | Switch display |
+| ⌃⌥⌘M | Show controls |
+| ⌃⌥⌘S | Stats overlay (latency, bitrate, loss) |
+| ⌃⌥⌘L | Pointer lock (relative mouse, for games) |
+| ⌃⌥⌘A | Mute host audio |
+| ⌃⌥⌘C | Clipboard sync on/off |
+| ⌃⌥⌘0 | Reset the host's desktop zoom |
+| ⌃⌥⌘D | Disconnect |
+| ⌃⌥⌘Q | Quit |
 
-The host also runs on macOS with a synthetic source and VideoToolbox:
+**Use full screen for the lowest latency.** macOS then shows frames without
+compositing the window: about 8 ms from decode to screen, against 25–68 ms
+in a window. Full screen is edge to edge by default, covering the notch
+strip, with the menu bar and Dock hidden.
+
+Settings (⌘,) has five groups: Display, Input, Audio & Clipboard, Network
+and Shortcuts. They cover:
+- smooth presentation in a window (no tearing, more latency);
+- macOS-style full screen in its own Space;
+- exact pixels for still regions;
+- sending ⌘Tab and other system shortcuts to the host (needs Accessibility
+  permission);
+- scroll direction, trackpad acceleration and speed;
+- host audio and clipboard sync;
+- preferring the local network over a VPN such as Tailscale.
+
+## Host options
+
+The defaults suit a fast LAN with an NVIDIA GPU. The most useful options:
+
+| Option | Default | |
+|---|---|---|
+| `--bitrate-mbps N` | 40 | Bitrate ceiling; adaptive bitrate works below it |
+| `--fps N` | 144 | Upper bound on encoded frames per second |
+| `--codec auto\|hevc\|h264\|av1` | auto | HEVC with reference invalidation on direct NVENC, otherwise H.264 with intra refresh |
+| `--yuv444` | off | HEVC 4:4:4: sharp coloured text while it moves, a little more bitrate |
+| `--abr sensitive\|relaxed\|off` | sensitive | `relaxed` rides out flaky Wi-Fi; `off` is a fixed bitrate |
+| `--fec F` | 0.10 | Parity as a fraction of data |
+| `--refine-ms N` | 100 | Sharpen changed areas once the screen is still this long (0 = off) |
+| `--lossless-ms N` | 250 | Send exact pixels once the screen is still this long (0 = off) |
+| `--min-qp N` | 5 | Quality floor; caps how big frames can get |
+| `--no-audio`, `--no-clipboard` | | Turn off audio or clipboard sync |
+| `--no-virtual-display` | | Stream physical monitors only |
+| `--keep-vrr` | | Leave variable refresh on (by default it's turned off on a streamed monitor, for even capture timing) |
+| `--name NAME` | | Name advertised on the network |
+| `--bind ADDR` | 0.0.0.0:9870 | UDP address to listen on |
+
+`continuum-host --help` lists everything else: NVENC preset and AQ, slices,
+recovery mode, pacing, MTU and more. The architecture doc records what each
+option measured.
+
+## Performance
+
+Measured on the development setup: an RTX 3060 host on KDE Plasma, and a
+MacBook viewer with a 60 Hz display, on Wi-Fi.
+
+| | |
+|---|---|
+| Encode, 2560×1440 HEVC (NVENC P1) | ~2.5 ms |
+| Encode done → last packet sent (20 Mbps) | 1.5–2.3 ms |
+| Network, Wi-Fi | ~10 ms |
+| Decode (VideoToolbox) | ~1 ms |
+| Decode → on screen, full screen | 7.7–8.2 ms (p95 10 ms) |
+| Decode → on screen, windowed | 25–68 ms (macOS window compositing) |
+| Settled text at 5 Mbps | 46–49 → 54–56 dB PSNR with refinement; exact pixels with lossless tiles |
+
+On a Mac alone, the loopback test (test pattern host, 1080p60) measures about
+1.5 ms from capture to frame received and about 4 ms to Metal present.
+
+## Troubleshooting
+
+- **"Remote Control Requested" dialog with the PC's monitors off.** The
+  portal sometimes forgets its saved permission and asks again. Accept it
+  over SSH:
+
+  ```sh
+  WAYLAND_DISPLAY=wayland-1 target/release/continuum-host --press-enter
+  ```
+
+  Restarting the host many times in quick succession can make the portal
+  ask again.
+- **Tearing in a window:** turn on Settings → Display → Smooth presentation
+  in a window, or use full screen, which doesn't tear.
+- **Scrolling too fast or the wrong way:** Settings → Input has scroll
+  direction, trackpad acceleration and speed.
+- **Desktop zoomed in by accident:** ⌘ reaches KDE as Meta, and Meta +
+  scroll zooms. Press ⌃⌥⌘0.
+
+## Development
+
+| Path | |
+|---|---|
+| `crates/continuum-core` | Sans-IO protocol: wire format, Noise sessions, FEC, adaptive bitrate |
+| `crates/continuum-host` | Host binary: capture, encode, input, server loop |
+| `crates/continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
+| `viewer-macos` | Swift viewer app |
+| `docs/ARCHITECTURE.md` | Design and measurements |
+
+```sh
+cargo test --workspace
+```
+
+```sh
+cargo fmt --all
+```
+
+`cargo fmt` uses a 2-space indent; see `rustfmt.toml`.
+
+You can test without a Linux machine. The host runs on macOS with a
+synthetic source, and `probe` is a headless viewer that prints per-second
+stats and can save the stream:
 
 ```sh
 cargo run --release -p continuum-host -- --source testpattern --trust-any --bind 127.0.0.1:9870
+```
+
+```sh
 cargo run --release -p continuum-viewer-ffi --example probe -- 127.0.0.1:9870 5 /tmp/out.h265
 ```
 
-On an M-series Mac at 1080p60 that loopback measures about 1.5 ms from capture
-to frame received (encode included), and about 4 ms from capture to Metal present.
+Environment variables for testing:
+
+| Variable | Effect |
+|---|---|
+| `CONTINUUM_TEST_DROP=every_ms:for_ms` | Viewer: drop all video for `for_ms` once per `every_ms` |
+| `CONTINUUM_TRACE_PRESENT=1` | Viewer: log the present timeline every 30th frame |
+| `CONTINUUM_FULLSCREEN=1` | Viewer: start in full screen |
+
+## Licence
+
+MPL-2.0, as declared in `Cargo.toml`. There's no LICENSE file yet.
