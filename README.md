@@ -14,7 +14,7 @@ to how the Mac presents frames, and latency is measured, not assumed.
 |---|---|
 | **Host: Linux (Wayland)** | Working. KDE Plasma and GNOME through the desktop portal; NVIDIA via direct NVENC, AMD/Intel via VAAPI |
 | **Viewer: macOS** | Working. Native AppKit/Metal app, macOS 14+ |
-| **Host: macOS** | Working. ScreenCaptureKit capture, VideoToolbox HEVC, CGEvent input, macOS 14+ (tested on an M5 with macOS 27) |
+| **Host: macOS** | Working. Built into the Mac app (Settings → Hosting) or as a CLI: ScreenCaptureKit capture, VideoToolbox HEVC, CGEvent input, macOS 14+ (tested on an M5 with macOS 27) |
 | Host: Windows | Planned |
 
 ## Highlights
@@ -46,6 +46,8 @@ to how the Mac presents frames, and latency is measured, not assumed.
     for the network.
   - libei input on Wayland.
   - Multiple displays you can switch between.
+- **One Mac app to view and host.** Turn on hosting and other Macs can
+  stream this one; it runs in the background with a menu bar item.
 - **A Mac app that feels native:**
   - A small main window listing hosts on your network and recent ones, in
     Liquid Glass.
@@ -129,38 +131,54 @@ leaves them where they are).
 
 ### Host on macOS
 
-You need Rust, FFmpeg (`brew install ffmpeg`, for the fallback encoders) and
-libopus (`brew install opus`).
+The Mac app hosts too, like Parsec: build it (see [Viewer on macOS](#viewer-on-macos);
+`build.sh` bundles the host), then turn on **Settings → Hosting → Allow
+connections to this Mac**. The host then runs in the background, with a menu
+bar item showing who is connected. With hosting on, closing the last window
+keeps Continuum in the menu bar without a Dock icon, and "Open at login"
+starts it there.
+
+macOS asks for two permissions for Continuum (Settings → Hosting shows them,
+with buttons to grant them):
+- **Screen & System Audio Recording**, to capture the displays and the
+  system audio;
+- **Accessibility**, to inject the viewer's keyboard and mouse. Without it
+  viewers can watch but not control.
+
+An ad-hoc-signed rebuild can lose these grants; allow them again.
+
+To pair a viewer, turn on **Accept new viewers** (Settings or the menu bar),
+then connect from the other Mac. It's remembered, and accepting turns itself
+off when that viewer disconnects. Settings → Hosting also lists paired
+viewers (with Forget), and sets the name, bitrate, frame rate, audio and
+clipboard sharing.
+
+Every display is offered, captured at its native pixel size; the cursor is
+sent as data and drawn on the viewer. The host keeps the displays awake while
+a viewer watches, and wakes them if they slept. "Faster encoding"
+(`--capture-yuv`) captures in 4:2:0, about 2 ms faster per frame, but can't
+send exact pixels for still regions.
+
+Without the app, the host is a command-line program too (it then needs the
+two permissions for your terminal); it needs FFmpeg (`brew install ffmpeg`)
+and libopus (`brew install opus`):
 
 ```sh
 cargo build --release -p continuum-host
 target/release/continuum-host --pair
 ```
 
-macOS asks for two permissions, for the app that runs the host (your
-terminal, or the host binary itself when it's started some other way). Grant
-both in System Settings → Privacy & Security, then restart the host:
-- **Screen & System Audio Recording**, to capture the displays and the
-  system audio;
-- **Accessibility**, to inject the viewer's keyboard and mouse. Without it
-  the picture works but input is ignored; the host says so at startup.
-
-Every display is offered, captured at its native pixel size; the cursor is
-sent as data and drawn on the viewer. The host keeps the displays awake while
-a viewer watches, and wakes them if they slept. `--capture-yuv` captures in
-4:2:0, which encodes about 2 ms faster per frame but can't send exact pixels
-for still regions.
-
 ### Viewer on macOS
 
-You need the Xcode command-line tools, Rust, and libopus (`brew install opus`).
+You need the Xcode command-line tools, Rust, FFmpeg and libopus
+(`brew install ffmpeg opus`).
 
 ```sh
-viewer-macos/build.sh
+apps/macos/build.sh
 ```
 
 ```sh
-open viewer-macos/Continuum.app
+open apps/macos/Continuum.app
 ```
 
 The main window lists hosts found on your network and the ones you've used
@@ -169,7 +187,7 @@ address. Each stream opens in its own window, and closing it disconnects.
 To connect straight away:
 
 ```sh
-open viewer-macos/Continuum.app --args 192.168.1.20:9870
+open apps/macos/Continuum.app --args 192.168.1.20:9870
 ```
 
 ## Using the viewer
@@ -285,7 +303,7 @@ the same Mac):
 | `crates/continuum-core` | Sans-IO protocol: wire format, Noise sessions, FEC, adaptive bitrate |
 | `crates/continuum-host` | Host binary: capture, encode, input, server loop |
 | `crates/continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
-| `viewer-macos` | Swift viewer app |
+| `apps/macos` | Mac app (SwiftPM): viewer, and host through the bundled host binary |
 | `docs/ARCHITECTURE.md` | Design and measurements |
 
 ```sh

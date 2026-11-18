@@ -6,7 +6,7 @@ import PackageDescription
 // workspace's target directory as libcontinuum_viewer.a.
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let rustProfile = ProcessInfo.processInfo.environment["CONTINUUM_RUST_PROFILE"] ?? "release"
-let rustLibDir = packageDir.appendingPathComponent("../target/\(rustProfile)").standardized.path
+let rustLibDir = packageDir.appendingPathComponent("../../target/\(rustProfile)").standardized.path
 
 let package = Package(
   name: "ContinuumViewer",

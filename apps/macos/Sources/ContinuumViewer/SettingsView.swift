@@ -18,6 +18,17 @@ struct ContinuumSettings: SettingsContainer {
   @AppStorage("audioMuted") private var audioMuted = false
   @AppStorage("clipboardSync") private var clipboardSync = true
   @AppStorage("preferLAN") private var preferLAN = true
+  @AppStorage(HostDefaults.enabled) private var hostEnabled = false
+  @AppStorage(HostDefaults.acceptNew) private var hostAcceptNew = false
+  @AppStorage(HostDefaults.name) private var hostName = ""
+  @AppStorage(HostDefaults.bitrateMbps) private var hostBitrate = 40
+  @AppStorage(HostDefaults.fps) private var hostFPS = 120
+  @AppStorage(HostDefaults.abr) private var hostABR = "sensitive"
+  @AppStorage(HostDefaults.advertise) private var hostAdvertise = true
+  @AppStorage(HostDefaults.audio) private var hostAudio = true
+  @AppStorage(HostDefaults.clipboard) private var hostClipboard = true
+  @AppStorage(HostDefaults.captureYUV) private var hostCaptureYUV = false
+  @AppStorage(HostDefaults.lowLatencyRC) private var hostLowLatencyRC = false
 
   private static let shortcuts: [(String, String)] = [
     ("M", "Show controls"), ("1–9", "Switch display"), ("S", "Show stats"),
@@ -101,6 +112,93 @@ struct ContinuumSettings: SettingsContainer {
         tags: ["lan", "vpn", "tailscale"])
     }
 
+    SettingsGroup("Hosting", systemImage: "desktopcomputer") {
+      SettingsGroup("This Mac", .inline) {
+        option(
+          "Allow connections to this Mac", $hostEnabled,
+          "Run the Continuum host in the background so other Macs can stream this one. Continuum stays in the menu bar while it's on.",
+          tags: ["host", "server", "remote", "share"])
+        HostStatusRow()
+          .indexed("Host status", tags: ["fingerprint", "address", "viewers"])
+        option(
+          "Accept new viewers", $hostAcceptNew,
+          "The next viewer that connects is paired and remembered. Turns itself off once that viewer disconnects; other viewers are refused.",
+          tags: ["pair", "trust", "approve"])
+        LabeledContent {
+          TextField("Name", text: $hostName, prompt: Text("This Mac's name"))
+            .multilineTextAlignment(.trailing)
+        } label: {
+          Text("Name on the network")
+        }
+        .indexed("Name on the network", tags: ["bonjour", "computer name"])
+        option(
+          "Show on the local network", $hostAdvertise,
+          "Viewers on your network find this Mac by name. Off: they connect by address.",
+          tags: ["bonjour", "mdns", "discovery"])
+        HostLoginRow()
+          .indexed("Open at login", tags: ["startup", "launch", "background"])
+      }
+      SettingsGroup("Permissions", .inline) {
+        HostPermissionRow(
+          title: "Screen Recording",
+          help: "To capture the displays and system audio.",
+          granted: { HostService.canCaptureScreen },
+          request: HostService.requestScreenCapture
+        )
+        .indexed("Screen Recording", tags: ["permission", "capture", "privacy"])
+        HostPermissionRow(
+          title: "Accessibility",
+          help: "To type and click for viewers. Without it they can watch but not control.",
+          granted: { HostService.canControl },
+          request: HostService.requestControl
+        )
+        .indexed("Accessibility", tags: ["permission", "input", "control", "privacy"])
+      }
+      SettingsGroup("Quality", .inline, footer: "Changes apply when no viewer is connected.") {
+        Picker(selection: $hostBitrate) {
+          ForEach([10, 20, 40, 80, 150], id: \.self) { Text("\($0) Mbps").tag($0) }
+        } label: {
+          Text("Maximum bitrate")
+          Text("Adaptive bitrate works below this.")
+        }
+        .indexed("Maximum bitrate", tags: ["quality", "bandwidth", "mbps"])
+        Picker(selection: $hostFPS) {
+          ForEach([30, 60, 120, 144], id: \.self) { Text("\($0) fps").tag($0) }
+        } label: {
+          Text("Maximum frame rate")
+        }
+        .indexed("Maximum frame rate", tags: ["fps", "refresh"])
+        Picker(selection: $hostABR) {
+          Text("Sensitive").tag("sensitive")
+          Text("Relaxed").tag("relaxed")
+          Text("Off").tag("off")
+        } label: {
+          Text("Adaptive bitrate")
+          Text("Relaxed rides out flaky Wi-Fi; Off keeps the maximum bitrate.")
+        }
+        .indexed("Adaptive bitrate", tags: ["abr", "wifi", "congestion"])
+        option(
+          "Faster encoding", $hostCaptureYUV,
+          "Capture in 4:2:0, about 2 ms faster per frame, but still regions can't be sent as exact pixels.",
+          tags: ["latency", "yuv", "capture"])
+        option(
+          "Steady frame sizes", $hostLowLatencyRC,
+          "VideoToolbox's low-latency rate control: every frame stays within its share of the bitrate, but each takes 3–4 ms longer to encode.",
+          tags: ["rate control", "latency", "videotoolbox"])
+        option(
+          "Share this Mac's audio", $hostAudio, "Viewers hear what this Mac plays.",
+          tags: ["sound"])
+        option(
+          "Share this Mac's clipboard", $hostClipboard,
+          "Text and images copied here can be pasted on viewers, and the other way round.",
+          tags: ["copy", "paste"])
+      }
+      SettingsGroup("Paired Viewers", .inline) {
+        HostPairedViewers()
+          .indexed("Paired viewers", tags: ["trust", "forget", "remove"])
+      }
+    }
+
     SettingsGroup("Shortcuts", systemImage: "command") {
       ForEach(Self.shortcuts, id: \.0) { key, action in
         LabeledContent(action) {
@@ -129,6 +227,7 @@ struct ContinuumSettings: SettingsContainer {
 /// hierarchy could show stale control state).
 private struct SettingsLayout: View {
   let context: SettingsPresentationContext
+  @ObservedObject private var windows = SettingsWindowController.shared
 
   /// The selected group as the host resolves it: content looked up in the
   /// host's live registry. A sidebar row's own configuration carries content
@@ -162,7 +261,7 @@ private struct SettingsLayout: View {
         }
       }
     }
-    .task(id: context.nodes.count) {
+    .task(id: "\(context.nodes.count)-\(windows.pageRequests)") {
       // Open on the first category rather than an empty detail (the nodes
       // are built when the host appears).
       // The host's own configuration: its content resolves through the host's
@@ -172,9 +271,11 @@ private struct SettingsLayout: View {
       {
         context.selectedGroup.wrappedValue = first
       }
-      // CONTINUUM_SETTINGS_PAGE=<title> (testing): select a page through a
-      // bare configuration, as a sidebar row does.
-      if let page = ProcessInfo.processInfo.environment["CONTINUUM_SETTINGS_PAGE"],
+      // A page asked for (the menu bar's Hosting Settings…), or
+      // CONTINUUM_SETTINGS_PAGE=<title> (testing): select it through a bare
+      // configuration, as a sidebar row does.
+      if let page = SettingsWindowController.shared.takeRequestedPage()
+        ?? ProcessInfo.processInfo.environment["CONTINUUM_SETTINGS_PAGE"],
         let node = context.nodes.first(where: { $0.title == page })
       {
         context.selectedGroup.wrappedValue = node.asGroupConfiguration()
@@ -184,9 +285,24 @@ private struct SettingsLayout: View {
 }
 
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: ObservableObject {
   static let shared = SettingsWindowController()
   private var window: NSWindow?
+  private var requestedPage: String?
+  /// Bumped per request, so an open window switches pages too.
+  @Published private(set) var pageRequests = 0
+
+  /// Open Settings on the page titled `page`.
+  func show(page: String) {
+    requestedPage = page
+    pageRequests += 1
+    show()
+  }
+
+  func takeRequestedPage() -> String? {
+    defer { requestedPage = nil }
+    return requestedPage
+  }
 
   func show() {
     if window == nil {

@@ -27,7 +27,7 @@ Targets: **host on Wayland Linux or macOS**, **viewer on macOS**.
 | `crates/continuum-core` | Sans-IO protocol: wire format, Noise session, FEC fragmenter/reassembler, input keycodes, clock sync. Pure Rust, fully unit-tested. |
 | `crates/continuum-host` | Host binary. Capture sources (`testpattern`, `portal` on Linux, `screen` on macOS), encoders (direct NVENC, direct VideoToolbox, FFmpeg), input sinks, UDP server. |
 | `crates/continuum-viewer-ffi` | `staticlib` exposing a C ABI (`include/continuum.h`) to the Swift viewer. Owns the socket + network thread. |
-| `viewer-macos/` | SwiftPM app: decode, render, input capture. |
+| `apps/macos/` | SwiftPM Mac app: decode, render, input capture; hosting through the bundled `continuum-host`. |
 
 ## Latency budget (target, 60–240 Hz LAN)
 
@@ -480,6 +480,24 @@ same as on Linux.
   Viewer images are written as PNG plus TIFF. Items marked concealed,
   transient or auto-generated aren't sent; fingerprints stop echoes.
 
+- **In the Mac app** (`apps/macos/Sources/ContinuumViewer/HostService.swift`,
+  `HostMenu.swift`, `HostSettings.swift`): viewing and hosting are one app,
+  as in Parsec. `build.sh` bundles the host as
+  `Contents/MacOS/continuum-host`; with Settings → Hosting on, `HostService`
+  runs it as a child process (SIGTERM to stop), so it shares the app's
+  Screen Recording and Accessibility grants. Settings map to host flags;
+  changing one restarts the host, but only once no viewer is connected. A
+  host that exits is restarted after 1 s, doubling to 30 s. Status comes
+  from the host's log lines (fingerprint, `listening on`, viewer
+  connected/disconnected, paired, rejected, `Error:`). Pairing is the
+  host's `--pair`: "Accept new viewers" turns itself off once the viewer
+  that paired disconnects. Paired viewers are read from (and forgotten in)
+  the host's trust file, `~/Library/Application Support/continuum/viewers`.
+  While hosting, a status item shows the state and viewers, and the app
+  drops its Dock icon when no window is open (closing the last window no
+  longer quits). "Open at login" is `SMAppService.mainApp`; opened as a login
+  item with hosting on, the app starts in the menu bar only.
+
 Verified end to end on one Mac with the probe: the decoded stream against a
 `screencapture` of the same moment (same geometry and colours, cursor
 absent), absolute motion (lands on the exact point), typing with Shift and
@@ -681,6 +699,14 @@ longer produce encoded frames.
     address is used. Measured: `archtea:9870` → 10.0.0.60.
   - The host doesn't advertise mDNS on VPN interfaces (tailscale*, wg*,
     tun*, zt*).
+  - On macOS the host registers through the system's mDNSResponder
+    (`DNSServiceRegister`) instead of its own responder (`mdns-sd`, still
+    used on Linux). Its own responder left its records behind when the host
+    exited (`_exit` skips the goodbye), so each restart found its name
+    taken and became "name-2", "name-3", ...; it also claimed the Mac's
+    `<hostname>.local`, and macOS renamed the Mac to resolve the conflict.
+    mDNSResponder withdraws the service when the process exits, however it
+    exits. On Linux the service is now withdrawn on SIGTERM/SIGINT.
 - **Full screen** (⌃⌥⌘F, HUD, Stream menu): edge to edge by default.
   - Borderless (`StreamWindow` overrides `canBecomeKey`), framed to the
     whole `screen.frame` including the notch strip, at `.mainMenu + 1` with

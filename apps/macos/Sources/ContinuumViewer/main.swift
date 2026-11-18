@@ -5,13 +5,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private let model = AppModel()
   private var home: HomeWindowController?
   private lazy var streamMenu = StreamMenu(model: model)
+  private let hostMenu = HostMenu()
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     installMenu()
     let home = HomeWindowController(model: model)
     self.home = home
     model.showMainWindow = { [weak home] in home?.show() }
-    home.show()
+    // Hosting (this Mac streamed to others) runs in the background with a
+    // menu bar item; opened at login with hosting on, start there only.
+    hostMenu.showMainWindow = { [weak home] in home?.show() }
+    hostMenu.install()
+    HostService.shared.startIfEnabled()
+    if !(launchedAsLoginItem && HostService.shared.isEnabled) {
+      home.show()
+    }
     // CONTINUUM_OPEN_SETTINGS (testing): open Settings at launch.
     if ProcessInfo.processInfo.environment["CONTINUUM_OPEN_SETTINGS"] != nil {
       SettingsWindowController.shared.show()
@@ -23,7 +31,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  /// While hosting, closing the last window leaves Continuum in the menu bar.
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    !HostService.shared.isEnabled
+  }
+
+  private var launchedAsLoginItem: Bool {
+    guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
+    return event.eventID == kAEOpenApplication
+      && event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+  }
 
   /// Clicking the Dock icon with no window open brings the main window back.
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -33,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillTerminate(_ notification: Notification) {
     model.disconnect()
+    HostService.shared.stopAndWait()
   }
 
   @objc private func showSettings(_ sender: Any?) {
