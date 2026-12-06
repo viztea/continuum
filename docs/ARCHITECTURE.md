@@ -415,10 +415,9 @@ same as on Linux.
 - **Encode** (`vt.rs`): VideoToolbox driven directly, hardware encoder
   required. HEVC Main (H.264 High with `--codec h264`), real time, no frame
   reordering, `MaxFrameDelayCount` 0, infinite GOP with keyframes on
-  request, BT.709, `AverageBitRate` plus `DataRateLimits` (1.5× the average
-  per second, one second's worth per 250 ms), `MinAllowedFrameQP` from
-  `--min-qp`. `set_bitrate` (adaptive bitrate) and `set_frame_rate` (the
-  measured source rate) apply live. The output callback's length-prefixed
+  request, BT.709, `MinAllowedFrameQP` from `--min-qp`, constant-quality
+  rate control (below). `set_bitrate` (adaptive bitrate) and
+  `set_frame_rate` (the measured source rate) apply live. The output callback's length-prefixed
   NAL units become Annex B, with VPS/SPS/PPS in band before keyframes.
   There's no intra refresh or reference invalidation in VideoToolbox, so
   `--codec auto` picks HEVC with keyframe recovery. The FFmpeg encoders
@@ -434,6 +433,37 @@ same as on Linux.
     | **Default:** BGRA → 4:2:0 with `VTPixelTransferSession`, then encode | 9.2 ms (≈4.4 + 4.5) | 9.3 ms |
     | **`--capture-yuv`:** SCK delivers 4:2:0, encoded directly | 7.3 ms | 7.6 ms |
 
+  - **Rate control: constant quality, steered.** VideoToolbox's bitrate
+    modes leave desktop video soft. The first version (`AverageBitRate`
+    plus `DataRateLimits`) used 1.3–3.9 Mbps of a 40 Mbps budget live,
+    visibly worse than Linux. Measured offline (`rc_bench` in `vt.rs`) at
+    2560×1664, 20 Mbps, 60 fps, on a desktop screenshot held still for
+    0.5 s, scrolled 8 px per frame for 1 s, then still. Luma PSNR is
+    against a near-lossless encode of the same frames, since ffmpeg's own
+    RGB → YUV differs from VideoToolbox's and capped a PSNR against the
+    source at ~45 dB:
+
+    | Mode | Bitrate | PSNR still / scrolling / settled |
+    |---|---|---|
+    | `AverageBitRate` + `DataRateLimits` | 2.3 Mbps | 46.8 / 46.3 / 46.1 dB |
+    | `AverageBitRate` | 6.1 Mbps | 48.9 / 51.0 / 54.5 dB |
+    | `ConstantBitRate` | 35 Mbps | 46.8 / 46.5 / 46.3 dB |
+    | `Quality` 0.95 | 4.3 Mbps | 56.6 / 56.5 / 56.4 dB |
+    | **Quality, steered (default)** | 5.4 Mbps | 55.4 / 55.6 / 55.7 dB |
+
+    `DataRateLimits` held output near an eighth of the target (a byte limit
+    read as bits?), and `ConstantBitRate` pads without sharpening. `Quality`
+    ignores `AverageBitRate` (25 Mbps on detailed content with an 8 Mbps
+    target), so `QualityControl` steers it. It starts at 0.95 and drops
+    0.05–0.15 at a time while the output (measured since the last change,
+    over at least 250 ms) is above the target, or at once for a frame worth
+    a quarter second of budget. It climbs 0.02 per 250 ms while under 60%
+    of the target, within 0.3–0.95. Keyframes are encoded at no more than
+    0.75: at 0.95 a detailed frame was ~2.5 MB, and later frames refine
+    still areas anyway. On detailed content (a fractal with grain,
+    scrolled) the scrolling phase used 19.5 Mbps of 20, and 8.0 of 8. Live,
+    the same desktop sends 2–19 Mbps by what changes, with about the same
+    encode time (9.6–11.3 ms here, under load).
   - **Low-latency rate control** (`kVTVideoEncoderSpecification_
     EnableLowLatencyRateControl`) holds every frame to its share of the
     bitrate, but cost a fixed ~10 ms per frame for HEVC here, on synthetic
@@ -454,6 +484,30 @@ same as on Linux.
     BGRA, so the host turns them off for such frames (`tiles::read_pixels`
     refuses 4:2:0). The Mac viewer asks for tiles by default, so BGRA is the
     default.
+  - **No colour matching.** SCK tags its frames sRGB, and VideoToolbox
+    colour-matched them into Apple's BT.709 (gamma ~1.96) on the way to the
+    encoder. The viewer shows decoded video as sRGB, so the video came out
+    with darks 4 levels brighter and mid-tones 10–14 darker than the
+    lossless tiles drawn over it: rectangles of a different colour.
+    Measured with the probe, comparing tiles with the decoded frame they
+    cover. The host now removes the buffer's colour tags before encoding
+    and sets only the BT.709 matrix. Video minus tiles is now within ±1
+    level on average (a few levels on saturated blues, from 4:2:0 chroma),
+    in both capture formats.
+  - **Static refinement.** A still screen stayed at the quality it had when
+    motion stopped (down to 0.3 after a burst). Nothing is encoded while
+    nothing changes, so the control loop never raised it, and only lossless
+    tiles sharpened it (sent once, not resent if lost). VideoToolbox takes
+    no per-region QP, so the server's refinement passes (`--refine-ms`,
+    hint with a negative QP offset) re-encode the whole frame at quality
+    0.95. Unchanged areas cost little. Measured on a 2560×1664 screenshot
+    left at 0.3: RGB PSNR 33.6 → 42.8 dB from one 353 KiB frame (4:2:0
+    caps it near 45 dB). Refinement bytes don't feed the control loop. The
+    catch: while something else keeps moving, each pass encodes that at
+    0.95 too, so passes share a budget of half the target bitrate (saving
+    up at most a second of the full target). Live at 8 Mbps with a busy
+    screen, refinement averaged ~4 Mbps; on a still screen it's one pass
+    per settle.
 - **Input** (`input.rs`): `CGEventPost` at the HID tap from a
   `HIDSystemState` source. Keys map USB HID usages to `kVK_*` codes;
   modifiers are posted as `FlagsChanged` and their flags (generic plus
@@ -507,9 +561,9 @@ while a sound plays), and the clipboard both ways.
 
 Not done: several displays at once was not tested (one built-in display
 here); display hot-plug and mode changes need a host restart; no virtual
-display (a CGVirtualDisplay equivalent of KWin's); no static refinement
-(VideoToolbox takes no QP maps); input at the login window is refused by
-macOS (secure input).
+display (a CGVirtualDisplay equivalent of KWin's); refinement is whole
+frame, not per region (VideoToolbox takes no QP maps); input at the login
+window is refused by macOS (secure input).
 
 ## Direct NVENC and progressive frames
 

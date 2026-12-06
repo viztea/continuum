@@ -23,24 +23,24 @@ use objc2_core_media::{
   kCMTimeInvalid, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC
 };
 use objc2_core_video::{
-  CVPixelBuffer, CVPixelBufferPool, kCVImageBufferColorPrimaries_ITU_R_709_2,
-  kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+  CVPixelBuffer, CVPixelBufferPool, kCVImageBufferCGColorSpaceKey,
+  kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
+  kCVImageBufferICCProfileKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+  kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
   kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
   kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 };
 use objc2_video_toolbox::{
   VTCompressionSession, VTEncodeInfoFlags, VTPixelTransferSession, VTSessionSetProperty,
   kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-  kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
-  kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxFrameDelayCount,
-  kVTCompressionPropertyKey_MaxKeyFrameInterval,
+  kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
+  kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
   kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
   kVTCompressionPropertyKey_MinAllowedFrameQP,
   kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-  kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
-  kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
-  kVTEncodeFrameOptionKey_ForceKeyFrame, kVTPixelTransferPropertyKey_DestinationColorPrimaries,
-  kVTPixelTransferPropertyKey_DestinationTransferFunction,
+  kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_Quality,
+  kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+  kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
   kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kVTPixelTransferPropertyKey_RealTime,
   kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
   kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
@@ -77,7 +77,11 @@ pub struct VtEncoder {
   last_pts: i64,
   force_key: CFRetained<CFDictionary<CFString, CFType>>,
   /// Converts BGRA capture frames into the encoder's own 4:2:0 buffers.
-  stage: Option<Stage>
+  stage: Option<Stage>,
+  /// Constant-quality rate control (not with low-latency rate control).
+  quality: Option<QualityControl>,
+  /// Take refinement passes (`--refine-ms`; needs constant-quality mode).
+  refine: bool
 }
 
 // SAFETY: the session is used from one thread at a time (the encode loop);
@@ -208,25 +212,16 @@ impl Stage {
       .filter(|_| st == 0)
       .map(|s| unsafe { CFRetained::from_raw(s) })
       .ok_or_else(|| anyhow!("VTPixelTransferSessionCreate: OSStatus {st}"))?;
-    // BT.709 matrix, as the encoder signals: the viewer undoes exactly this
-    // and treats the result as sRGB (what the desktop is).
+    // BT.709 matrix only, as the encoder signals: the viewer undoes exactly
+    // this and treats the result as sRGB (what the capture is). No
+    // destination transfer function or primaries, and an untagged source
+    // (`strip_color`), so nothing is colour-matched.
     unsafe {
-      for (k, v) in [
-        (
-          kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
-          kCVImageBufferYCbCrMatrix_ITU_R_709_2
-        ),
-        (
-          kVTPixelTransferPropertyKey_DestinationColorPrimaries,
-          kCVImageBufferColorPrimaries_ITU_R_709_2
-        ),
-        (
-          kVTPixelTransferPropertyKey_DestinationTransferFunction,
-          kCVImageBufferTransferFunction_ITU_R_709_2
-        )
-      ] {
-        VTSessionSetProperty(&session, k, Some(v));
-      }
+      VTSessionSetProperty(
+        &session,
+        kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
+        Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+      );
       VTSessionSetProperty(
         &session,
         kVTPixelTransferPropertyKey_RealTime,
@@ -249,6 +244,25 @@ impl Stage {
       bail!("VTPixelTransferSessionTransferImage: OSStatus {st}");
     }
     Ok(dst)
+  }
+}
+
+/// Remove a capture buffer's colour-space tags (ScreenCaptureKit tags its
+/// frames sRGB). With them, VideoToolbox colour-matched sRGB into Apple's
+/// BT.709 (gamma ~1.96) on the way to the encoder: darks 4 levels brighter,
+/// mid-tones 10–14 darker than the lossless tiles drawn over the video,
+/// which showed as rectangles of a different colour. Untagged, the video
+/// matches the tiles to within compression noise, in both capture formats.
+fn strip_color(buf: &CVPixelBuffer) {
+  unsafe {
+    for key in [
+      kCVImageBufferColorPrimariesKey,
+      kCVImageBufferTransferFunctionKey,
+      kCVImageBufferCGColorSpaceKey,
+      kCVImageBufferICCProfileKey
+    ] {
+      buf.remove_attachment(key);
+    }
   }
 }
 
@@ -350,8 +364,18 @@ impl VtEncoder {
       layout: frame.layout,
       last_pts: 0,
       force_key: unsafe { dict(&[(kVTEncodeFrameOptionKey_ForceKeyFrame, cf_bool(true))]) },
-      stage
+      stage,
+      quality: (!low_latency).then(|| QualityControl::new(cfg.bitrate)),
+      refine: cfg.region_qp && !low_latency
     };
+    if let Some(qc) = &e.quality {
+      unsafe {
+        e.set(
+          kVTCompressionPropertyKey_Quality,
+          &CFNumber::new_f64(qc.quality)
+        )
+      };
+    }
     let profile = unsafe {
       if cfg.codec == Codec::Hevc {
         kVTProfileLevel_HEVC_Main_AutoLevel
@@ -418,7 +442,7 @@ impl VtEncoder {
       if low_latency {
         "low-latency"
       } else {
-        "standard"
+        "constant-quality"
       },
       if staged {
         "BGRA → 4:2:0 on the GPU"
@@ -461,19 +485,21 @@ impl VideoEncoder for VtEncoder {
   }
 
   fn set_bitrate(&mut self, bps: u64) -> bool {
-    // Bytes over a window: at most 1.5× the average in any second, and at
-    // most a second's worth in any quarter second (bounds bursts such as
-    // keyframes without starving them).
-    let bytes = bps as f64 / 8.0;
-    let (b1, s1) = (CFNumber::new_f64(bytes * 1.5), CFNumber::new_f64(1.0));
-    let (b2, s2) = (CFNumber::new_f64(bytes), CFNumber::new_f64(0.25));
-    let limits = objc2_core_foundation::CFArray::<CFType>::from_objects(&[&*b1, &*s1, &*b2, &*s2]);
-    unsafe {
-      self.set(kVTCompressionPropertyKey_DataRateLimits, &limits);
-      self.set(
-        kVTCompressionPropertyKey_AverageBitRate,
-        &CFNumber::new_i64(bps as i64)
-      )
+    match &mut self.quality {
+      // Quality mode ignores AverageBitRate: the control loop keeps under it.
+      Some(qc) => {
+        qc.target_bps = bps as f64;
+        true
+      }
+      // Low-latency rate control budgets each frame from the average. No
+      // DataRateLimits: with them VideoToolbox held the stream to about an
+      // eighth of the target (2.3 of 20 Mbps, measured).
+      None => unsafe {
+        self.set(
+          kVTCompressionPropertyKey_AverageBitRate,
+          &CFNumber::new_i64(bps as i64)
+        )
+      }
     }
   }
 
@@ -486,14 +512,23 @@ impl VideoEncoder for VtEncoder {
     }
   }
 
+  /// Static refinement (the server's `--refine-ms` passes): VideoToolbox
+  /// takes no per-region QP, so a refinement frame is the whole frame
+  /// re-encoded at [`QualityControl::REFINE`]. Only the areas that are
+  /// still differ from the reference, so the rest costs little.
+  fn region_qp(&self) -> bool {
+    self.refine
+  }
+
   fn encode(
-    &mut self, frame: &Frame, force_keyframe: bool, _hint: Option<&QpHint<'_>>,
+    &mut self, frame: &Frame, force_keyframe: bool, hint: Option<&QpHint<'_>>,
     emit: &mut dyn FnMut(EncodedPart<'_>)
   ) -> Result<()> {
     let src = frame
       .native
       .as_ref()
       .ok_or_else(|| anyhow!("VideoToolbox needs a pixel buffer"))?;
+    strip_color(src.buffer());
     let staged;
     let image = match &self.stage {
       Some(st) => {
@@ -502,6 +537,7 @@ impl VideoEncoder for VtEncoder {
       }
       None => src.buffer()
     };
+    let first = self.last_pts == 0;
     // Presentation times must increase, also when a frame is re-encoded.
     let pts = (continuum_core::now_us() as i64).max(self.last_pts + 1);
     self.last_pts = pts;
@@ -513,6 +549,40 @@ impl VideoEncoder for VtEncoder {
     };
     *self.out.out.lock().unwrap() = Output::default();
     let props = force_keyframe.then(|| self.force_key.as_opaque());
+    // Keyframes (the first frame, and on request) at capped quality: at 0.95
+    // a detailed 2560×1664 picture was ~2.5 MB, a burst the network has to
+    // take at once. The following frames refine still areas anyway.
+    let keyframe = force_keyframe || first;
+    // Refinement: the screen has settled, so sharpen it. Without this a
+    // still screen kept the quality it had when motion stopped (down to
+    // 0.3 after a burst): no frames are sent while nothing changes, so
+    // the control loop never raised it again.
+    // VideoToolbox sets quality per frame, not per region: while something
+    // else on screen keeps moving, each pass re-encodes that at REFINE
+    // too. A budget of half the target bitrate bounds what passes cost.
+    let now = continuum_core::now_us();
+    let refining = !keyframe &&
+      hint.is_some_and(|h| h.inside < 0) &&
+      self
+        .quality
+        .as_mut()
+        .is_some_and(|qc| qc.refine_allowed(now));
+    let special = if keyframe {
+      Some(QualityControl::KEYFRAME_MAX)
+    } else if refining {
+      Some(QualityControl::REFINE)
+    } else {
+      None
+    };
+    // The steady quality to go back to, if this frame uses another.
+    let capped = self.quality.as_ref().and_then(|qc| {
+      let q = special?;
+      ((keyframe && qc.quality > q) || (refining && qc.quality < q)).then_some(qc.quality)
+    });
+    if capped.is_some() {
+      let q = special.unwrap();
+      unsafe { self.set(kVTCompressionPropertyKey_Quality, &CFNumber::new_f64(q)) };
+    }
     let st = unsafe {
       self.session.encode_frame(
         image,
@@ -543,12 +613,137 @@ impl VideoEncoder for VtEncoder {
     if !o.data.is_empty() {
       emit(EncodedPart { data: &o.data, keyframe: o.keyframe, last: true });
     }
+    let bytes = o.data.len();
+    drop(o);
+    if let Some(q) = capped {
+      unsafe { self.set(kVTCompressionPropertyKey_Quality, &CFNumber::new_f64(q)) };
+    }
+    if refining {
+      log::debug!("VideoToolbox refinement: {} KiB", bytes / 1024);
+      if let Some(qc) = &mut self.quality {
+        qc.refined(bytes);
+      }
+      // A one-off at its own quality: not a rate the loop should react to.
+      return Ok(());
+    }
+    if let Some(q) = self
+      .quality
+      .as_mut()
+      .and_then(|qc| qc.frame(continuum_core::now_us(), bytes))
+    {
+      log::debug!("VideoToolbox quality {q:.2}");
+      unsafe { self.set(kVTCompressionPropertyKey_Quality, &CFNumber::new_f64(q)) };
+    }
     Ok(())
   }
 }
 
+/// Steers VideoToolbox's constant-quality mode (`Quality`) so the output
+/// stays under the target bitrate.
+///
+/// Why not its bitrate modes, measured at 2560×1664, 20 Mbps, 60 fps, on a
+/// desktop screenshot held still, scrolled, then still (luma PSNR against a
+/// near-lossless encode of the same frames):
+///
+/// | Mode | Bitrate | PSNR still / scrolling / settled |
+/// |---|---|---|
+/// | AverageBitRate + DataRateLimits | 2.3 Mbps | 46.8 / 46.3 / 46.1 dB |
+/// | AverageBitRate | 6.1 Mbps | 48.9 / 51.0 / 54.5 dB |
+/// | ConstantBitRate | 35 Mbps | 46.8 / 46.5 / 46.3 dB |
+/// | Quality 0.95 | 4.3 Mbps | 56.6 / 56.5 / 56.4 dB |
+///
+/// Quality ignores AverageBitRate (25 Mbps on heavy content with an 8 Mbps
+/// target), hence this loop: down fast while over the target, up slowly
+/// while well under it.
+struct QualityControl {
+  target_bps: f64,
+  quality: f64,
+  /// (time, bytes) of frames since the last change, within 1 s.
+  window: std::collections::VecDeque<(u64, usize)>,
+  changed_us: u64,
+  /// Bytes refinement may still spend, and when it was last topped up.
+  refine_budget: f64,
+  refine_at_us: u64
+}
+
+impl QualityControl {
+  const KEYFRAME_MAX: f64 = 0.75;
+  const MAX: f64 = 0.95;
+  const MIN: f64 = 0.3;
+  /// Refinement frames (still areas, after motion stops). Measured on a
+  /// 2560×1664 screenshot left at MIN: 33.6 → 42.8 dB (RGB PSNR, which
+  /// 4:2:0 caps near 45 here) with one 353 KiB frame; the second, 24 KiB.
+  const REFINE: f64 = 0.95;
+  /// Refinement may average this share of the target bitrate, saving up
+  /// at most a second of the full target.
+  const REFINE_SHARE: f64 = 0.5;
+
+  /// Whether a refinement pass fits the budget now.
+  fn refine_allowed(&mut self, now_us: u64) -> bool {
+    let full = self.target_bps / 8.0;
+    let dt = now_us.saturating_sub(self.refine_at_us) as f64 / 1e6;
+    self.refine_budget = (self.refine_budget + full * Self::REFINE_SHARE * dt).min(full);
+    self.refine_at_us = now_us;
+    self.refine_budget > 0.0
+  }
+
+  fn refined(&mut self, bytes: usize) {
+    self.refine_budget -= bytes as f64;
+  }
+
+  fn new(target_bps: u64) -> Self {
+    Self {
+      target_bps: target_bps as f64,
+      quality: Self::MAX,
+      window: Default::default(),
+      changed_us: 0,
+      // Full on first use (refilled from time 0).
+      refine_budget: 0.0,
+      refine_at_us: 0
+    }
+  }
+
+  /// Record an encoded frame; returns the quality to switch to, if any.
+  fn frame(&mut self, now_us: u64, bytes: usize) -> Option<f64> {
+    self.window.push_back((now_us, bytes));
+    while self
+      .window
+      .front()
+      .is_some_and(|&(t, _)| now_us.saturating_sub(t) > 1_000_000)
+    {
+      self.window.pop_front();
+    }
+    let since_change = now_us.saturating_sub(self.changed_us);
+    // One frame worth a quarter second of budget: back off at once.
+    let burst = bytes as f64 * 8.0 > self.target_bps * 0.25;
+    if since_change < 100_000 && !burst {
+      return None;
+    }
+    // Over at least 250 ms, so a single frame doesn't read as a rate.
+    let span = now_us.saturating_sub(self.window.front()?.0).max(250_000) as f64 / 1e6;
+    let rate = self.window.iter().map(|&(_, b)| b).sum::<usize>() as f64 * 8.0 / span;
+    let q = if rate > self.target_bps || burst {
+      let over = (rate / self.target_bps).max(if burst { 1.5 } else { 1.0 });
+      self.quality - 0.05 * over.min(3.0)
+    } else if rate < self.target_bps * 0.6 && since_change >= 250_000 {
+      self.quality + 0.02
+    } else {
+      return None;
+    }
+    .clamp(Self::MIN, Self::MAX);
+    if (q - self.quality).abs() < 0.004 {
+      return None;
+    }
+    self.quality = q;
+    self.changed_us = now_us;
+    // Measure the new setting on its own frames.
+    self.window.clear();
+    Some(q)
+  }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
   use objc2_core_video::kCVPixelFormatType_32BGRA;
 
   use super::*;
@@ -556,6 +751,10 @@ mod tests {
 
   fn buffer(w: u32, h: u32, format: u32) -> PixelBuffer {
     crate::macos::sys::test_buffer(w, h, format, |_, _| {})
+  }
+
+  pub fn cfg_pub() -> EncoderConfig {
+    cfg(false)
   }
 
   fn cfg(low_latency: bool) -> EncoderConfig {
@@ -614,6 +813,42 @@ mod tests {
   }
 
   #[test]
+  fn quality_backs_off_over_target_and_recovers() {
+    let mut qc = QualityControl::new(8_000_000);
+    let frame_us = 16_667;
+    // 60 fps at 16 Mbps (twice the target): quality drops.
+    let mut t = 1_000_000;
+    for _ in 0..60 {
+      t += frame_us;
+      qc.frame(t, 33_000);
+    }
+    let low = qc.quality;
+    assert!(low < QualityControl::MAX - 0.1, "{low}");
+    assert!(low >= QualityControl::MIN);
+    // Then 1 Mbps: it climbs back, slowly.
+    for _ in 0..600 {
+      t += frame_us;
+      qc.frame(t, 2_000);
+    }
+    assert!(qc.quality > low + 0.05, "{} vs {low}", qc.quality);
+    // Under the target but not far under: holds.
+    let held = qc.quality;
+    for _ in 0..120 {
+      t += frame_us;
+      assert_eq!(qc.frame(t, 12_500), None); // 6 Mbps of 8
+    }
+    assert_eq!(qc.quality, held);
+  }
+
+  #[test]
+  fn one_huge_frame_backs_off_at_once() {
+    let mut qc = QualityControl::new(8_000_000);
+    qc.frame(1_000_000, 1_000);
+    // 300 KB = 2.4 Mbit, over a quarter second of an 8 Mbps budget.
+    assert!(qc.frame(1_010_000, 300_000).is_some());
+  }
+
+  #[test]
   fn encodes_bgra_through_the_gpu_stage() {
     encodes(PixelLayout::Bgra, kCVPixelFormatType_32BGRA, false);
   }
@@ -630,5 +865,174 @@ mod tests {
   #[test]
   fn low_latency_rate_control() {
     encodes(PixelLayout::Bgra, kCVPixelFormatType_32BGRA, true);
+  }
+}
+
+/// Rate-control bench on real desktop content (see ARCHITECTURE.md, "Rate
+/// control"); `BENCH_BPS` sets the target.
+/// `CONTINUUM_VT_BENCH=<src.bgra>,<w>,<h>,<out.hevc>` (raw BGRA from
+/// `ffmpeg -i shot.png -f rawvideo -pix_fmt bgra`): 30 still frames, 60
+/// scrolled 8 px each, 60 still, at 60 fps and 20 Mbps. Writes the stream
+/// and source frames 29, 60 and 149 (`<out.hevc>.src<n>.bgra`) for PSNR.
+#[cfg(test)]
+mod rc_bench {
+  use std::io::Write;
+
+  use super::*;
+  use crate::encode::RegionMask;
+
+  /// `CONTINUUM_VT_REFINE=<src.bgra>,<w>,<h>,<out.hevc>`: a still picture
+  /// encoded at the lowest steady quality (as after a burst of motion),
+  /// then two refinement frames, then two ordinary ones. Prints each
+  /// frame's size; decode `<out.hevc>` to compare each frame with the source.
+  #[test]
+  #[ignore]
+  fn refine_bench() {
+    let spec = std::env::var("CONTINUUM_VT_REFINE").expect("CONTINUUM_VT_REFINE");
+    let p: Vec<&str> = spec.split(',').collect();
+    let (w, h): (u32, u32) = (p[1].parse().unwrap(), p[2].parse().unwrap());
+    let src = std::fs::read(p[0]).unwrap();
+    let row = w as usize * 4;
+    let mut out = std::fs::File::create(p[3]).unwrap();
+    let mut cfg = super::tests::cfg_pub();
+    cfg.bitrate = 20_000_000;
+    cfg.region_qp = true;
+    let mut mask = RegionMask::new(w, h);
+    mask.fill();
+    let hint = QpHint { mask: &mask, inside: -12, outside: 0 };
+    let mut enc: Option<VtEncoder> = None;
+    for i in 0..7u32 {
+      let pb = crate::macos::sys::test_buffer(
+        w,
+        h,
+        objc2_core_video::kCVPixelFormatType_32BGRA,
+        |px, stride| {
+          for y in 0..h as usize {
+            px[y * stride..y * stride + row].copy_from_slice(&src[y * row..y * row + row]);
+          }
+        }
+      );
+      let frame = Frame {
+        width: w,
+        height: h,
+        stride: pb.stride(),
+        layout: PixelLayout::Bgra,
+        capture_us: 0,
+        data: Vec::new(),
+        gpu: None,
+        native: Some(pb),
+        damage: None
+      };
+      let e = enc.get_or_insert_with(|| {
+        let mut e = VtEncoder::open(&cfg, &frame).unwrap();
+        let qc = e.quality.as_mut().unwrap();
+        qc.quality = QualityControl::MIN;
+        unsafe {
+          e.set(
+            kVTCompressionPropertyKey_Quality,
+            &CFNumber::new_f64(QualityControl::MIN)
+          )
+        };
+        e
+      });
+      let refine = matches!(i, 3 | 4);
+      let mut bytes = 0;
+      e.encode(&frame, false, refine.then_some(&hint), &mut |part| {
+        bytes += part.data.len();
+        out.write_all(part.data).unwrap();
+      })
+      .unwrap();
+      eprintln!(
+        "REFINE frame {i}{}: {} KiB",
+        if refine { " (refinement)" } else { "" },
+        bytes / 1024
+      );
+      std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+  }
+
+  #[test]
+  #[ignore]
+  fn rc_bench() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let spec = std::env::var("CONTINUUM_VT_BENCH").expect("CONTINUUM_VT_BENCH");
+    let p: Vec<&str> = spec.split(',').collect();
+    let (w, h): (u32, u32) = (p[1].parse().unwrap(), p[2].parse().unwrap());
+    let src = std::fs::read(p[0]).unwrap();
+    let row = w as usize * 4;
+    let mut out = std::fs::File::create(p[3]).unwrap();
+    let mut cfg = super::tests::cfg_pub();
+    cfg.bitrate = std::env::var("BENCH_BPS")
+      .ok()
+      .and_then(|v| v.parse().ok())
+      .unwrap_or(20_000_000);
+    cfg.fps = 60;
+    let mut enc: Option<VtEncoder> = None;
+    let (mut bytes, mut times) = (0usize, Vec::new());
+    let mut seg = [0usize; 3];
+    for i in 0..150u32 {
+      let shift = match i {
+        0..30 => 0,
+        30..90 => (i - 29) * 8,
+        _ => 60 * 8
+      } as usize;
+      let pb = crate::macos::sys::test_buffer(
+        w,
+        h,
+        objc2_core_video::kCVPixelFormatType_32BGRA,
+        |px, stride| {
+          for y in 0..h as usize {
+            let sy = (y + shift) % h as usize;
+            px[y * stride..y * stride + row].copy_from_slice(&src[sy * row..sy * row + row]);
+          }
+        }
+      );
+      if [29, 60, 149].contains(&i) {
+        let mut f = std::fs::File::create(format!("{}.src{i}.bgra", p[3])).unwrap();
+        for y in 0..h as usize {
+          let sy = (y + shift) % h as usize;
+          f.write_all(&src[sy * row..sy * row + row]).unwrap();
+        }
+      }
+      let frame = Frame {
+        width: w,
+        height: h,
+        stride: pb.stride(),
+        layout: PixelLayout::Bgra,
+        capture_us: 0,
+        data: Vec::new(),
+        gpu: None,
+        native: Some(pb),
+        damage: None
+      };
+      let e = enc.get_or_insert_with(|| VtEncoder::open(&cfg, &frame).unwrap());
+      let t = std::time::Instant::now();
+      let si = match i {
+        0..30 => 0,
+        30..90 => 1,
+        _ => 2
+      };
+      e.encode(&frame, false, None, &mut |part| {
+        bytes += part.data.len();
+        seg[si] += part.data.len();
+        out.write_all(part.data).unwrap();
+      })
+      .unwrap();
+      times.push(t.elapsed().as_secs_f64() * 1e3);
+      std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+      "BENCH {} Mbps target: {:.1} Mbps, encode median {:.2} ms",
+      cfg.bitrate / 1_000_000,
+      bytes as f64 * 8.0 / 2.5 / 1e6,
+      times[75]
+    );
+    eprintln!(
+      "BENCH segments: still {:.1} Mbps, scrolling {:.1} Mbps, settled {:.1} Mbps",
+      seg[0] as f64 * 8.0 / 0.5 / 1e6,
+      seg[1] as f64 * 8.0 / 1.0 / 1e6,
+      seg[2] as f64 * 8.0 / 1.0 / 1e6
+    );
   }
 }
