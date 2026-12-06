@@ -2,7 +2,7 @@
 
 Continuum is a local-first remote desktop built for very low latency. You
 use the computer next to you, or across the house, from your Mac as if you
-were sitting at it.
+were sitting at it. That computer can be a Linux PC or another Mac.
 
 There are no accounts, cloud services or relay servers. Hosts announce
 themselves on your network, and viewer and host recognise each other by
@@ -14,7 +14,7 @@ to how the Mac presents frames, and latency is measured, not assumed.
 |---|---|
 | **Host: Linux (Wayland)** | Working. KDE Plasma and GNOME through the desktop portal; NVIDIA via direct NVENC, AMD/Intel via VAAPI |
 | **Viewer: macOS** | Working. Native AppKit/Metal app, macOS 14+ |
-| **Host: macOS** | Working. Built into the Mac app (Settings → Hosting) or as a CLI: ScreenCaptureKit capture, VideoToolbox HEVC, CGEvent input, macOS 14+ (tested on an M5 with macOS 27) |
+| **Host: macOS** | Working. Built into the Mac app (Settings → Hosting), or as a command-line host. ScreenCaptureKit, VideoToolbox HEVC, macOS 14+ |
 | Host: Windows | Planned |
 
 ## Highlights
@@ -26,11 +26,12 @@ to how the Mac presents frames, and latency is measured, not assumed.
 - **Recovery without keyframes.** Reed-Solomon FEC repairs most losses.
   When a frame is lost anyway, the encoder stops referencing it
   (reference-frame invalidation) and the stream carries on from the last
-  good frame.
+  good frame. This needs direct NVENC; other encoders recover with a
+  keyframe.
 - **Sharp text.** Once the screen settles, the areas that changed get
-  re-encoded at higher quality (static refinement), then replaced by their
-  exact pixels as lossless tiles drawn over the video. Optional HEVC 4:4:4
-  keeps coloured text crisp while it moves.
+  re-encoded at higher quality (static refinement), then
+  replaced by their exact pixels as lossless tiles drawn over the video.
+  Optional HEVC 4:4:4 keeps coloured text crisp while it moves.
 - **Adaptive bitrate** driven by loss and queueing delay, with a gentler
   mode for flaky Wi-Fi.
 - **Even frame pacing.** The encoder's rate control follows the source's
@@ -47,7 +48,8 @@ to how the Mac presents frames, and latency is measured, not assumed.
   - libei input on Wayland.
   - Multiple displays you can switch between.
 - **One Mac app to view and host.** Turn on hosting and other Macs can
-  stream this one; it runs in the background with a menu bar item.
+  stream this one. It runs in the background with a menu bar item, and can
+  start at login.
 - **A Mac app that feels native:**
   - A small main window listing hosts on your network and recent ones, in
     Liquid Glass.
@@ -58,15 +60,22 @@ to how the Mac presents frames, and latency is measured, not assumed.
 ## How it works
 
 ```
- HOST (Linux/Wayland)                                VIEWER (macOS)
+ HOST (continuum-host, Rust)                         VIEWER (macOS)
  ┌───────────────────────────────┐                   ┌───────────────────────────────┐
- │ xdg-desktop-portal + PipeWire │                   │ Swift app (AppKit, SwiftUI)   │
- │  └ DMA-BUF → Vulkan → CUDA    │   UDP, Noise XX   │  ├ VideoToolbox decode        │
- │ NVENC (direct) / FFmpeg       │ ─── video+FEC ──▶ │  ├ Metal presentation         │
- │ libei input, KWin integration │ ◀── input ─────── │  └ input, cursor, clipboard   │
- │ Opus audio, clipboard         │ ◀── feedback ──── │ libcontinuum_viewer (Rust):   │
- └───────────────────────────────┘                   │  reassembly, FEC, crypto      │
-                                                     └───────────────────────────────┘
+ │ Linux (Wayland)               │                   │ Swift app (AppKit, SwiftUI)   │
+ │  ├ portal + PipeWire capture  │                   │  ├ VideoToolbox decode        │
+ │  ├ DMA-BUF → Vulkan → CUDA    │                   │  ├ Metal presentation         │
+ │  ├ NVENC (direct) / VAAPI     │   UDP, Noise XX   │  └ input, cursor, clipboard   │
+ │  └ libei input, KWin          │ ─── video+FEC ──▶ │ libcontinuum_viewer (Rust):   │
+ │ macOS                         │ ◀── input ─────── │  reassembly, FEC, crypto,     │
+ │  ├ ScreenCaptureKit capture   │ ◀── feedback ──── │  audio, clock sync            │
+ │  ├ VideoToolbox HEVC          │                   ├───────────────────────────────┤
+ │  └ CGEvent input              │                   │ Hosting: runs the bundled     │
+ ├───────────────────────────────┤                   │ continuum-host (macOS above)  │
+ │ Shared: server loop, pacing,  │                   └───────────────────────────────┘
+ │ adaptive bitrate, FEC, audio, │
+ │ clipboard, cursor, mDNS       │
+ └───────────────────────────────┘
 ```
 
 The protocol crate is sans-IO and unit-tested. Every video packet carries
@@ -75,8 +84,9 @@ the stats overlay shows live latency from capture to screen. The design,
 and the measurement behind each decision, is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Trust.** Each side has a long-lived X25519 key (the host's is
-`~/.config/continuum/host.key`). Sessions use
+**Trust.** Each side has a long-lived X25519 key. The host keeps its key
+(`host.key`) and its paired viewers (`viewers`) in `~/.config/continuum/`
+on Linux and `~/Library/Application Support/continuum/` on macOS. Sessions use
 `Noise_XX_25519_ChaChaPoly_BLAKE2s`. Keys are pinned on first use, and the
 host only accepts viewers it has paired with.
 
@@ -131,37 +141,54 @@ leaves them where they are).
 
 ### Host on macOS
 
-The Mac app hosts too, like Parsec: build it (see [Viewer on macOS](#viewer-on-macos);
-`build.sh` bundles the host), then turn on **Settings → Hosting → Allow
-connections to this Mac**. The host then runs in the background, with a menu
-bar item showing who is connected. With hosting on, closing the last window
-keeps Continuum in the menu bar without a Dock icon, and "Open at login"
-starts it there.
+The Mac app is a host too, so you view and host from the same app.
+`build.sh` bundles the host into it (see [Viewer on macOS](#viewer-on-macos)).
 
-macOS asks for two permissions for Continuum (Settings → Hosting shows them,
-with buttons to grant them):
-- **Screen & System Audio Recording**, to capture the displays and the
-  system audio;
-- **Accessibility**, to inject the viewer's keyboard and mouse. Without it
-  viewers can watch but not control.
+1. In Continuum, open **Settings → Hosting** and turn on **Allow
+   connections to this Mac**. The host starts in the background.
+2. Grant the two permissions that page lists. Each has a button that asks
+   macOS for it, or opens the right pane of System Settings:
+   - **Screen Recording**, to capture the displays and system audio;
+   - **Accessibility**, to type and click for viewers. Without it, viewers
+     can watch but not control.
+3. Turn on **Accept new viewers**, then connect from the other Mac. That
+   viewer is paired and remembered, and accepting turns itself off once it
+   disconnects. Other unknown viewers are refused.
 
-An ad-hoc-signed rebuild can lose these grants; allow them again.
+**Menu bar.** While hosting is on, a menu bar item shows:
+- the host's state and who is connected;
+- a viewer that was just refused, with a shortcut to accept new viewers;
+- this Mac's key fingerprint and address (click to copy);
+- buttons for any missing permissions;
+- the host log.
 
-To pair a viewer, turn on **Accept new viewers** (Settings or the menu bar),
-then connect from the other Mac. It's remembered, and accepting turns itself
-off when that viewer disconnects. Settings → Hosting also lists paired
-viewers (with Forget), and sets the name, bitrate, frame rate, audio and
-clipboard sharing.
+Closing the last window keeps Continuum running in the menu bar, without a
+Dock icon. With **Open at login** on, it starts there when you log in.
 
-Every display is offered, captured at its native pixel size; the cursor is
-sent as data and drawn on the viewer. The host keeps the displays awake while
-a viewer watches, and wakes them if they slept. "Faster encoding"
-(`--capture-yuv`) captures in 4:2:0, about 2 ms faster per frame, but can't
-send exact pixels for still regions.
+**Settings → Hosting** also has:
+- the name viewers see, and whether this Mac shows on the local network;
+- maximum bitrate, maximum frame rate and adaptive bitrate;
+- **Faster encoding:** capture in 4:2:0, about 2 ms faster per frame, but
+  still regions can't be sent as exact pixels;
+- **Steady frame sizes:** VideoToolbox's low-latency rate control;
+- sharing this Mac's audio and clipboard;
+- paired viewers, each with **Forget**.
 
-Without the app, the host is a command-line program too (it then needs the
-two permissions for your terminal); it needs FFmpeg (`brew install ffmpeg`)
-and libopus (`brew install opus`):
+Quality changes wait until no viewer is connected, then restart the host.
+
+Viewers can switch between all of this Mac's displays, each captured at its
+native pixel size. The host keeps the displays awake while someone is
+watching, and wakes them if they were asleep.
+
+**Not yet on a Mac host:**
+- a virtual display;
+- input at the login window (macOS blocks it);
+- displays plugged in or changed while the host runs (restart the host);
+- several displays at once, which hasn't been tested.
+
+**Command-line host.** The host also runs on its own. It then needs the two
+permissions granted to your terminal app. Building it needs FFmpeg and
+libopus (`brew install ffmpeg opus`):
 
 ```sh
 cargo build --release -p continuum-host
@@ -179,6 +206,23 @@ apps/macos/build.sh
 
 ```sh
 open apps/macos/Continuum.app
+```
+
+**Signing.** macOS keeps Screen Recording and Accessibility permissions
+only while the app's signing identity stays the same. `build.sh` signs with
+a self-signed "Continuum Local Signing" certificate from your login
+keychain if there is one, so permissions survive rebuilds. Otherwise it
+signs ad hoc, and every rebuild needs the permissions again. Set
+`CONTINUUM_SIGN_IDENTITY` to use another identity. To create the
+certificate once:
+
+```sh
+cd "$(mktemp -d)"
+printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=Continuum Local Signing\n[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' > cert.cnf
+/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config cert.cnf -keyout key.pem -out cert.pem
+/usr/bin/openssl pkcs12 -export -name "Continuum Local Signing" -inkey key.pem -in cert.pem -out id.p12 -passout pass:continuum
+security import id.p12 -k ~/Library/Keychains/login.keychain-db -P continuum -T /usr/bin/codesign
+rm key.pem id.p12
 ```
 
 The main window lists hosts found on your network and the ones you've used
@@ -212,8 +256,9 @@ compositing the window: about 8 ms from decode to screen, against 25–68 ms
 in a window. Full screen is edge to edge by default, covering the notch
 strip, with the menu bar and Dock hidden.
 
-Settings (⌘,) has five groups: Display, Input, Audio & Clipboard, Network
-and Shortcuts. They cover:
+Settings (⌘,) has six groups: Display, Input, Audio & Clipboard, Network,
+Hosting and Shortcuts. Hosting is covered in [Host on macOS](#host-on-macos);
+the others cover:
 - smooth presentation in a window (no tearing, more latency);
 - macOS-style full screen in its own Space;
 - exact pixels for still regions;
@@ -225,7 +270,8 @@ and Shortcuts. They cover:
 
 ## Host options
 
-The defaults suit a fast LAN with an NVIDIA GPU. The most useful options:
+The Mac app sets these from Settings → Hosting. For a command-line host,
+the defaults suit a fast LAN. The most useful options:
 
 | Option | Default | |
 |---|---|---|
@@ -235,12 +281,12 @@ The defaults suit a fast LAN with an NVIDIA GPU. The most useful options:
 | `--yuv444` | off | HEVC 4:4:4: sharp coloured text while it moves, a little more bitrate |
 | `--abr sensitive\|relaxed\|off` | sensitive | `relaxed` rides out flaky Wi-Fi; `off` is a fixed bitrate |
 | `--fec F` | 0.10 | Parity as a fraction of data |
-| `--refine-ms N` | 100 | Sharpen changed areas once the screen is still this long (0 = off) |
+| `--refine-ms N` | 100 | Sharpen changed areas once the screen is still this long (0 = off; direct NVENC or a Mac host) |
 | `--lossless-ms N` | 250 | Send exact pixels once the screen is still this long (0 = off) |
 | `--min-qp N` | 5 | Quality floor; caps how big frames can get |
 | `--no-audio`, `--no-clipboard` | | Turn off audio or clipboard sync |
-| `--no-virtual-display` | | Stream physical monitors only |
-| `--keep-vrr` | | Leave variable refresh on (by default it's turned off on a streamed monitor, for even capture timing) |
+| `--no-virtual-display` | | Linux: stream physical monitors only |
+| `--keep-vrr` | | Linux: leave variable refresh on (by default it's turned off on a streamed monitor, for even capture timing) |
 | `--name NAME` | | Name advertised on the network |
 | `--bind ADDR` | 0.0.0.0:9870 | UDP address to listen on |
 | `--capture-yuv` | off | macOS: capture in 4:2:0 (faster encode, no lossless tiles) |
@@ -295,6 +341,17 @@ the same Mac):
   direction, trackpad acceleration and speed.
 - **Desktop zoomed in by accident:** ⌘ reaches KDE as Meta, and Meta +
   scroll zooms. Press ⌃⌥⌘0.
+- **Mac host: viewers can watch but not control,** or can't see anything:
+  a permission is missing (Accessibility to control, Screen Recording to
+  see). Settings → Hosting and the menu bar item show which, with a button
+  to grant it. An ad-hoc-signed rebuild drops these permissions; see
+  [Signing](#viewer-on-macos).
+- **"Malware Blocked" when opening the app:** it was signed with a revoked
+  certificate. Rebuild it with a valid identity or ad hoc
+  (`CONTINUUM_SIGN_IDENTITY=- apps/macos/build.sh`).
+- **Mac host: a viewer is refused:** it isn't paired. Turn on Accept New
+  Viewers in the menu bar item and connect again.
+- **Mac host isn't starting:** open Host Log from the menu bar item.
 
 ## Development
 
