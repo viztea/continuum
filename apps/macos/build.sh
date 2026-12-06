@@ -41,6 +41,24 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$app/Contents/MacOS/continuum-host" >/dev/null
-codesign --force --sign - "$app" >/dev/null
+# macOS ties Screen Recording and Accessibility grants to the signature's
+# designated requirement. Ad hoc, that is the binary's hash, so every rebuild
+# needs the permissions again; with a certificate it's the bundle id +
+# certificate, which survives rebuilds. CONTINUUM_SIGN_IDENTITY picks one (a
+# name or hash; "-" for ad hoc). By default a self-signed "Continuum Local
+# Signing" certificate is used if the keychain has one. Apple Development
+# certificates aren't picked automatically: one that had been revoked still
+# showed as valid here, and macOS then blocked the app as malware.
+identity="${CONTINUUM_SIGN_IDENTITY:-}"
+if [[ -z "$identity" ]]; then
+  identity="$(security find-identity -p codesigning 2>/dev/null |
+    awk '/"Continuum Local Signing"/ { print $2; exit }')"
+fi
+identity="${identity:--}"
+codesign --force --sign "$identity" --identifier dev.continuum.host \
+  "$app/Contents/MacOS/continuum-host" >/dev/null
+codesign --force --sign "$identity" "$app" >/dev/null
+if [[ "$identity" == - ]]; then
+  echo "signed ad hoc: Screen Recording and Accessibility must be granted again after each build"
+fi
 echo "built $(pwd)/$app"
