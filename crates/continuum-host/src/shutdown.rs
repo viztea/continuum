@@ -53,3 +53,31 @@ pub fn exit(code: i32) -> ! {
 
 #[cfg(not(unix))]
 pub fn install() {}
+
+/// With `CONTINUUM_EXIT_WITH_PARENT` set (the Mac app sets it), exit
+/// cleanly once the process that started the host is gone. A host left
+/// behind by an app that was force-quit or crashed kept UDP 9870, and the
+/// next one failed with "binding UDP socket".
+#[cfg(unix)]
+pub fn exit_with_parent() {
+  if std::env::var_os("CONTINUUM_EXIT_WITH_PARENT").is_none() {
+    return;
+  }
+  // SAFETY: getppid has no preconditions.
+  let parent = unsafe { libc::getppid() };
+  let _ = std::thread::Builder::new()
+    .name("parent-watch".into())
+    .spawn(move || {
+      loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Reparented (to launchd/init): the parent has exited.
+        if unsafe { libc::getppid() } != parent {
+          log::info!("parent process {parent} exited: stopping");
+          exit(0);
+        }
+      }
+    });
+}
+
+#[cfg(not(unix))]
+pub fn exit_with_parent() {}

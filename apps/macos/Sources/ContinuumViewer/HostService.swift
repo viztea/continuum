@@ -139,7 +139,10 @@ final class HostService: ObservableObject {
     let p = Process()
     p.executableURL = exe
     p.arguments = arguments()
+    Self.stopOrphanedHosts()
     var env = ProcessInfo.processInfo.environment
+    // The host exits by itself if this app goes away without stopping it.
+    env["CONTINUUM_EXIT_WITH_PARENT"] = "1"
     env["RUST_LOG_STYLE"] = "never"
     env["RUST_LOG"] = env["CONTINUUM_HOST_LOG"] ?? "info"
     p.environment = env
@@ -181,6 +184,41 @@ final class HostService: ObservableObject {
       self?.start()
     }
     p.terminate()
+  }
+
+  /// Stop hosts an earlier run of the app left behind (force-quit, crashed,
+  /// or replaced while hosting): a bundled `continuum-host` of this user
+  /// whose parent is gone (reparented to launchd). One still holds the port,
+  /// and a new host would stop at "binding UDP socket". Hosts from builds
+  /// with `CONTINUUM_EXIT_WITH_PARENT` exit on their own; this covers older
+  /// ones.
+  private static func stopOrphanedHosts() {
+    let capacity = Int(proc_listallpids(nil, 0)) + 32
+    guard capacity > 32 else { return }
+    var pids = [pid_t](repeating: 0, count: capacity)
+    let count = Int(
+      proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.size)))
+    var stopped: [pid_t] = []
+    for pid in pids.prefix(max(count, 0)) where pid > 0 {
+      var info = proc_bsdinfo()
+      let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+      guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+        info.pbi_ppid == 1, info.pbi_uid == getuid()
+      else { continue }
+      var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+      guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+        String(cString: path).hasSuffix(".app/Contents/MacOS/continuum-host")
+      else { continue }
+      NSLog("Continuum: stopping a host left running by an earlier run (pid \(pid))")
+      kill(pid, SIGTERM)
+      stopped.append(pid)
+    }
+    // Wait for them to let go of the port (SIGKILL after 1.5 s).
+    let deadline = Date().addingTimeInterval(1.5)
+    while stopped.contains(where: { kill($0, 0) == 0 }) && Date() < deadline {
+      usleep(20_000)
+    }
+    for pid in stopped where kill(pid, 0) == 0 { kill(pid, SIGKILL) }
   }
 
   /// Stop the host (SIGTERM: it restores what it changed and exits).

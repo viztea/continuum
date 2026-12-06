@@ -405,7 +405,9 @@ fn install_service() -> Result<()> {
 
 fn main() {
   if let Err(e) = run() {
-    eprintln!("Error: {e:?}");
+    // One line with the causes ("binding UDP socket: Address already in
+    // use"): the Mac app shows this line as the reason the host stopped.
+    eprintln!("Error: {e:#}");
     shutdown::exit(1);
   }
   shutdown::exit(0);
@@ -414,6 +416,7 @@ fn main() {
 fn run() -> Result<()> {
   env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
   shutdown::install();
+  shutdown::exit_with_parent();
   let args = Args::parse();
   if args.install_service {
     #[cfg(target_os = "linux")]
