@@ -1155,6 +1155,12 @@ tearing control for the surface as well is a protocol error ("Surface
 already has a wp_surface_tearing_control_v1"), which closed the window's
 connection. Motion can tear; turning the setting off goes back to MAILBOX.
 
+In a window, IMMEDIATE doesn't help: in the nested KWin (virtual 120 Hz
+output, window 1911×1075), decoded→shown was 13.4 ms (p95 17.0) with
+MAILBOX and with IMMEDIATE alike, two runs each. A window's frames wait
+for KWin to composite them (about 1.6 refreshes), whichever way they're
+presented; only full screen skips that.
+
 ### Frame timing
 
 "Align frames to this display" (Settings → Display, experimental, as on
