@@ -57,31 +57,63 @@ impl Audio {
   }
 }
 
+/// Frames per output callback: 5 ms. Measured through PipeWire's ALSA
+/// device, samples then reach the speakers 11 ms after the callback
+/// instead of 24 ms with the device's default (512 frames), with no
+/// underruns. `CONTINUUM_AUDIO_FRAMES` overrides it (0: the default).
+const FRAMES: u32 = 240;
+
 fn open(client: Arc<Client>) -> anyhow::Result<cpal::Stream> {
   let device = cpal::default_host()
     .default_output_device()
     .ok_or_else(|| anyhow::anyhow!("no output device"))?;
-  let config = cpal::StreamConfig {
-    channels: 2,
-    sample_rate: 48_000,
-    buffer_size: cpal::BufferSize::Default
+  let frames = std::env::var("CONTINUUM_AUDIO_FRAMES")
+    .ok()
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(FRAMES);
+  let build = |buffer_size| {
+    let config = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size };
+    device.build_output_stream(
+      config,
+      callback(client.clone()),
+      |e| log::warn!("audio output: {e}"),
+      None
+    )
   };
-  let (mut left, mut right) = (Vec::new(), Vec::new());
-  let stream = device.build_output_stream(
-    config,
-    move |out: &mut [f32], _| {
-      let frames = out.len() / 2;
-      left.resize(frames, 0.0);
-      right.resize(frames, 0.0);
-      client.read_audio(&mut left, &mut right);
-      for (i, px) in out.chunks_exact_mut(2).enumerate() {
-        px[0] = left[i];
-        px[1] = right[i];
-      }
-    },
-    |e| log::warn!("audio output: {e}"),
-    None
-  )?;
+  let stream = match frames {
+    0 => build(cpal::BufferSize::Default)?,
+    n => build(cpal::BufferSize::Fixed(n)).or_else(|e| {
+      log::info!("audio output: {n} frames per callback refused ({e}); the device's default");
+      build(cpal::BufferSize::Default)
+    })?
+  };
   stream.play()?;
   Ok(stream)
+}
+
+/// Fills the output from the stream's audio, interleaving its channels.
+fn callback(client: Arc<Client>) -> impl FnMut(&mut [f32], &cpal::OutputCallbackInfo) {
+  let (mut left, mut right) = (Vec::new(), Vec::new());
+  // How far ahead of the speakers the callback writes, logged once.
+  let mut calls = 0u32;
+  move |out, info| {
+    calls += 1;
+    if calls == 200 {
+      let t = info.timestamp();
+      let ahead = t.playback.duration_since(t.callback);
+      log::info!(
+        "audio output: {} frames per callback, {:.1} ms before playback",
+        out.len() / 2,
+        ahead.as_secs_f64() * 1000.0
+      );
+    }
+    let frames = out.len() / 2;
+    left.resize(frames, 0.0);
+    right.resize(frames, 0.0);
+    client.read_audio(&mut left, &mut right);
+    for (i, px) in out.chunks_exact_mut(2).enumerate() {
+      px[0] = left[i];
+      px[1] = right[i];
+    }
+  }
 }

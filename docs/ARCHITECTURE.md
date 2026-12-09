@@ -830,7 +830,7 @@ and hosts this PC, like the Mac app. Target desktop: KDE Plasma on Wayland.
 |---|---|---|
 | Language | Rust, with `continuum-viewer-ffi` as a crate (its `rlib`) | The viewer core's Rust API directly (`Client`, `Handler`): no C ABI hop |
 | Discovery | `mdns-sd` | The host's own responder; `_continuum._udp` with the `fp` TXT key |
-| Audio | `cpal` (ALSA, so PipeWire's ALSA plugin on Plasma) | The output callback pulls from the core's jitter buffer |
+| Audio | `cpal` (ALSA, so PipeWire's ALSA plugin on Plasma) | The output callback pulls from the core's jitter buffer, 240 frames (5 ms) at a time |
 | Clipboard | `arboard` with `wayland-data-control` | Works without focus; polled, fingerprints stop echoes |
 | Decode | FFmpeg: Vulkan Video on the presenting device (zero-copy), then NVDEC (CUDA) or VAAPI with a copy, software last | `CONTINUUM_HWDEC=cuda\|vaapi\|vulkan\|none` overrides |
 | Presentation | Vulkan (`ash`) on the window's `wl_surface`, MAILBOX, else IMMEDIATE, else FIFO, on a device shared with FFmpeg | FIFO when Smooth presentation is on |
@@ -1030,6 +1030,17 @@ presses Ctrl+Alt+Shift+S (local), then locks the pointer and moves it
 relatively. The host must log exactly the matching HID usages, buttons,
 scrolls and relative moves, and nothing for the local shortcuts. It
 passes.
+
+Audio was checked with the test pattern's own audio
+(`CONTINUUM_TESTPATTERN_AUDIO=tone` or `silence`: Opus frames every
+10 ms while a viewer listens). The probe read the tone at its −20 dBFS
+peak; the app played the silence through PipeWire with no underruns or
+concealment. cpal reports when each callback's samples will play: with
+the device's default 512-frame callbacks, 22–24 ms later; with 240-frame
+(5 ms) callbacks, 9.5–11 ms, which the app now asks for (falling back to
+the default if refused; `CONTINUUM_AUDIO_FRAMES` overrides it, 0 = the
+default). 128 frames gained 3 ms more for twice the wakeups. The app
+logs the figure once per stream.
 
 `apps/linux/tests/clipboard_e2e.sh` runs two nested KWins: one for a
 test-pattern host using that session's clipboard

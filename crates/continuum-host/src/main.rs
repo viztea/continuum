@@ -467,7 +467,8 @@ fn run() -> Result<()> {
         std::env::var("CONTINUUM_TESTPATTERN_FPS")
           .ok()
           .and_then(|v| v.parse().ok())
-          .unwrap_or(args.fps)
+          .unwrap_or(args.fps),
+        (!args.no_audio).then_some(args.audio_kbps.clamp(16, 510) as i32 * 1000)
       ),
       Box::new(input::LogSink::default())
     ),

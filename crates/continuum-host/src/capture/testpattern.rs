@@ -3,14 +3,19 @@
 //! tested without a Wayland session. Scrolling bars, a bouncing block and a
 //! binary frame counter make it a decent encoder stress test.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use continuum_core::audio::{CHANNELS, Encoder, FRAME, SAMPLE_RATE};
 use continuum_core::now_us;
 use continuum_core::wire::DisplayInfo;
 
+use super::audio::{AudioCapture, EncodedAudio};
 use super::{Frame, FrameSlot, PixelLayout, Source};
 
-pub fn start(width: u32, height: u32, fps: u32) -> Source {
+/// `audio_bitrate`: None when the host has audio off.
+pub fn start(width: u32, height: u32, fps: u32, audio_bitrate: Option<i32>) -> Source {
   let displays = vec![
     DisplayInfo {
       id: 0,
@@ -43,13 +48,64 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
     description: format!("test pattern {width}x{height}@{fps} + portrait"),
     displays: super::DisplayRegistry::new(displays),
     virtual_display: None,
-    audio: None,
+    audio: audio_bitrate.and_then(test_audio),
     // CONTINUUM_TESTPATTERN_CLIPBOARD (Linux): this Wayland session's
     // clipboard, as the screen sources have, for testing clipboard sync.
     clipboard: test_clipboard(),
     hooks: None,
     cursor: None
   }
+}
+
+/// CONTINUUM_TESTPATTERN_AUDIO: Opus frames of silence (`silence`) or a
+/// 440 Hz tone at -20 dBFS (`tone`), every 10 ms while a viewer listens,
+/// as the screen sources' audio is.
+fn test_audio(bitrate: i32) -> Option<AudioCapture> {
+  let tone = match std::env::var("CONTINUUM_TESTPATTERN_AUDIO").ok()?.as_str() {
+    "tone" => true,
+    _ => false
+  };
+  let (tx, rx) = mpsc::channel();
+  let active = Arc::new(AtomicBool::new(false));
+  let listening = active.clone();
+  std::thread::Builder::new()
+    .name("test-audio".into())
+    .spawn(move || {
+      let mut encoder = match Encoder::new(bitrate) {
+        Ok(e) => e,
+        Err(e) => {
+          log::warn!("test audio: {e:?}");
+          return;
+        }
+      };
+      let period = Duration::from_millis(10);
+      let start = Instant::now();
+      let mut pcm = vec![0f32; FRAME * CHANNELS];
+      let mut out = Vec::new();
+      for n in 0u64.. {
+        if let Some(d) = (start + period * n as u32).checked_duration_since(Instant::now()) {
+          std::thread::sleep(d);
+        }
+        if !listening.load(Ordering::Relaxed) {
+          continue;
+        }
+        if tone {
+          for (i, px) in pcm.chunks_exact_mut(CHANNELS).enumerate() {
+            let t = (n as usize * FRAME + i) as f32 / SAMPLE_RATE as f32;
+            px.fill(0.1 * (std::f32::consts::TAU * 440.0 * t).sin());
+          }
+        }
+        if encoder.encode(&pcm, &mut out).is_err() {
+          continue;
+        }
+        let frame = EncodedAudio { capture_us: now_us(), data: out.clone() };
+        if tx.send(frame).is_err() {
+          break;
+        }
+      }
+    })
+    .ok()?;
+  Some(AudioCapture { frames: rx, active })
 }
 
 #[cfg(target_os = "linux")]
