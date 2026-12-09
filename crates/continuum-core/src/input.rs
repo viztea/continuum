@@ -1,6 +1,8 @@
 //! Input event model. Keys are USB HID usages (page 0x07) so neither side's
 //! native keycodes leak onto the wire; each platform maps to/from HID.
 
+pub mod evdev;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MouseButton {

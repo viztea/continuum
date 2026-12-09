@@ -123,7 +123,7 @@ impl Eis {
           let _ = tx.send(Ok(conn.clone()));
           run_events(events, &conn, &inner);
           alive.store(false, Ordering::Relaxed);
-          log::warn!("libei connection closed; falling back to portal input");
+          log::warn!("libei connection closed; viewers' input is dropped until the host restarts");
         })?;
     }
     let conn = rx

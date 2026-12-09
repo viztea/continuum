@@ -134,8 +134,8 @@ async fn open_portal(
     .start(&session, None, StartOptions::default())
     .await?
     .response()?;
-  // libei input must be requested before any Notify* call (afterwards the
-  // portal routes input only through EIS).
+  // libei input must be requested before any Notify* call. Once it's
+  // connected the portal refuses Notify* for this session.
   let eis_fd = if libei {
     match remote
       .connect_to_eis(&session, ConnectToEISOptions::default())
@@ -280,11 +280,13 @@ pub fn start(
         h: s.size.1 as f64
       })
       .collect(),
+    uses_eis: portal.eis_fd.is_some(),
     eis: portal.eis_fd.and_then(|fd| {
       Eis::start(fd)
-        .map_err(|e| log::warn!("libei: {e:#}; using portal input calls"))
+        .map_err(|e| log::warn!("libei: {e:#}; viewers' input will be dropped"))
         .ok()
     }),
+    dropped: (0, 0),
     slot: slot.clone(),
     kwin: kwin.clone(),
     held: Held::default(),
@@ -973,8 +975,10 @@ struct Target {
 }
 
 /// Injects input via libei when the portal grants it, otherwise through
-/// RemoteDesktop D-Bus calls. TODO: switch to libei
-/// (`ConnectToEIS` + `reis`) to skip a D-Bus round trip per event.
+/// RemoteDesktop D-Bus calls. Never both: once `ConnectToEIS` succeeded the
+/// portal refuses every Notify* call for the session ("Session is not
+/// allowed to call NotifyPointer methods"), so events libei can't take are
+/// dropped rather than sent over D-Bus to fail.
 struct PortalInput {
   rt: tokio::runtime::Runtime,
   remote: RemoteDesktop,
@@ -984,6 +988,11 @@ struct PortalInput {
   targets: Vec<Target>,
   /// libei input (preferred when connected).
   eis: Option<Eis>,
+  /// The session uses EIS (`ConnectToEIS` succeeded, even if the libei
+  /// handshake then failed or the connection closed): no D-Bus input.
+  uses_eis: bool,
+  /// Events dropped since the last log line, and when that was.
+  dropped: (u32, u64),
   slot: FrameSlot,
   /// Places the pointer on the KWin virtual display (not a portal stream).
   kwin: Option<Arc<KwinVirtual>>,
@@ -1031,11 +1040,24 @@ impl PortalInput {
     }
   }
 
-  async fn inject(&self, ev: InputEvent, wheel: (i32, i32)) -> ashpd::Result<()> {
+  /// Ok(false): dropped (EIS couldn't take it, and the portal would refuse
+  /// it over D-Bus).
+  async fn inject(&self, ev: InputEvent, wheel: (i32, i32)) -> ashpd::Result<bool> {
     if let Some(eis) = self.eis.as_ref().filter(|e| e.alive()) &&
       self.inject_eis(eis, ev, wheel)
     {
-      return Ok(());
+      return Ok(true);
+    }
+    if self.uses_eis {
+      // The virtual display is positioned through KWin, not the portal.
+      if let InputEvent::MoveAbs { x, y } = ev &&
+        self.slot.active() == VIRTUAL_DISPLAY_ID &&
+        let Some(k) = &self.kwin
+      {
+        k.move_abs(x, y);
+        return Ok(true);
+      }
+      return Ok(matches!(ev, InputEvent::ReleaseAll));
     }
     let (r, s) = (&self.remote, &self.session);
     match ev {
@@ -1061,10 +1083,10 @@ impl PortalInput {
           if let Some(k) = &self.kwin {
             k.move_abs(x, y);
           }
-          return Ok(());
+          return Ok(true);
         }
         let Some(t) = self.targets.get(active as usize) else {
-          return Ok(());
+          return Ok(true);
         };
         let x = (x as f64).clamp(0.0, 1.0) * t.w;
         let y = (y as f64).clamp(0.0, 1.0) * t.h;
@@ -1092,7 +1114,20 @@ impl PortalInput {
       }
       InputEvent::ReleaseAll => {}
     }
-    Ok(())
+    Ok(true)
+  }
+
+  /// Rate-limited: a closed EIS connection drops every event.
+  fn note_dropped(&mut self, ev: InputEvent) {
+    self.dropped.0 += 1;
+    let now = now_us();
+    if now.saturating_sub(self.dropped.1) >= 5_000_000 {
+      log::debug!(
+        "dropped {} input event(s) libei couldn't take (last {ev:?})",
+        self.dropped.0
+      );
+      self.dropped = (0, now);
+    }
   }
 }
 
@@ -1130,8 +1165,10 @@ impl InputSink for PortalInput {
         InputEvent::Scroll { dx, dy, precise: false } => self.wheel.add(dx, dy),
         _ => (0, 0)
       };
-      if let Err(e) = self.rt.block_on(self.inject(ev, wheel)) {
-        log::warn!("input injection failed for {ev:?}: {e:?}");
+      match self.rt.block_on(self.inject(ev, wheel)) {
+        Ok(true) => {}
+        Ok(false) => self.note_dropped(ev),
+        Err(e) => log::warn!("input injection failed for {ev:?}: {e:?}")
       }
     }
   }
