@@ -190,13 +190,19 @@ final class MetalRenderer {
       return o;
     }
     // Lossless tiles: where the tile under this pixel is valid, its exact
-    // pixels replace the video.
+    // pixels replace the video. Scaled, the bilinear filter would blend in
+    // texels of the neighbouring tile (never filled: black, or a dropped
+    // tile's old pixels) and draw a line along the edge, so sample only
+    // within this tile.
     float4 tiled(float4 video, float2 uv, texture2d<float> overlay, texture2d<uint> mask) {
-      uint2 px = uint2(uv * float2(overlay.get_width(), overlay.get_height()));
+      float2 size = float2(overlay.get_width(), overlay.get_height());
+      uint2 px = uint2(uv * size);
       uint2 t = px / 64;
       if (t.x < mask.get_width() && t.y < mask.get_height() && mask.read(t).r != 0) {
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        return float4(overlay.sample(s, uv).rgb, 1.0);
+        float2 lo = (float2(t * 64) + 0.5) / size;
+        float2 hi = (min(float2((t + 1) * 64), size) - 0.5) / size;
+        return float4(overlay.sample(s, clamp(uv, lo, hi)).rgb, 1.0);
       }
       return video;
     }

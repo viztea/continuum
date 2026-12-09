@@ -95,9 +95,9 @@ pub struct Frame {
 // after being handed over, never mutated concurrently.
 unsafe impl Sync for Frame {}
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-/// How often inactive displays refresh their standby frame, so switching to
-/// a static screen shows current content immediately.
+/// How often inactive displays (and every display while no viewer is
+/// connected) refresh their standby frame, so switching or connecting to a
+/// static screen shows current content immediately.
 pub const STANDBY_INTERVAL_US: u64 = 500_000;
 
 struct Entry {
@@ -112,7 +112,14 @@ struct SlotInner {
   frames: HashMap<u32, Entry>,
   active: u32,
   free: Vec<Vec<u8>>,
-  closed: bool
+  closed: bool,
+  /// A viewer is connected (and watches the active display).
+  watched: bool,
+  /// Wake the consumer without a new frame (a viewer connected).
+  woken: bool,
+  /// Frames captured before this (host clock) are out of date: capture
+  /// paused while nobody watched.
+  stale_before_us: u64
 }
 
 /// Latest frame per display; the consumer takes the active display's.
@@ -137,11 +144,42 @@ impl FrameSlot {
     self.inner.0.lock().unwrap().active
   }
 
-  #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-  /// Should `display` capture this frame? Always for the active display;
-  /// throttled to a standby refresh otherwise.
+  /// Should `display` capture this frame? Always for the display a viewer
+  /// watches; throttled to a standby refresh otherwise (other displays, and
+  /// all of them while no viewer is connected).
   pub fn wants(&self, display: u32, last_publish_us: u64, now_us: u64) -> bool {
-    self.active() == display || now_us.saturating_sub(last_publish_us) >= STANDBY_INTERVAL_US
+    self.watched() == Some(display) || now_us.saturating_sub(last_publish_us) >= STANDBY_INTERVAL_US
+  }
+
+  /// A viewer connected (`true`) or the last one left. The consumer wakes
+  /// at once, so a connecting viewer gets the last frame without delay.
+  pub fn set_watched(&self, watched: bool) {
+    let (m, cv) = &*self.inner;
+    let mut g = m.lock().unwrap();
+    g.watched = watched;
+    g.woken = true;
+    cv.notify_all();
+  }
+
+  /// The display a viewer watches; `None` while no viewer is connected.
+  pub fn watched(&self) -> Option<u32> {
+    let g = self.inner.0.lock().unwrap();
+    g.watched.then_some(g.active)
+  }
+
+  /// Capture paused: drop every display's frame and mark everything
+  /// captured until now out of date (see [`Self::is_stale`]), so a viewer
+  /// connecting later waits for a current picture instead of an old one.
+  #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+  pub fn discard(&self) {
+    let mut g = self.inner.0.lock().unwrap();
+    g.stale_before_us = continuum_core::now_us();
+    g.frames.clear();
+  }
+
+  /// Was `frame` captured before capture last paused?
+  pub fn is_stale(&self, frame: &Frame) -> bool {
+    frame.capture_us < self.inner.0.lock().unwrap().stale_before_us
   }
 
   /// Publish `display`'s newest frame, replacing any unconsumed one.
@@ -182,15 +220,17 @@ impl FrameSlot {
   }
 
   /// Wait up to `timeout` for a new frame of the active display, with what
-  /// changed since the last one taken.
+  /// changed since the last one taken. Returns early (maybe with nothing)
+  /// when a viewer connects or leaves.
   pub fn take(&self, timeout: Duration) -> Option<(Arc<Frame>, Damage)> {
     let (m, cv) = &*self.inner;
     let g = m.lock().unwrap();
     let (mut g, _) = cv
       .wait_timeout_while(g, timeout, |s| {
-        !s.closed && !s.frames.get(&s.active).is_some_and(|e| e.fresh)
+        !s.closed && !s.woken && !s.frames.get(&s.active).is_some_and(|e| e.fresh)
       })
       .unwrap();
+    g.woken = false;
     let active = g.active;
     let e = g.frames.get_mut(&active).filter(|e| e.fresh)?;
     e.fresh = false;
@@ -411,8 +451,53 @@ mod tests {
   #[test]
   fn standby_throttle() {
     let slot = FrameSlot::new(0);
+    // Nobody watching: every display only refreshes its standby frame.
+    assert_eq!(slot.watched(), None);
+    assert!(!slot.wants(0, 0, 1));
+    assert!(slot.wants(0, 0, STANDBY_INTERVAL_US));
+    slot.set_watched(true);
+    assert_eq!(slot.watched(), Some(0));
     assert!(slot.wants(0, 0, 1));
     assert!(!slot.wants(1, 0, 1));
     assert!(slot.wants(1, 0, STANDBY_INTERVAL_US));
+    slot.select(1);
+    assert!(slot.wants(1, 0, 1));
+    slot.set_watched(false);
+    assert!(!slot.wants(1, 0, 1));
+  }
+
+  #[test]
+  fn connecting_wakes_the_consumer() {
+    let slot = FrameSlot::new(0);
+    let s = slot.clone();
+    let t = std::thread::spawn(move || {
+      let start = std::time::Instant::now();
+      assert!(s.take(Duration::from_secs(10)).is_none());
+      start.elapsed()
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    slot.set_watched(true);
+    assert!(t.join().unwrap() < Duration::from_secs(5));
+    // The wake is used up: the next wait times out normally.
+    assert!(slot.take(Duration::from_millis(1)).is_none());
+  }
+
+  #[test]
+  fn discarded_frames_are_stale() {
+    let slot = FrameSlot::new(0);
+    let mut old = frame(1);
+    old.capture_us = continuum_core::now_us();
+    slot.publish(0, old);
+    let (taken, _) = slot.take(Duration::ZERO).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    slot.discard();
+    assert!(slot.is_stale(&taken));
+    slot.select(0); // nothing left to resurface
+    assert!(slot.take(Duration::ZERO).is_none());
+    let mut new = frame(2);
+    new.capture_us = continuum_core::now_us() + 1;
+    slot.publish(0, new);
+    let (taken, _) = slot.take(Duration::ZERO).unwrap();
+    assert!(!slot.is_stale(&taken));
   }
 }

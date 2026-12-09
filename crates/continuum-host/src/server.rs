@@ -1,14 +1,15 @@
 //! Threads:
 //! - **video** (caller's thread): take latest frame → encode → FEC → seal →
-//!   paced send
+//!   queue for sending
+//! - **video-send**: paces and sends queued video and lossless tiles
 //! - **net**: handshakes, control messages, acks/pings, peer timeout
 //! - **input**: injects viewer input through the platform sink
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -315,7 +316,8 @@ struct Displays {
   /// Puts viewer clipboard text on the host clipboard.
   clipboard_remote: Option<mpsc::Sender<Content>>,
   hooks: Option<Arc<dyn StreamHooks>>,
-  /// Last value given to `hooks` (outer None: never told).
+  /// What's streamed, as last told to the slot and `hooks` (outer None:
+  /// never told).
   hooks_told: Mutex<Option<Option<u32>>>
 }
 
@@ -587,14 +589,18 @@ fn net_loop(
 
     // Timers: retransmits, pings, liveness.
     let mut guard = shared.peer.lock().unwrap();
-    if let Some(h) = &displays.hooks {
+    {
       let now_streaming = guard.as_ref().map(|_| displays.slot.active());
       let mut told = displays.hooks_told.lock().unwrap();
       if *told != Some(now_streaming) {
         *told = Some(now_streaming);
-        // kscreen-doctor takes ~50 ms; keep it off the network thread.
-        let h = h.clone();
-        std::thread::spawn(move || h.streaming(now_streaming));
+        // Capture idles while no viewer is connected.
+        displays.slot.set_watched(now_streaming.is_some());
+        if let Some(h) = &displays.hooks {
+          // kscreen-doctor takes ~50 ms; keep it off the network thread.
+          let h = h.clone();
+          std::thread::spawn(move || h.streaming(now_streaming));
+        }
       }
     }
     if let Some(a) = &displays.audio_active {
@@ -876,6 +882,237 @@ fn send_batch(socket: &UdpSocket, batch: &[Vec<u8>], to: SocketAddr) {
   }
 }
 
+// ---------------------------------------------------------------- send thread
+
+/// Which queue of the send thread a batch waits in.
+///
+/// Video goes first; lossless tiles go only while no video waits, and a
+/// tile batch being sent stops between `sendmmsg` batches when video
+/// arrives (the rest goes after it). Within a queue, order is kept.
+///
+/// Why only tiles step aside: every video frame (keyframes, refinement
+/// passes, tail and refresh re-encodes) is a reference for the frames after
+/// it, and the viewer reassembles and decodes frames by id in order, so a
+/// newer frame can't go ahead of (or cut short) one still being sent: it
+/// can't be decoded without it. Tiles are unreliable and independent, and
+/// late ones are safe: each is tagged with the frame it matches, the frame
+/// that changes it carries its invalidation, and the viewer drops a tile
+/// that arrives after a frame that changed it (`TileAssembler::current`).
+/// Tiles are generated from the last frame already queued, so a tile never
+/// goes ahead of the frame it matches. None are dropped: the host already
+/// counts them as held by the viewer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lane {
+  Video = 0,
+  Tiles = 1
+}
+
+/// Video frames that may wait in the send queue (counting the one being
+/// sent). Two lets the next frame encode while a big one (keyframe,
+/// refinement) drains, without a standing queue adding latency when
+/// sending can't keep up: then encoding waits, as it did when it sent
+/// itself, and the capture slot keeps only the newest frame.
+const VIDEO_QUEUE_FRAMES: usize = 2;
+
+/// Tile bytes that may wait in the send queue. The video thread compresses
+/// more tiles only below this, so a frame cuts in ahead of at most this
+/// much and tiles stay paced by their own budget.
+const TILE_QUEUE_BYTES: usize = 128 * 1024;
+
+/// Sealed datagrams for one peer, sent in order.
+struct Batch {
+  dgs: Vec<Vec<u8>>,
+  to: SocketAddr,
+  lane: Lane,
+  bytes: usize,
+  /// The last part of a frame: its send time is the frame's.
+  frame_end: bool,
+  queued: Instant,
+  /// Datagrams already sent (a tile batch that video cut in on).
+  sent: usize
+}
+
+#[derive(Default, Debug)]
+struct SendStats {
+  /// Longest last part of a frame queued → its last datagram out.
+  max_send_us: u64,
+  /// Pushes that waited for room (backpressure), and the longest wait.
+  full: u32,
+  max_full_us: u64
+}
+
+#[derive(Default)]
+struct SendState {
+  lanes: [VecDeque<Batch>; 2],
+  bytes: [usize; 2],
+  /// Frame ends in the video queue (`VIDEO_QUEUE_FRAMES`).
+  frames: usize,
+  /// Sent batches, for the video thread to reuse their buffers, and empty
+  /// batch vectors for the next pushes.
+  done: Vec<Vec<Vec<u8>>>,
+  empty: Vec<Vec<Vec<u8>>>,
+  /// Video bitrate and frame rate for `Pacer::fit_frames`.
+  fit: Option<(u64, u32)>,
+  stats: SendStats,
+  closed: bool
+}
+
+impl SendState {
+  fn full(&self, lane: Lane) -> bool {
+    let i = lane as usize;
+    !self.lanes[i].is_empty() &&
+      match lane {
+        Lane::Video => self.frames >= VIDEO_QUEUE_FRAMES,
+        Lane::Tiles => self.bytes[i] >= TILE_QUEUE_BYTES
+      }
+  }
+}
+
+#[derive(Default)]
+struct SendInner {
+  state: Mutex<SendState>,
+  /// Something to send (or closed).
+  work: Condvar,
+  /// Room in a queue.
+  room: Condvar
+}
+
+/// Paces and sends video and tiles on their own thread, so a big frame or
+/// a tile burst draining at the pacing rate doesn't hold back the next
+/// encode. Sent buffers come back to the pusher's pool.
+struct SendQueue {
+  inner: Arc<SendInner>,
+  thread: Option<std::thread::JoinHandle<()>>
+}
+
+impl SendQueue {
+  fn start(socket: UdpSocket, pace_bps: u64) -> Result<Self> {
+    let inner = Arc::new(SendInner::default());
+    let thread = {
+      let inner = inner.clone();
+      std::thread::Builder::new()
+        .name("video-send".into())
+        .spawn(move || send_loop(&socket, &inner, pace_bps))?
+    };
+    Ok(Self { inner, thread: Some(thread) })
+  }
+
+  /// The pacer's burst follows the video bitrate (`Pacer::fit_frames`).
+  fn fit_frames(&self, video_bps: u64, fps: u32) {
+    self.inner.state.lock().unwrap().fit = Some((video_bps, fps));
+  }
+
+  /// `lane` has room for another batch without waiting.
+  fn has_room(&self, lane: Lane) -> bool {
+    !self.inner.state.lock().unwrap().full(lane)
+  }
+
+  /// Queue `dgs` for `to`, leaving it empty; buffers of sent batches go to
+  /// `pool`. Waits while the queue is full (counted in the stats): video is
+  /// never dropped. `frame_end`: the last part of a frame.
+  fn push(
+    &self, lane: Lane, to: SocketAddr, frame_end: bool, dgs: &mut Vec<Vec<u8>>,
+    pool: &mut Vec<Vec<u8>>
+  ) {
+    let mut g = self.inner.state.lock().unwrap();
+    if !dgs.is_empty() && g.full(lane) {
+      let t = Instant::now();
+      while g.full(lane) && !g.closed {
+        g = self.inner.room.wait(g).unwrap();
+      }
+      g.stats.full += 1;
+      g.stats.max_full_us = g.stats.max_full_us.max(t.elapsed().as_micros() as u64);
+    }
+    let SendState { done, empty, .. } = &mut *g;
+    for mut b in done.drain(..) {
+      pool.append(&mut b);
+      empty.push(b);
+    }
+    if dgs.is_empty() {
+      return;
+    }
+    let next = g.empty.pop().unwrap_or_default();
+    let dgs = std::mem::replace(dgs, next);
+    let bytes = dgs.iter().map(|d| d.len()).sum();
+    let i = lane as usize;
+    g.bytes[i] += bytes;
+    g.frames += frame_end as usize;
+    g.lanes[i].push_back(Batch {
+      dgs,
+      to,
+      lane,
+      bytes,
+      frame_end,
+      queued: Instant::now(),
+      sent: 0
+    });
+    drop(g);
+    self.inner.work.notify_one();
+  }
+
+  /// Stats since the last call.
+  fn take_stats(&self) -> SendStats {
+    std::mem::take(&mut self.inner.state.lock().unwrap().stats)
+  }
+}
+
+impl Drop for SendQueue {
+  fn drop(&mut self) {
+    self.inner.state.lock().unwrap().closed = true;
+    self.inner.work.notify_all();
+    self.inner.room.notify_all();
+    if let Some(t) = self.thread.take() {
+      let _ = t.join();
+    }
+  }
+}
+
+fn send_loop(socket: &UdpSocket, inner: &SendInner, pace_bps: u64) {
+  let mut pacer = Pacer::new(pace_bps);
+  let mut g = inner.state.lock().unwrap();
+  loop {
+    if g.closed {
+      return;
+    }
+    let Some(mut b) = g.lanes[Lane::Video as usize]
+      .pop_front()
+      .or_else(|| g.lanes[Lane::Tiles as usize].pop_front())
+    else {
+      g = inner.work.wait(g).unwrap();
+      continue;
+    };
+    if let Some((bps, fps)) = g.fit {
+      pacer.fit_frames(bps, fps);
+    }
+    drop(g);
+    while b.sent < b.dgs.len() {
+      let end = (b.sent + SEND_BATCH).min(b.dgs.len());
+      send_all(socket, &mut pacer, &b.dgs[b.sent..end], b.to);
+      b.sent = end;
+      if b.lane == Lane::Tiles &&
+        b.sent < b.dgs.len() &&
+        !inner.state.lock().unwrap().lanes[Lane::Video as usize].is_empty()
+      {
+        break; // video cuts in; the rest of this batch goes next
+      }
+    }
+    g = inner.state.lock().unwrap();
+    let i = b.lane as usize;
+    if b.sent < b.dgs.len() {
+      g.lanes[i].push_front(b);
+      continue;
+    }
+    g.bytes[i] -= b.bytes;
+    if b.frame_end {
+      g.frames -= 1;
+      let us = b.queued.elapsed().as_micros() as u64;
+      g.stats.max_send_us = g.stats.max_send_us.max(us);
+    }
+    g.done.push(b.dgs);
+    inner.room.notify_all();
+  }
+}
+
 #[derive(Default)]
 struct Stats {
   frames: u32,
@@ -893,8 +1130,6 @@ struct Stats {
   wait: (u64, u64, u64, u32),
   /// New frames skipped by frame timing (a newer one made the same refresh).
   held: u32,
-  /// Longest send (encode done → last datagram out) of a frame.
-  max_send_us: u64,
   since: Option<Instant>
 }
 
@@ -906,27 +1141,29 @@ impl Stats {
     self.wait.3 += 1;
   }
 
-  fn record(&mut self, bytes: usize, key: bool, encode_us: u64, first_part_us: u64, parts: u32) {
+  fn record(
+    &mut self, bytes: usize, key: bool, encode_us: u64, first_part_us: u64, parts: u32,
+    out: &SendQueue
+  ) {
     self.frames += 1;
     self.bytes += bytes as u64;
     self.keyframes += key as u32;
     self.encode_us += encode_us;
     self.max_encode_us = self.max_encode_us.max(encode_us);
     self.first_part_us += first_part_us;
-    if parts == 1 {
-      self.max_send_us = self
-        .max_send_us
-        .max(encode_us.saturating_sub(first_part_us));
-    }
     self.parts += parts;
     let since = *self.since.get_or_insert_with(Instant::now);
     let secs = since.elapsed().as_secs_f64();
     if secs >= 5.0 {
       let n = self.frames.max(1) as f64;
+      // Send: a frame's last part queued (encode done) → its last datagram
+      // out, on the send thread. Queue full: pushes that waited for room.
+      let sent = out.take_stats();
       log::info!(
         "{:.1} fps, {:.1} Mbps, encode avg {:.2} ms / max {:.2} ms, first part after {:.2} ms, \
          {:.1} parts/frame, {} keyframes, target {:.1} Mbps, FEC {:.0}%, new frames wait {:.2} ± \
-         {:.2} ms (max {:.2}), {} held for frame timing, send max {:.2} ms",
+         {:.2} ms (max {:.2}), {} held for frame timing, send max {:.2} ms, send queue full {}× \
+         (max {:.2} ms)",
         self.frames as f64 / secs,
         self.bytes as f64 * 8.0 / secs / 1e6,
         self.encode_us as f64 / n / 1000.0,
@@ -940,7 +1177,9 @@ impl Stats {
         self.wait_sd_ms(),
         self.wait.2 as f64 / 1000.0,
         self.held,
-        self.max_send_us as f64 / 1000.0
+        sent.max_send_us as f64 / 1000.0,
+        sent.full,
+        sent.max_full_us as f64 / 1000.0
       );
       *self = Self::default();
     }
@@ -957,6 +1196,72 @@ impl Stats {
   }
 }
 
+/// Encoder failures in a row before the host gives up (and exits, for the
+/// supervisor to restart it), or the time since the first of them.
+const ENCODER_MAX_FAILURES: u32 = 5;
+const ENCODER_GIVE_UP_AFTER: Duration = Duration::from_secs(10);
+/// Wait before reopening the encoder: doubles per failure, up to the cap.
+const ENCODER_RETRY_FIRST: Duration = Duration::from_millis(50);
+const ENCODER_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Rides out encoder failures (a VideoToolbox session invalidated by sleep
+/// or a GPU switch, a transient NVENC error): the failed encoder is dropped
+/// and the reopen path runs after a growing delay, starting the stream again
+/// with a keyframe. Only persistent failure ends the video loop.
+#[derive(Default)]
+struct EncoderRecovery {
+  /// Failures since the last successful encode, and when the first was.
+  failures: u32,
+  since: Option<Instant>,
+  /// The encoder is to be reopened, not before this.
+  retry_at: Option<Instant>
+}
+
+impl EncoderRecovery {
+  /// An encode or open failed (the encoder is already dropped). `Err` once
+  /// failures persist.
+  fn failed(&mut self, now: Instant, e: anyhow::Error) -> Result<()> {
+    self.failures += 1;
+    let since = *self.since.get_or_insert(now);
+    if self.failures >= ENCODER_MAX_FAILURES || now.duration_since(since) > ENCODER_GIVE_UP_AFTER {
+      return Err(e.context(format!(
+        "encoder failed {} times in a row over {:.1} s",
+        self.failures,
+        now.duration_since(since).as_secs_f64()
+      )));
+    }
+    let delay = ENCODER_RETRY_FIRST
+      .saturating_mul(1 << (self.failures - 1).min(16))
+      .min(ENCODER_RETRY_MAX);
+    log::warn!(
+      "{e:#}; reopening the encoder in {} ms (failure {} of {ENCODER_MAX_FAILURES})",
+      delay.as_millis(),
+      self.failures
+    );
+    self.retry_at = Some(now + delay);
+    Ok(())
+  }
+
+  /// Waiting to reopen, and not yet due.
+  fn waiting(&self, now: Instant) -> bool {
+    self.retry_at.is_some_and(|t| now < t)
+  }
+
+  /// A new encoder is open: the retry is done (failures count on until a
+  /// frame encodes).
+  fn opened(&mut self) {
+    self.retry_at = None;
+  }
+
+  /// A frame encoded: the encoder works.
+  fn encoded(&mut self) {
+    if self.failures > 0 {
+      log::info!("encoder recovered after {} failures", self.failures);
+      *self = Self::default();
+    }
+  }
+}
+
 fn video_loop(
   cfg: &ServerConfig, enc_cfg: &EncoderConfig, socket: &UdpSocket, shared: &Shared, source: &Source
 ) -> Result<()> {
@@ -965,7 +1270,10 @@ fn video_loop(
     parity_ratio: cfg.parity_ratio,
     min_parity: 1
   });
-  let mut pacer = Pacer::new(cfg.pace_bps);
+  let out = SendQueue::start(
+    socket.try_clone().context("cloning the UDP socket")?,
+    cfg.pace_bps
+  )?;
   let mut encoder: Option<Box<dyn VideoEncoder>> = None;
   let mut last: Option<Arc<Frame>> = None;
   let mut frame_id: u32 = 0;
@@ -1049,6 +1357,7 @@ fn video_loop(
   let mut pass_start = Instant::now();
   let mut prefix: Vec<u8> = Vec::new();
   let mut joined: Vec<u8> = Vec::new();
+  let mut recovery = EncoderRecovery::default();
 
   loop {
     // Frame timing reports the viewer's true refresh (its size message
@@ -1066,7 +1375,11 @@ fn video_loop(
       log::info!("encoding at most {cap} fps (the viewer's refresh)");
     }
     let tail = tail_until.is_some_and(|t| Instant::now() < t);
-    let wait = if pending {
+    let wait = if shared.peer_addr().is_none() {
+      // Nobody to send to: just keep the newest frame. A connecting viewer
+      // wakes the slot.
+      Duration::from_millis(500)
+    } else if pending {
       hold_until
         .map_or(fresh_due, |h| h.max(fresh_due))
         .saturating_duration_since(Instant::now())
@@ -1074,6 +1387,13 @@ fn video_loop(
       next_due.saturating_duration_since(Instant::now())
     } else {
       Duration::from_millis(20)
+    };
+    // Reopening a failed encoder: come back when it's due.
+    let wait = match recovery.retry_at {
+      Some(t) => t
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(20)),
+      None => wait
     };
     // Sending tiles: come back soon for the next batch.
     let wait = if lossless.as_ref().is_some_and(|l| l.sending()) {
@@ -1115,7 +1435,17 @@ fn video_loop(
         source.slot.recycle(old);
       }
     }
+    // Capture paused while nobody watched: wait for a current frame (all of
+    // it new) rather than show the last one it saw.
+    if last.as_ref().is_some_and(|f| source.slot.is_stale(f)) &&
+      let Some(old) = last.take()
+    {
+      source.slot.recycle(old);
+      damage = None;
+    }
     let Some(addr) = shared.peer_addr() else {
+      // A failed encoder is reopened for the next viewer, afresh.
+      recovery = EncoderRecovery::default();
       continue;
     };
     let Some(frame) = &last else { continue };
@@ -1223,7 +1553,7 @@ fn video_loop(
       tile_budget =
         (tile_budget + rate * now.duration_since(tile_clock).as_secs_f64()).min(256.0 * 1024.0);
       tile_clock = now;
-      while tile_budget > 0.0 && l.sending() {
+      while tile_budget > 0.0 && l.sending() && out.has_room(Lane::Tiles) {
         {
           let mut guard = shared.peer.lock().unwrap();
           let Some(peer) = guard.as_mut().filter(|p| p.addr == addr) else {
@@ -1240,11 +1570,8 @@ fn video_loop(
             }
           });
         }
-        send_all(socket, &mut pacer, &datagrams, addr);
-        for dg in datagrams.drain(..) {
-          tile_budget -= dg.len() as f64;
-          pool.push(dg);
-        }
+        tile_budget -= datagrams.iter().map(|d| d.len() as f64).sum::<f64>();
+        out.push(Lane::Tiles, addr, false, &mut datagrams, &mut pool);
       }
       if !l.sending() {
         log::log!(
@@ -1264,7 +1591,11 @@ fn video_loop(
       last_fresh_at.is_none_or(|t| now.duration_since(t) >= fresh_gap.mul_f32(1.5));
     let flush = (refresh_left > 0 || refine_left > 0 || tail_now) && now >= next_due;
     let fresh_ready = pending && now >= fresh_due && hold_until.is_none_or(|h| now >= h);
-    if !force_key && !recovered && !flush && !fresh_ready {
+    // A failed encoder is reopened (with a keyframe) once its retry is due,
+    // even if nothing else is.
+    if recovery.waiting(now) ||
+      (!force_key && !recovered && !flush && !fresh_ready && recovery.retry_at.is_none())
+    {
       continue;
     }
     if pending {
@@ -1294,7 +1625,14 @@ fn video_loop(
 
     if encoder.as_ref().is_none_or(|e| !e.matches(frame)) {
       drop(encoder.take()); // release the hardware session before opening a new one
-      let e = open_encoder(enc_cfg, frame)?;
+      let e = match open_encoder(enc_cfg, frame) {
+        Ok(e) => e,
+        Err(e) => {
+          recovery.failed(now, e.context("opening the encoder"))?;
+          continue;
+        }
+      };
+      recovery.opened();
       let sc = StreamConfig {
         codec: enc_cfg.codec,
         width: frame.width as u16,
@@ -1302,15 +1640,20 @@ fn video_loop(
         fps: enc_cfg.fps as u16
       };
       *shared.config.lock().unwrap() = Some(sc);
-      if let Some(peer) = shared.peer.lock().unwrap().as_mut() {
+      // Queued behind the old stream's frames: the viewer starts the new
+      // stream after them.
+      let to = shared.peer.lock().unwrap().as_mut().and_then(|peer| {
         let mut dg = Vec::new();
-        if peer
+        let r = peer
           .session
-          .send_control(Control::StreamConfig(sc), true, now_us(), &mut dg)
-          .is_ok()
-        {
-          send(socket, &dg, peer.addr);
-        }
+          .send_control(Control::StreamConfig(sc), true, now_us(), &mut dg);
+        r.is_ok().then(|| {
+          datagrams.push(dg);
+          peer.addr
+        })
+      });
+      if let Some(to) = to {
+        out.push(Lane::Video, to, false, &mut datagrams, &mut pool);
       }
       encoder = Some(e);
       shared
@@ -1357,7 +1700,7 @@ fn video_loop(
     fragmenter.cfg.parity_ratio =
       f32::from_bits(shared.fec_ratio.load(Ordering::Relaxed)).max(cfg.parity_ratio);
     stats.target_bps = applied_bps;
-    pacer.fit_frames(applied_bps, rc_fps);
+    out.fit_frames(applied_bps, rc_fps);
     stats.fec = fragmenter.cfg.parity_ratio;
     let enc = encoder.as_mut().unwrap();
     let refresh = enc.refresh_period().is_some();
@@ -1424,7 +1767,7 @@ fn video_loop(
     let mut frame_bytes = 0usize;
     let mut first_part_us = 0u64;
     let mut fec_err = None;
-    enc.encode(frame, force_key, hint.as_ref(), &mut |p: EncodedPart<
+    let result = enc.encode(frame, force_key, hint.as_ref(), &mut |p: EncodedPart<
       '_
     >| {
       encoded += p.data.len();
@@ -1471,8 +1814,8 @@ fn video_loop(
           log::warn!("seal: {e}");
         }
       }
-      send_all(socket, &mut pacer, &datagrams, addr);
-      pool.extend(datagrams.drain(..));
+      // The send thread paces and sends; this thread goes on encoding.
+      out.push(Lane::Video, addr, p.last, &mut datagrams, &mut pool);
       frame_bytes += p.data.len();
       shared
         .sent_bytes
@@ -1486,7 +1829,8 @@ fn video_loop(
           p.keyframe,
           now_us() - t0,
           first_part_us,
-          part as u32 + 1
+          part as u32 + 1,
+          &out
         );
         frame_id = frame_id.wrapping_add(1);
         part = 0;
@@ -1494,10 +1838,25 @@ fn video_loop(
       } else {
         part = part.saturating_add(1);
       }
-    })?;
+    });
     if let Some(e) = fec_err {
       return Err(e.into());
     }
+    if let Err(e) = result {
+      // Drop the encoder: the reopen path above runs next (after a delay),
+      // sends the stream config (the viewer drops its lossless tiles) and
+      // forces a keyframe, which invalidates every tile here too.
+      encoder = None;
+      let e = e.context(format!("encoding frame {frame_id}"));
+      // Parts of this frame went out: its id is spent, and the viewer counts
+      // the frame lost rather than mixing those parts with the next one's.
+      if frame_bytes > 0 {
+        frame_id = frame_id.wrapping_add(1);
+      }
+      recovery.failed(now, e)?;
+      continue;
+    }
+    recovery.encoded();
     damage = Some(Vec::new());
     let qp = enc.last_qp();
     if trace_qp {
@@ -1613,5 +1972,236 @@ mod send_tests {
     let got = reader.join().unwrap();
     let want: Vec<(usize, u8)> = (0..150u8).map(|i| (1200, i)).collect();
     assert_eq!(got, want);
+  }
+}
+
+#[cfg(test)]
+mod encoder_recovery_tests {
+  use super::*;
+  use crate::capture::PixelLayout;
+
+  /// Fails the first encodes (as many as `fail` says, across reopens), then
+  /// works.
+  struct Flaky {
+    fail: Arc<AtomicU32>
+  }
+
+  impl VideoEncoder for Flaky {
+    fn matches(&self, _: &Frame) -> bool {
+      true
+    }
+
+    fn refresh_period(&self) -> Option<u32> {
+      None
+    }
+
+    fn encode(
+      &mut self, _: &Frame, force_keyframe: bool, _: Option<&QpHint<'_>>,
+      emit: &mut dyn FnMut(EncodedPart<'_>)
+    ) -> Result<()> {
+      if self.fail.load(Ordering::Relaxed) > 0 {
+        self.fail.fetch_sub(1, Ordering::Relaxed);
+        anyhow::bail!("session invalidated");
+      }
+      emit(EncodedPart {
+        data: &[0; 16],
+        keyframe: force_keyframe,
+        last: true
+      });
+      Ok(())
+    }
+  }
+
+  #[derive(Default)]
+  struct Run {
+    /// When each open was tried (ms since the start).
+    opens: Vec<u64>,
+    /// Keyframe flag of each frame that went out.
+    sent: Vec<bool>,
+    recovery: EncoderRecovery
+  }
+
+  /// The video loop's encoder handling on simulated time (1 ms ticks): wait
+  /// out a pending retry, open with a keyframe if there's no encoder,
+  /// encode; a failure drops the encoder.
+  fn run(encode_failures: u32, mut open_failures: u32, frames: usize) -> Result<Run> {
+    let fail = Arc::new(AtomicU32::new(encode_failures));
+    let frame = Frame {
+      width: 64,
+      height: 64,
+      stride: 256,
+      layout: PixelLayout::Bgrx,
+      capture_us: 0,
+      data: vec![0; 64 * 256],
+      gpu: None,
+      native: None,
+      damage: None
+    };
+    let start = Instant::now();
+    let mut r = Run::default();
+    let mut encoder: Option<Box<dyn VideoEncoder>> = None;
+    for ms in 1..60_000u64 {
+      if r.sent.len() == frames {
+        return Ok(r);
+      }
+      let now = start + Duration::from_millis(ms);
+      if r.recovery.waiting(now) {
+        continue;
+      }
+      let mut force_key = false;
+      if encoder.is_none() {
+        r.opens.push(ms);
+        if open_failures > 0 {
+          open_failures -= 1;
+          r.recovery.failed(now, anyhow::anyhow!("no session"))?;
+          continue;
+        }
+        encoder = Some(Box::new(Flaky { fail: fail.clone() }));
+        r.recovery.opened();
+        force_key = true;
+      }
+      let mut key = None;
+      let result = encoder
+        .as_mut()
+        .unwrap()
+        .encode(&frame, force_key, None, &mut |p| key = Some(p.keyframe));
+      if let Err(e) = result {
+        encoder = None;
+        r.recovery.failed(now, e)?;
+        continue;
+      }
+      r.recovery.encoded();
+      r.sent.push(key.unwrap());
+    }
+    panic!("stalled");
+  }
+
+  #[test]
+  fn encode_failures_reopen_with_a_keyframe_after_growing_delays() {
+    let r = run(3, 0, 5).unwrap();
+    // Opened at once, then reopened 50, 100 and 200 ms after each failure.
+    assert_eq!(r.opens, [1, 51, 151, 351]);
+    assert_eq!(r.sent, [true, false, false, false, false]);
+    assert_eq!(r.recovery.failures, 0);
+  }
+
+  #[test]
+  fn failed_opens_are_retried() {
+    let r = run(0, 3, 2).unwrap();
+    assert_eq!(r.opens, [1, 51, 151, 351]);
+    assert_eq!(r.sent, [true, false]);
+  }
+
+  #[test]
+  fn open_and_encode_failures_count_together() {
+    // 2 failed opens + 2 failed encodes: recovers.
+    let r = run(2, 2, 1).unwrap();
+    assert_eq!(r.sent, [true]);
+    // One more: the fifth failure in a row ends the loop.
+    let e = run(3, 2, 1).err().unwrap();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("failed 5 times"), "{msg}");
+    assert!(msg.contains("session invalidated"), "{msg}");
+  }
+
+  #[test]
+  fn persistent_failure_gives_up() {
+    assert!(run(u32::MAX, 0, 1).is_err());
+    assert!(run(0, u32::MAX, 1).is_err());
+  }
+
+  #[test]
+  fn a_success_resets_the_count() {
+    let t = Instant::now();
+    let mut r = EncoderRecovery::default();
+    for _ in 0..4 {
+      r.failed(t, anyhow::anyhow!("x")).unwrap();
+    }
+    r.encoded();
+    for _ in 0..4 {
+      r.failed(t, anyhow::anyhow!("x")).unwrap();
+    }
+    assert!(r.failed(t, anyhow::anyhow!("x")).is_err());
+  }
+
+  #[test]
+  fn gives_up_after_ten_seconds_without_an_encode() {
+    let t = Instant::now();
+    let mut r = EncoderRecovery::default();
+    r.failed(t, anyhow::anyhow!("x")).unwrap();
+    r.failed(t + Duration::from_secs(6), anyhow::anyhow!("x"))
+      .unwrap();
+    assert!(
+      r.failed(t + Duration::from_millis(10_500), anyhow::anyhow!("x"))
+        .is_err()
+    );
+  }
+}
+
+#[cfg(test)]
+mod send_queue_tests {
+  use super::*;
+
+  #[test]
+  fn video_cuts_in_ahead_of_tiles_and_each_lane_stays_in_order() {
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let to = rx.local_addr().unwrap();
+    let reader = std::thread::spawn(move || {
+      let mut got = Vec::new();
+      let mut buf = [0u8; 2048];
+      while got.len() < 210 {
+        let Ok(_) = rx.recv(&mut buf) else { break };
+        got.push((buf[0], buf[1]));
+      }
+      got
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    // 20 Mbit/s: the tiles take ~80 ms past the first burst.
+    let out = SendQueue::start(UdpSocket::bind("127.0.0.1:0").unwrap(), 20_000_000).unwrap();
+    let mut pool = Vec::new();
+    let mut tiles: Vec<Vec<u8>> = (0..200u8).map(|i| [b't', i, 0, 0].repeat(300)).collect();
+    out.push(Lane::Tiles, to, false, &mut tiles, &mut pool);
+    assert!(tiles.is_empty());
+    let mut video: Vec<Vec<u8>> = (0..10u8).map(|i| [b'v', i, 0, 0].repeat(300)).collect();
+    out.push(Lane::Video, to, true, &mut video, &mut pool);
+    let got = reader.join().unwrap();
+    assert_eq!(got.len(), 210);
+    // The frame went out as one run, ahead of most tiles.
+    let first_video = got.iter().position(|&(l, _)| l == b'v').unwrap();
+    let want: Vec<(u8, u8)> = (0..10).map(|i| (b'v', i)).collect();
+    assert_eq!(got[first_video..first_video + 10], want[..]);
+    assert!(first_video < 150, "video after {first_video} tiles");
+    let tile_order: Vec<u8> = got
+      .iter()
+      .filter(|&&(l, _)| l == b't')
+      .map(|&(_, i)| i)
+      .collect();
+    assert_eq!(tile_order, (0..200).collect::<Vec<u8>>());
+    // Both batches come back for reuse, and the frame's send was measured.
+    std::thread::sleep(Duration::from_millis(50));
+    out.push(Lane::Video, to, false, &mut Vec::new(), &mut pool);
+    assert_eq!(pool.len(), 210);
+    assert!(out.take_stats().max_send_us > 0);
+  }
+
+  #[test]
+  fn a_full_video_queue_waits_and_counts_it() {
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = rx.local_addr().unwrap();
+    // 10 Mbit/s: each 144 KB frame takes ~60 ms past the first burst.
+    let out = SendQueue::start(UdpSocket::bind("127.0.0.1:0").unwrap(), 10_000_000).unwrap();
+    let mut pool = Vec::new();
+    let frame = || (0..120).map(|_| vec![0u8; 1200]).collect::<Vec<_>>();
+    out.push(Lane::Video, to, true, &mut frame(), &mut pool);
+    out.push(Lane::Video, to, true, &mut frame(), &mut pool);
+    assert!(!out.has_room(Lane::Video));
+    out.push(Lane::Video, to, true, &mut frame(), &mut pool);
+    let s = out.take_stats();
+    assert_eq!(s.full, 1);
+    assert!(s.max_full_us > 20_000, "{s:?}");
+    // The first frame was sent before the third went in.
+    assert!(pool.len() >= 120);
+    drop(rx);
   }
 }

@@ -404,6 +404,9 @@ fn install_service() -> Result<()> {
 }
 
 fn main() {
+  // A panicked thread (net, input, audio, clipboard) would leave a host
+  // that advertises but can't serve: exit, and let the supervisor restart.
+  shutdown::install_panic_hook();
   if let Err(e) = run() {
     // One line with the causes ("binding UDP socket: Address already in
     // use"): the Mac app shows this line as the reason the host stopped.

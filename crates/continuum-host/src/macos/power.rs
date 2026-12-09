@@ -1,9 +1,9 @@
 //! Keep the display awake for a viewer. ScreenCaptureKit lists no displays
-//! while they sleep, and a sleeping display sends no frames.
+//! while they sleep, and a sleeping display sends no frames. Capture itself
+//! only runs while a viewer is connected (and a few seconds after).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CFString;
 use objc2_io_kit::{
@@ -29,28 +29,39 @@ pub fn wake_display() {
   }
 }
 
-/// Holds the display awake while a viewer watches, and restarts capture
-/// that stopped while the display slept.
+/// Capture keeps running this long after the last viewer leaves, so a
+/// quick reconnect doesn't wait for it to start again.
+const IDLE_GRACE: Duration = Duration::from_secs(5);
+
+/// Holds the display awake while a viewer watches, restarts capture that
+/// stopped while the display slept, and pauses capture while nobody watches.
 pub struct KeepAwake {
   assertion: Mutex<Option<IOPMAssertionID>>,
-  watching: Arc<AtomicBool>
+  capture: Arc<Capture>
 }
 
 impl KeepAwake {
   pub fn start(capture: Arc<Capture>) -> Arc<Self> {
     let this = Arc::new(Self {
       assertion: Mutex::new(None),
-      watching: Arc::new(AtomicBool::new(false))
+      capture: capture.clone()
     });
-    let watching = this.watching.clone();
     let spawned = std::thread::Builder::new()
       .name("capture-watch".into())
       .spawn(move || {
+        let mut watched_at = Instant::now();
         loop {
-          if watching.load(Ordering::Relaxed) && capture.any_stopped() {
-            wake_display();
-            std::thread::sleep(Duration::from_millis(300));
-            capture.restart_stopped();
+          if capture.watched() {
+            watched_at = Instant::now();
+            // Normally done already when the viewer connected.
+            capture.resume();
+            if capture.any_stopped() {
+              wake_display();
+              std::thread::sleep(Duration::from_millis(300));
+              capture.restart_stopped();
+            }
+          } else if watched_at.elapsed() >= IDLE_GRACE {
+            capture.pause();
           }
           std::thread::sleep(Duration::from_millis(500));
         }
@@ -64,7 +75,6 @@ impl KeepAwake {
 
 impl StreamHooks for KeepAwake {
   fn streaming(&self, display: Option<u32>) {
-    self.watching.store(display.is_some(), Ordering::Relaxed);
     let mut a = self.assertion.lock().unwrap();
     match (display, *a) {
       (Some(_), None) => {
@@ -88,6 +98,11 @@ impl StreamHooks for KeepAwake {
         log::info!("display may sleep again");
       }
       _ => {}
+    }
+    drop(a);
+    if display.is_some() {
+      // After waking the display: a paused capture starts again.
+      self.capture.resume();
     }
   }
 }

@@ -210,6 +210,23 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   doesn't work here: DMA-BUF-mapped frames lack exportable semaphores.
 - **Fallback:** shared-memory BGRx copied once into the frame slot. It's used if
   zero-copy init or the first imports fail, or with `--no-zero-copy`.
+- **No viewer, no full-rate import** (not yet verified on a Linux host: written
+  on a Mac without a Linux toolchain). While no viewer is connected,
+  `FrameSlot::wants` treats every display as a standby display: one import
+  (or shared-memory copy) per 500 ms instead of one per buffer. A zero-copy
+  import is ~2.5 ms of GPU work, so a screen animating at 144 Hz cost ~360 ms
+  of GPU time a second with nobody watching; now ~5 ms. The server sets the
+  state (`FrameSlot::set_watched`) when the first viewer connects and the
+  last one leaves. Skipped buffers are still dequeued and returned at once,
+  and their damage still accumulates, so the next imported frame carries all
+  change since the last one. A connecting viewer wakes the server, which
+  sends the last imported frame as its keyframe at once; the next buffer is
+  imported in full. The PipeWire streams themselves keep running (no
+  `pw_stream_set_active`), so the portal session and restore token are
+  untouched. Limitation, shared with standby displays: KWin sends buffers
+  only on damage, so a change within 500 ms of the last import that's
+  followed by a still screen is never imported, and a viewer connecting
+  later sees the screen as of that import until something changes.
 - **TODO (AMD/Intel):** `DRM_PRIME` → `VAAPI` mapping + `scale_vaapi` to NV12.
 - **Damage and static refinement** (`--refine-ms`, default 100; 0 = off):
   the host asks PipeWire for KWin's damage rects (`SPA_META_VideoDamage`,
@@ -352,6 +369,28 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   out in `sendmmsg` batches of up to 64 (Linux) instead of a `sendto`
   each: send max 0.16–1.96 ms after, average send ~0.1 ms either way. The
   kernel's per-datagram work, not the syscall count, is most of it.
+  Pacing and sending now run on their own thread (`video-send`): the video
+  thread seals each part and queues it, so a big frame (keyframe,
+  refinement, `--pace-mbps`) or a lossless tile burst draining no longer
+  holds back the next encode. Two queues: video first, tiles only while no
+  video waits (a tile batch yields between `sendmmsg` batches). Video
+  frames stay in order and are never cut short or dropped: later frames
+  reference them. Tiles may go out after a newer frame; the viewer drops
+  any that frame changed. Bounded: two frames of video (counting the one
+  being sent; a third waits, "send queue full" in the stats) and 128 KiB of
+  tiles (the video thread compresses more only below that). "Send max" is
+  now a frame's last part queued → its last datagram out, measured on the
+  send thread (it no longer includes FEC and sealing; "encode" no longer
+  includes sending). Measured on an M5 Mac over loopback, real desktop
+  with lossless tiles, `--pace-mbps 10` to stretch sends: new frames
+  waited up to 181 and 238 ms behind tile bursts before; at most 14.6 ms
+  after (the connect keyframe; 0.1–5.4 ms otherwise). Send max went from
+  0.05–1.1 ms to 2.9–4.1 ms: frames now wait for pacer tokens the tiles
+  drained in the background, where before the tiles waited in front of the
+  encode instead. Queue full 3× in the connect window (keyframe, max
+  71 ms), 0× after. Default pacing and the test pattern at 60 fps:
+  unchanged (60.2 fps, capture → delivered 5.7 vs 5.8 ms; send max
+  0.06–0.10 ms).
 - **Mouse moves aren't coalesced while streaming** (`NSEvent.
   isMouseCoalescingEnabled = false`): AppKit otherwise merges them to about
   the display refresh, ~8 ms average delay for pointer motion.
@@ -379,6 +418,19 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
 - **Clean exit:** SIGTERM/SIGINT are handled on one thread. It restores VRR
   and windows moved to the virtual display, then calls `_exit`, avoiding
   CUDA/PipeWire atexit handlers that hung `systemctl stop` for 10 s.
+- **Panics:** a panic hook (installed first in `main`) logs the thread,
+  message and location, then exits the same way with code 101. A dead
+  `net` thread would otherwise leave a host that advertises but serves no
+  one. The supervisor (systemd, the Mac app) restarts it. `exit` runs once:
+  re-entered on the same thread (a hook panicked) it calls `_exit` at once,
+  and hooks still running after 5 s are abandoned.
+- **Encoder failures** (a VideoToolbox session invalidated by sleep or a GPU
+  switch, a transient NVENC error) don't end the host. The encoder is
+  dropped and the reopen path runs after 50 ms, doubling up to 2 s. That
+  path sends the stream config (the viewer drops its lossless tiles) and
+  forces a keyframe. A frame cut short by the failure spends its id, so the
+  viewer counts it lost. The video loop gives up only after 5 failures in a
+  row (opens and encodes alike) or 10 s without a successful encode.
 - Encoding is capped at `--fps` even when the compositor delivers at display
   refresh. The newest frame of a burst is always encoded once its slot comes due.
 - Encoder settings: no B-frames, `low_delay`/`ull` tuning, infinite GOP with
@@ -417,6 +469,28 @@ same as on Linux.
     (`IOPMAssertionDeclareUserActivity`) at startup, holds a
     `PreventUserIdleDisplaySleep` assertion while a viewer watches (through
     `StreamHooks`), and restarts stopped streams while one does.
+  - **Paused while nobody watches.** SCK costs the WindowServer even when
+    no frame is used: with the lock screen's animated wallpaper on screen,
+    WindowServer took 26% CPU next to an idle host that kept capturing, 21%
+    with no host. Five seconds after the last viewer leaves (so a quick
+    reconnect skips the restart), the capture watchdog (`power.rs`) stops
+    every stream (`Capture::pause`). `FrameSlot::discard` then drops each
+    display's frame and marks everything captured until then stale, so the
+    server waits for a current picture instead of sending the old one. When
+    a viewer connects, the `StreamHooks` call wakes the display and starts
+    all streams at once (`Capture::resume`): running again after 69–113 ms.
+    The first frame reached the probe 84–100 ms after it started connecting,
+    against 33–38 ms while capture runs (a host's first connection also
+    creates the encoder: 148–191 ms against 113–117 ms). That's cheap enough
+    that raising `minimumFrameInterval` while idle wasn't needed. Each
+    stream's first frame is complete and counts as all changed, so lossless
+    tiles are re-sent in full. A stream that fails to start (display
+    asleep) is left to the watchdog's restart. The idle host process
+    measured 0.4–2% CPU (network and cursor timers), against 1.4–2% before,
+    and 5.5–6.5% once a viewer had come and gone: the video loop polled
+    every 200 µs for a frame nobody was waiting for. With no viewer it now
+    sleeps until a frame comes or a viewer connects (`FrameSlot::set_watched`
+    wakes it).
 - **Encode** (`vt.rs`): VideoToolbox driven directly, hardware encoder
   required. HEVC Main (H.264 High with `--codec h264`), real time, no frame
   reordering, `MaxFrameDelayCount` 0, infinite GOP with keyframes on
@@ -796,11 +870,20 @@ its own when AirDrop is used).
   - A thread does the handshake, binds the seat's pointer, absolute
     pointer, keyboard, button and scroll capabilities, and tracks devices
     as they're resumed and paused.
-  - The input sink wraps each event in start-emulating / frame.
+  - Every event type goes through EIS: keys and buttons (evdev codes),
+    relative motion, absolute motion, smooth scroll (pixels) and wheel
+    notches (`scroll_discrete`, 120 per notch). Each event starts emulating
+    on its device if needed and ends with its own frame, timestamped with
+    CLOCK_MONOTONIC.
   - Absolute motion goes to physical displays in global logical coordinates
-    (stream position + size); points outside the device's regions fall
-    back.
+    (the EIS region origin for that output, else the stream position, plus
+    size).
   - The virtual display's pointer stays on KWin fake input.
+  - An event falls back to the D-Bus call below only if EIS can't take it:
+    the connection closed, no resumed device has the capability, or an
+    absolute point lies outside every region. Once `ConnectToEIS` succeeds
+    the portal routes input only through EIS, so those fallbacks can fail
+    (logged as "input injection failed").
   - On KWin 6.8, KWin provides an absolute device with one region per
     monitor, plus a relative pointer and a keyboard. Pointer motion was
     verified end to end.
