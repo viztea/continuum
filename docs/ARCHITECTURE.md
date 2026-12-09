@@ -1031,6 +1031,17 @@ relatively. The host must log exactly the matching HID usages, buttons,
 scrolls and relative moves, and nothing for the local shortcuts. It
 passes.
 
+`apps/linux/tests/hosting_e2e.sh` does the same for hosting, with
+stand-in notification and tray servers on that session bus
+(`fake_notifyd.py`, which clicks "Accept new viewers", and
+`fake_sniwatcher.py`), a stub `systemctl` (so a host service you run
+isn't seen) and the app hosting the test pattern through
+`CONTINUUM_HOST_BIN`. The `probe` example connects unpaired and is
+turned away; the notification's button pairs its second try. It checks
+both notifications, the pairing, Accept new viewers turning itself off,
+the tray menu, and a single tray registration through quitting. It
+passes.
+
 ### Hosting
 
 `host_service.rs` mirrors the Mac app's `HostService`:
