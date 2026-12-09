@@ -310,6 +310,12 @@ pub fn open_home(cx: &mut App) {
   cx.spawn(async move |cx| {
     if let Ok((handle, _)) = task.await {
       cx.update(|cx| cx.global_mut::<Core>().home = Some(handle));
+      // A viewer is likely: make the Vulkan objects now (~0.35 s) rather
+      // than when a host is clicked. GPUI made its one instance for this
+      // window, so this can't race it (see `stream::gpu`).
+      let _ = std::thread::Builder::new()
+        .name("vulkan-setup".into())
+        .spawn(stream::init_vulkan);
     }
   })
   .detach();
@@ -469,9 +475,8 @@ pub fn connect(address: &str, name: Option<&str>, cx: &mut App) {
   };
   let discovered = c.discovered.clone();
   update_tray(cx);
-  // The process's Vulkan objects, once: here on the UI thread, where GPUI
-  // makes its own, so no two instances are ever created at once (see
-  // `stream::gpu`).
+  // The process's Vulkan objects, if the home window hasn't made them yet
+  // (or is making them: this waits): see `stream::gpu`.
   let t = std::time::Instant::now();
   stream::init_vulkan();
   if t.elapsed().as_millis() > 5 {

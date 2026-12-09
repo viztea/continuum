@@ -61,7 +61,7 @@ pub enum Event {
 pub type Events = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// Make the process's Vulkan objects (FFmpeg's shared device among them),
-/// on the UI thread: see `gpu`.
+/// once: see `gpu`.
 pub fn init_vulkan() {
   gpu::init_early();
 }

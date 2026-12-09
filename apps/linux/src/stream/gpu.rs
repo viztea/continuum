@@ -27,8 +27,11 @@ pub static INIT: Mutex<()> = Mutex::new(());
 /// our own for when it can't be used. Streams only create surfaces and
 /// devices on these, never instances: the loader also crashed creating an
 /// instance on a stream's render thread while GPUI's wgpu created its own
-/// on the UI thread, which our lock can't cover. They're made on the UI
-/// thread, at the first connection.
+/// on the UI thread, which our lock can't cover. GPUI makes one instance,
+/// with its first window (and again only after losing its device), so
+/// these are made once that window is open (in the background, as the home
+/// window opens), or before GPUI opens any (a connection at startup, on the
+/// UI thread).
 struct Early {
   entry: ash::Entry,
   instance: ash::Instance,
@@ -37,8 +40,8 @@ struct Early {
 
 static EARLY: OnceLock<Result<Early, String>> = OnceLock::new();
 
-/// Make the process's Vulkan objects, on the thread that makes the UI's
-/// (GPUI's wgpu), so the two never create instances at the same time.
+/// Make the process's Vulkan objects, at a time GPUI isn't making its
+/// instance (see [`Early`]); waits if another thread is making them.
 pub fn init_early() {
   let _ = early();
 }
