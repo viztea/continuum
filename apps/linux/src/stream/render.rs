@@ -84,6 +84,11 @@ pub struct Shared {
   /// (capture → on screen, decoded → on screen) of recent frames, from the
   /// compositor's presentation feedback; drained by the stats.
   pub shown: Mutex<Vec<(u64, u64)>>,
+  /// The display's last refresh that showed a frame (local clock) and its
+  /// period, from presentation feedback: for frame timing.
+  pub vsync: Mutex<Option<(u64, u32)>>,
+  /// Capture → decoded of recent frames (µs), for frame timing.
+  pub ready: Mutex<Vec<u64>>,
   pub failed: AtomicBool,
   /// The renderer's device, for the decoder: `None` until the renderer has
   /// started, then `Some(None)` if it isn't shared.

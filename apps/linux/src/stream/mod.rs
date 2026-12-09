@@ -297,6 +297,13 @@ impl Handler for Net {
         self.stats.decoded(us);
         let _ = self.win.send(WinCmd::DecodeTime(us));
         let capture = f.capture_local_us.unwrap_or(0);
+        if capture > 0 && now > capture {
+          let mut r = self.shared.ready.lock().unwrap();
+          r.push(now - capture);
+          if r.len() > 240 {
+            r.drain(..120);
+          }
+        }
         self.shared.update(|p| {
           if p.picture.replace((picture, capture, now)).is_some() {
             p.skipped += 1;

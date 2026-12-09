@@ -1052,6 +1052,15 @@ tearing control for the surface as well is a protocol error ("Surface
 already has a wp_surface_tearing_control_v1"), which closed the window's
 connection. Motion can tear; turning the setting off goes back to MAILBOX.
 
+### Frame timing
+
+"Align frames to this display" (Settings → Display, experimental, as on
+the Mac): four times a second the window reports the display's refresh
+period and next refresh (from the last presentation feedback's time and
+refresh) and the 90th percentile of capture → decoded, with
+`Client::display_timing`. Verified that the reports go out (6945 µs
+periods on the 144 Hz display).
+
 ### Measured
 
 Loopback on the development PC (RTX 3060 presenting, Radeon 610M iGPU for
@@ -1083,8 +1092,6 @@ included. The copy paths' numbers varied between runs (NVDEC H.264 was
   for GPUs whose Vulkan driver has no video decode.
 - **Direct scanout:** in full screen, put the decoded frame on a
   `linux-dmabuf` subsurface so KWin can scan it out without compositing.
-- **Frame timing:** `wp_presentation` feedback for presented times, and
-  the "Align frames to this display" setting.
 - AV1 streams.
 
 ## Trust model

@@ -17,6 +17,8 @@ pub struct Settings {
   pub fullscreen_tearing: bool,
   pub lossless_tiles: bool,
   pub start_fullscreen: bool,
+  /// Experimental: the host times frames to this display's refresh.
+  pub frame_timing: bool,
   // Input
   /// Keyboard shortcuts inhibit: Meta, Alt+Tab etc. go to the host.
   pub capture_system_shortcuts: bool,
@@ -64,6 +66,7 @@ impl Default for Settings {
       fullscreen_tearing: true,
       lossless_tiles: true,
       start_fullscreen: false,
+      frame_timing: false,
       capture_system_shortcuts: false,
       reverse_scroll: false,
       scroll_speed: 1.0,

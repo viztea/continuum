@@ -282,7 +282,7 @@ target/release/continuum --install-desktop-file
   `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
   `CONTINUUM_LOG_STATS=1` logs stats every second.
 
-Not yet: aligning frames to the display's refresh, AV1.
+Not yet: AV1.
 
 ## Using the viewer
 

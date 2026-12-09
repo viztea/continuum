@@ -510,12 +510,43 @@ impl State {
       // State the HUD shows may have changed elsewhere (tray, settings).
       self.update_hud(false);
     }
+    self.update_tearing();
+    self.report_frame_timing();
     if self.show_stats || self.stats.log {
       self.stats.tick(self.client.as_deref(), &self.shared);
       if self.show_stats {
         self.show_overlay();
       }
     }
+  }
+
+  /// "Align frames to this display" (experimental): a few times a second,
+  /// tell the host this display's refresh period, its next refresh, and
+  /// how long frames take from capture to ready (90th percentile), as the
+  /// Mac app does. The refreshes come from presentation feedback.
+  fn report_frame_timing(&self) {
+    let Some(c) = &self.client else { return };
+    if !settings::get().frame_timing {
+      return;
+    }
+    let Some((last, period)) = *self.shared.vsync.lock().unwrap() else {
+      log::debug!("frame timing: no refresh from presentation feedback yet");
+      return;
+    };
+    if !(2_000..100_000).contains(&period) {
+      return;
+    }
+    let mut ready = self.shared.ready.lock().unwrap().clone();
+    if ready.len() < 10 {
+      return;
+    }
+    ready.sort_unstable();
+    let p90 = ready[ready.len() * 9 / 10];
+    let now = continuum_core::now_us();
+    let periods = now.saturating_sub(last) / period as u64 + 1;
+    let next = last + periods * period as u64;
+    log::debug!("frame timing: period {period} µs, next {next}, ready {p90} µs");
+    c.display_timing(period, next, p90.min(u32::MAX as u64) as u32);
   }
 
   fn refresh_hz(&self) -> u16 {
@@ -1455,7 +1486,9 @@ impl Dispatch<WpPresentationFeedback, (u64, u64)> for State {
     state: &mut Self, _: &WpPresentationFeedback, event: wp_presentation_feedback::Event,
     &(capture, decoded): &(u64, u64), _: &Connection, _: &QueueHandle<Self>
   ) {
-    let wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, .. } = event
+    let wp_presentation_feedback::Event::Presented {
+      tv_sec_hi, tv_sec_lo, tv_nsec, refresh, ..
+    } = event
     else {
       log::trace!("presentation feedback: {event:?}");
       return;
@@ -1473,6 +1506,9 @@ impl Dispatch<WpPresentationFeedback, (u64, u64)> for State {
       return;
     }
     let shown = shown as u64;
+    if refresh > 0 {
+      *state.shared.vsync.lock().unwrap() = Some((shown, refresh / 1000));
+    }
     let mut v = state.shared.shown.lock().unwrap();
     v.push((
       if capture > 0 {

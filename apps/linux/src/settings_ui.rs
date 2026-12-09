@@ -116,6 +116,14 @@ fn group_rows(group: &str, s: &Settings, host: &Status) -> Vec<Row> {
         s.lossless_tiles,
         "lossless quality text sharp"
       ),
+      toggle(
+        "frame_timing",
+        "Align frames to this display",
+        "Experimental. The host runs at twice this display's refresh and sends each refresh the \
+         newest frame that still makes it. Uses more GPU on the host.",
+        s.frame_timing,
+        "latency timing vsync experimental"
+      ),
     ],
     "Input" => vec![
       toggle(
@@ -501,6 +509,7 @@ pub fn toggled(key: &str, on: bool) {
       "smooth_present" => &mut s.smooth_present,
       "fullscreen_tearing" => &mut s.fullscreen_tearing,
       "start_fullscreen" => &mut s.start_fullscreen,
+      "frame_timing" => &mut s.frame_timing,
       "lossless_tiles" => &mut s.lossless_tiles,
       "capture_system_shortcuts" => &mut s.capture_system_shortcuts,
       "reverse_scroll" => &mut s.reverse_scroll,
