@@ -100,10 +100,12 @@ fn toggle(
   .keywords(keywords.iter().map(|k| SharedString::from(k.to_string())))
 }
 
+/// A value row's button: its label, and what it does (given the value).
+type RowButton<'a> = (&'a str, fn(&str, &mut App));
+
 /// A row with a title, a value on the right and an optional button.
 fn value_row(
-  id: &str, title: &str, value: String, warn: bool, button: Option<(&str, fn(&str, &mut App))>,
-  keywords: &[&str]
+  id: &str, title: &str, value: String, warn: bool, button: Option<RowButton>, keywords: &[&str]
 ) -> SettingItem {
   let (id, title) = (id.to_string(), title.to_string());
   let button = button.map(|(label, f)| (label.to_string(), f));

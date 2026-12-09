@@ -111,7 +111,7 @@ fn callback(client: Arc<Client>) -> impl FnMut(&mut [f32], &cpal::OutputCallback
     left.resize(frames, 0.0);
     right.resize(frames, 0.0);
     client.read_audio(&mut left, &mut right);
-    for (i, px) in out.chunks_exact_mut(2).enumerate() {
+    for (i, px) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
       px[0] = left[i];
       px[1] = right[i];
     }

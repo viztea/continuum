@@ -140,7 +140,7 @@ fn merge(hosts: impl Iterator<Item = Host>, subnets: &[(u32, u32)]) -> Vec<Host>
   for h in &mut out {
     h.addresses.sort_by_key(|a| (rank(*a, subnets), *a));
   }
-  out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+  out.sort_by_key(|h| h.name.to_lowercase());
   out
 }
 
