@@ -94,6 +94,14 @@ fn group_rows(group: &str, s: &Settings, host: &Status) -> Vec<Row> {
         "tearing vsync fifo mailbox latency"
       ),
       toggle(
+        "fullscreen_tearing",
+        "Lowest latency in full screen",
+        "In full screen, frames are shown the moment they're decoded, without waiting for the \
+         display's refresh. Motion can tear. Off: full screen waits for the refresh like a window.",
+        s.fullscreen_tearing,
+        "tearing latency immediate vsync fullscreen"
+      ),
+      toggle(
         "start_fullscreen",
         "Open streams in full screen",
         "Ctrl+Alt+Shift+F switches either way while streaming.",
@@ -491,6 +499,7 @@ pub fn toggled(key: &str, on: bool) {
   settings::update(|s| {
     let field = match key {
       "smooth_present" => &mut s.smooth_present,
+      "fullscreen_tearing" => &mut s.fullscreen_tearing,
       "start_fullscreen" => &mut s.start_fullscreen,
       "lossless_tiles" => &mut s.lossless_tiles,
       "capture_system_shortcuts" => &mut s.capture_system_shortcuts,

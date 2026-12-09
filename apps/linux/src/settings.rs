@@ -13,6 +13,8 @@ pub struct Settings {
   // Display
   /// Present in step with the display (FIFO): no tearing, more latency.
   pub smooth_present: bool,
+  /// Full screen: present immediately, tearing allowed (wp_tearing_control).
+  pub fullscreen_tearing: bool,
   pub lossless_tiles: bool,
   pub start_fullscreen: bool,
   // Input
@@ -59,6 +61,7 @@ impl Default for Settings {
   fn default() -> Self {
     Self {
       smooth_present: false,
+      fullscreen_tearing: true,
       lossless_tiles: true,
       start_fullscreen: false,
       capture_system_shortcuts: false,

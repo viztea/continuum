@@ -272,13 +272,17 @@ target/release/continuum --install-desktop-file
   **Accept new viewers**, then connect.
 - If you installed the host as a systemd service (`--install-service`), it
   stays the host: the app shows its viewers and doesn't start another one.
+- In full screen, frames are shown the moment they're decoded (tearing
+  allowed): about 2 ms from decode to the display on the development PC,
+  6 ms from capture on the host. Settings → Display → Lowest latency in
+  full screen turns it off.
 - Decoding is zero-copy where the GPU's Vulkan driver decodes video
   (NVIDIA, and AMD/Intel with Mesa): frames stay on the GPU from decode to
   screen. Otherwise NVDEC or VAAPI with a copy, or software.
   `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
   `CONTINUUM_LOG_STATS=1` logs stats every second.
 
-Not yet: frame timing, AV1.
+Not yet: aligning frames to the display's refresh, AV1.
 
 ## Using the viewer
 

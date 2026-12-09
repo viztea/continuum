@@ -425,6 +425,30 @@ impl Stats {
         lat[lat.len() * 95 / 100] as f64 / 1000.0
       )
     };
+    // On screen, from the compositor's presentation feedback.
+    let shown = {
+      let mut v = std::mem::take(&mut *shared.shown.lock().unwrap());
+      (!v.is_empty()).then(|| {
+        let ms = |us: u64| us as f64 / 1000.0;
+        let capture: Vec<u64> = v.iter().map(|x| x.0).filter(|&c| c > 0).collect();
+        v.sort_unstable_by_key(|x| x.1);
+        let decoded = v.iter().map(|x| x.1).sum::<u64>() / v.len() as u64;
+        let p95 = v[v.len() * 95 / 100].1;
+        let capture = if capture.is_empty() {
+          String::new()
+        } else {
+          format!(
+            "capture→shown {:.1} ms   ",
+            ms(capture.iter().sum::<u64>() / capture.len() as u64)
+          )
+        };
+        format!(
+          "{capture}decoded→shown {:.1} ms (p95 {:.1})",
+          ms(decoded),
+          ms(p95)
+        )
+      })
+    };
     let lost = s.frames_lost.wrapping_sub(inner.last_lost) as f64 / secs;
     inner.last_lost = s.frames_lost;
     let skipped = std::mem::take(&mut shared.pending.lock().unwrap().skipped);
@@ -458,6 +482,9 @@ impl Stats {
         s.frames_skipped
       ),
     ];
+    if let Some(shown) = shown {
+      lines.insert(3, shown);
+    }
     if let Some(a) = c.audio_stats() {
       lines.push(format!(
         "audio {:.0} ms (target {:.0})   concealed {}   recovered {}   underruns {}",

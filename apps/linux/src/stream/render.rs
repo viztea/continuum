@@ -68,6 +68,8 @@ pub struct Pending {
   pub size: Option<(u32, u32)>,
   pub redraw: bool,
   pub smooth: Option<bool>,
+  /// Present immediately (tearing allowed): full screen.
+  pub tearing: Option<bool>,
   /// Overlay layers to show (an image at a position in pixels) or hide.
   pub layers: Vec<(usize, Option<LayerImage>)>,
   pub stop: bool
@@ -79,6 +81,9 @@ pub struct Shared {
   pub wake: Condvar,
   /// Capture → presented (µs) of recent frames; drained by the stats.
   pub latencies: Mutex<Vec<u64>>,
+  /// (capture → on screen, decoded → on screen) of recent frames, from the
+  /// compositor's presentation feedback; drained by the stats.
+  pub shown: Mutex<Vec<(u64, u64)>>,
   pub failed: AtomicBool,
   /// The renderer's device, for the decoder: `None` until the renderer has
   /// started, then `Some(None)` if it isn't shared.
@@ -110,7 +115,14 @@ impl Shared {
 }
 
 /// Run the render loop until `stop`. `size`: the surface's first size.
-pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smooth: bool) {
+/// Called just before a new picture is presented, with its capture and
+/// decode times: the window asks the compositor when it reaches the screen.
+pub type OnPresent = Box<dyn Fn(u64, u64) + Send>;
+
+pub fn run(
+  shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smooth: bool,
+  on_present: Option<OnPresent>
+) {
   let mut r = match Renderer::new(handles, size, smooth) {
     Ok(r) => r,
     Err(e) => {
@@ -121,8 +133,9 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
     }
   };
   shared.publish_device(r.gpu.hw.clone());
+  r.on_present = on_present;
   loop {
-    let (picture, tiles, reset, resize, smooth, layers) = {
+    let (picture, tiles, reset, resize, smooth, tearing, layers) = {
       let mut p = shared.pending.lock().unwrap();
       while !(p.stop ||
         p.picture.is_some() ||
@@ -130,6 +143,7 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
         p.size.is_some() ||
         p.redraw ||
         p.smooth.is_some() ||
+        p.tearing.is_some() ||
         !p.layers.is_empty() ||
         p.stream_size.is_some())
       {
@@ -149,11 +163,18 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
         p.stream_size.take(),
         p.size.take(),
         p.smooth.take(),
+        p.tearing.take(),
         std::mem::take(&mut p.layers)
       )
     };
     for (i, image) in layers {
       r.set_layer(i, image);
+    }
+    if let Some(t) = tearing &&
+      t != r.tearing
+    {
+      r.tearing = t;
+      r.dirty = true;
     }
     if let Some(s) = smooth &&
       s != r.smooth
@@ -168,6 +189,7 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
       r.dirty = true;
     }
     let capture = picture.as_ref().map(|p| p.1).unwrap_or(0);
+    r.next_present = picture.as_ref().map(|p| (p.1, p.2));
     match r.draw(picture.map(|p| p.0), tiles, reset) {
       Ok(true) if capture > 0 => {
         let now = now_us();
@@ -254,9 +276,15 @@ struct Renderer {
   params: [f32; 12],
   size: (u32, u32),
   smooth: bool,
+  /// IMMEDIATE first (full screen, tearing allowed).
+  tearing: bool,
   dirty: bool,
   overlay: overlay::Pipeline,
   layers: Vec<Layer>,
+  /// Presentation feedback request (see [`OnPresent`]), and the (capture,
+  /// decoded) times of the picture about to be presented.
+  on_present: Option<OnPresent>,
+  next_present: Option<(u64, u64)>,
   /// `CONTINUUM_DEBUG_CAPTURE=<file.ppm>`: save the presented image once
   /// this many pictures have been shown.
   capture: Option<(std::path::PathBuf, u32)>
@@ -485,9 +513,12 @@ impl Renderer {
         params: [0.0; 12],
         size,
         smooth,
+        tearing: false,
         dirty: true,
         overlay: overlay::Pipeline::new(&device_for_overlay, render_pass)?,
         layers: (0..overlay::LAYERS).map(|_| Layer::default()).collect(),
+        on_present: None,
+        next_present: None,
         capture: std::env::var_os("CONTINUUM_DEBUG_CAPTURE").map(|p| {
           let after = std::env::var("CONTINUUM_DEBUG_CAPTURE_AFTER")
             .ok()
@@ -749,6 +780,12 @@ impl Renderer {
     };
     let want: &[vk::PresentModeKHR] = if self.smooth {
       &[vk::PresentModeKHR::FIFO]
+    } else if self.tearing {
+      &[
+        vk::PresentModeKHR::IMMEDIATE,
+        vk::PresentModeKHR::MAILBOX,
+        vk::PresentModeKHR::FIFO
+      ]
     } else {
       &[
         vk::PresentModeKHR::MAILBOX,
@@ -1340,6 +1377,13 @@ impl Renderer {
         }
       }
       drop(frame_lock);
+      // Ask the compositor when this picture reaches the screen; the
+      // request goes out with the swapchain's commit.
+      if new_picture &&
+        let (Some(hook), Some((capture, decoded))) = (&self.on_present, self.next_present.take())
+      {
+        hook(capture, decoded);
+      }
       match self.swapchain_fn.queue_present(
         self.gpu.queue,
         &vk::PresentInfoKHR::default()

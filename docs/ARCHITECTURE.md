@@ -1022,6 +1022,36 @@ passes.
   --install-desktop-file` for KWin's permission, then restarts the host
   once idle.
 
+### On-screen timing
+
+The stats' "shown" figures are when frames reached the screen:
+`wp_presentation` feedback, requested by the render thread just before
+each new picture's present (Wayland proxies work from any thread; the
+request goes out ahead of the driver's commit) and answered on the window
+thread with the scanout time (CLOCK_MONOTONIC, the clock `now_us` counts
+from). `vkWaitForPresentKHR` would have needed extra device features on
+FFmpeg's device and, because it and `vkQueuePresentKHR` both need the
+swapchain externally synchronized, a lock that blocks presents while
+waiting.
+
+On the development PC (loopback, test pattern 1080p144 H.264, zero-copy
+decode), from decode to the start of scanout:
+
+| Where | Present mode | decoded→shown (p95) | capture→shown |
+|---|---|---|---|
+| Window, 4K 60 Hz HDR display | MAILBOX | 14.0 ms (16.2) | 17.8 ms |
+| Window, 4K 60 Hz HDR display | FIFO (Smooth presentation) | 36.2 ms | 40.1 ms |
+| Full screen, 1440p 144 Hz | MAILBOX | 11.2 ms (11.9) | 15.1 ms |
+| Full screen, 1440p 144 Hz | IMMEDIATE (tearing) | 2.3 ms (2.6) | 6.3 ms |
+
+So full screen presents IMMEDIATE by default ("Lowest latency in full
+screen", Settings → Display): KWin flips each frame as it arrives instead
+of compositing it at the next refresh. The Vulkan driver itself gives
+IMMEDIATE presents the `wp_tearing_control` async hint; creating our own
+tearing control for the surface as well is a protocol error ("Surface
+already has a wp_surface_tearing_control_v1"), which closed the window's
+connection. Motion can tear; turning the setting off goes back to MAILBOX.
+
 ### Measured
 
 Loopback on the development PC (RTX 3060 presenting, Radeon 610M iGPU for

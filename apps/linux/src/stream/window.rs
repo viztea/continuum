@@ -43,6 +43,10 @@ use smithay_client_toolkit::reexports::protocols::wp::keyboard_shortcuts_inhibit
   zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
   zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1
 };
+use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::{
+  wp_presentation::{self, WpPresentation},
+  wp_presentation_feedback::{self, WpPresentationFeedback}
+};
 use smithay_client_toolkit::reexports::protocols::wp::pointer_constraints::zv1::client::{
   zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1
 };
@@ -175,6 +179,9 @@ fn run(
     constraints: PointerConstraintsState::bind(&globals, &qh),
     cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
     inhibit_manager: bind::<ZwpKeyboardShortcutsInhibitManagerV1>(&globals, &qh),
+    presentation: bind::<WpPresentation>(&globals, &qh),
+    tearing: false,
+    presentation_clock: libc::CLOCK_MONOTONIC as u32,
     _xdg: xdg,
     window,
     surface,
@@ -221,6 +228,7 @@ fn run(
     // CONTINUUM_DEBUG_HUD: stats on from the start (debugging aid).
     show_stats: std::env::var_os("CONTINUUM_DEBUG_HUD").is_some(),
     reported_view: (false, false, false),
+    client_since: None,
     reported_size: None,
     size_changed_at: None,
     exit: None
@@ -249,13 +257,18 @@ fn run(
 
   let signal = state.exit.clone().unwrap();
   let mut closing = false;
+  let mut result = Ok(());
   while !closing {
-    event_loop.dispatch(Duration::from_millis(100), &mut state)?;
+    if let Err(e) = event_loop.dispatch(Duration::from_millis(100), &mut state) {
+      result = Err(e.into());
+      break;
+    }
     closing = state.exit.is_none();
   }
   drop(signal);
+  // Always: the render thread must stop before the connection goes.
   state.shutdown();
-  Ok(())
+  result
 }
 
 fn bind<I>(globals: &GlobalList, qh: &QueueHandle<State>) -> Option<I>
@@ -284,6 +297,13 @@ struct State {
   constraints: PointerConstraintsState,
   cursor_shapes: Option<CursorShapeManager>,
   inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+  presentation: Option<WpPresentation>,
+  /// Presenting IMMEDIATE (full screen): the Vulkan driver then asks the
+  /// compositor for tearing flips itself (wp_tearing_control: creating our
+  /// own for the surface is a protocol error, the driver has one).
+  tearing: bool,
+  /// The clock presentation times are in (CLOCK_MONOTONIC if 1).
+  presentation_clock: u32,
   _xdg: XdgShell,
   window: Window,
   surface: wl_surface::WlSurface,
@@ -336,6 +356,7 @@ struct State {
   remote_cursor: Option<RemoteCursor>,
   remote_visible: bool,
   show_stats: bool,
+  client_since: Option<Instant>,
   /// (full screen, stats, pointer locked) as last reported to the app.
   reported_view: (bool, bool, bool),
   /// Last size sent with `viewer_size`, and when the window last changed.
@@ -374,9 +395,19 @@ impl State {
       };
       let shared = self.shared.clone();
       let smooth = settings::get().smooth_present;
+      // Presentation feedback, requested by the render thread right before
+      // each new picture's present (proxies may be used from any thread;
+      // the events come back here).
+      log::debug!("presentation feedback: {}", self.presentation.is_some());
+      let on_present: Option<render::OnPresent> = self.presentation.clone().map(|p| {
+        let (surface, qh) = (self.surface.clone(), self.qh.clone());
+        Box::new(move |capture: u64, decoded: u64| {
+          p.feedback(&surface, &qh, (capture, decoded));
+        }) as render::OnPresent
+      });
       self.render = std::thread::Builder::new()
         .name("stream-render".into())
-        .spawn(move || render::run(shared, handles, size, smooth))
+        .spawn(move || render::run(shared, handles, size, smooth, on_present))
         .ok();
     } else {
       self.shared.update(|p| p.size = Some(size));
@@ -393,6 +424,7 @@ impl State {
     match cmd {
       WinCmd::Client(c) => {
         self.client = Some(c);
+        self.client_since = Some(Instant::now());
         // CONTINUUM_DEBUG_HUD: controls up from the start (with stats).
         if std::env::var_os("CONTINUUM_DEBUG_HUD").is_some() {
           self.show_hud(true);
@@ -451,8 +483,14 @@ impl State {
         "Presenting with Vulkan failed; see the log".into()
       )));
     }
+    // Wait (a little) for the output, so the refresh rate is the right one.
+    let placed = self.output.is_some() ||
+      self
+        .client_since
+        .is_some_and(|t| t.elapsed() > Duration::from_secs(2));
     if let Some(c) = &self.client &&
       self.configured &&
+      placed &&
       self
         .size_changed_at
         .is_some_and(|t| t.elapsed() > Duration::from_millis(300))
@@ -461,6 +499,7 @@ impl State {
       let hz = self.refresh_hz();
       if self.reported_size != Some((w, h, hz)) {
         c.viewer_size(w, h, self.scale() as f32, hz);
+        log::info!("viewer size {w}x{h} at {hz} Hz");
         self.reported_size = Some((w, h, hz));
       }
       self.size_changed_at = None;
@@ -616,6 +655,25 @@ impl State {
     } else if let Some(dev) = &self.shape_device {
       dev.set_shape(serial, Shape::Default);
     }
+  }
+
+  /// Full screen with "Lowest latency in full screen" on: IMMEDIATE
+  /// presents (the driver gives them the async tearing hint), so KWin can
+  /// flip each frame at once. Otherwise vsync. `CONTINUUM_TEARING=0|1`
+  /// overrides.
+  fn update_tearing(&mut self) {
+    let allowed = match std::env::var("CONTINUUM_TEARING").as_deref() {
+      Ok("0") => false,
+      Ok("1") => true,
+      _ => settings::get().fullscreen_tearing
+    };
+    let on = self.fullscreen && allowed;
+    if on == self.tearing {
+      return;
+    }
+    self.tearing = on;
+    self.shared.update(|p| p.tearing = Some(on));
+    log::info!("tearing presentation {}", if on { "on" } else { "off" });
   }
 
   fn toggle_fullscreen(&mut self) {
@@ -1031,9 +1089,17 @@ impl CompositorHandler for State {
   fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
 
   fn surface_enter(
-    &mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface,
+    &mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface,
     output: &wl_output::WlOutput
   ) {
+    // The cursor surface enters outputs too.
+    if surface != &self.surface {
+      return;
+    }
+    log::debug!(
+      "window on {:?}",
+      self.outputs.info(output).and_then(|i| i.name)
+    );
     self.output = Some(output.clone());
     self.size_changed_at = Some(Instant::now());
   }
@@ -1074,6 +1140,7 @@ impl WindowHandler for State {
       h.map_or(self.logical.1, |v| v.get())
     );
     self.fullscreen = configure.state.contains(WindowState::FULLSCREEN);
+    self.update_tearing();
     self.report_view();
     if !self.configured || size != self.logical {
       self.logical = size;
@@ -1359,6 +1426,64 @@ impl Dispatch<WpFractionalScaleV1, ()> for State {
       if state.configured {
         state.apply_size();
       }
+    }
+  }
+}
+
+impl Dispatch<WpPresentation, ()> for State {
+  fn event(
+    state: &mut Self, _: &WpPresentation, event: wp_presentation::Event, _: &(), _: &Connection,
+    _: &QueueHandle<Self>
+  ) {
+    if let wp_presentation::Event::ClockId { clk_id } = event {
+      log::debug!("presentation clock {clk_id}");
+      state.presentation_clock = clk_id;
+    }
+  }
+}
+
+/// CLOCK_MONOTONIC now, in microseconds.
+fn monotonic_us() -> u64 {
+  let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+  // SAFETY: valid timespec out-pointer.
+  unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+  ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+
+impl Dispatch<WpPresentationFeedback, (u64, u64)> for State {
+  fn event(
+    state: &mut Self, _: &WpPresentationFeedback, event: wp_presentation_feedback::Event,
+    &(capture, decoded): &(u64, u64), _: &Connection, _: &QueueHandle<Self>
+  ) {
+    let wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, .. } = event
+    else {
+      log::trace!("presentation feedback: {event:?}");
+      return;
+    };
+    log::trace!("presented {tv_sec_lo}.{tv_nsec:09}");
+    if state.presentation_clock != libc::CLOCK_MONOTONIC as u32 {
+      return;
+    }
+    // CLOCK_MONOTONIC → the client's clock (both monotonic, different zero).
+    let shown_mono =
+      (((tv_sec_hi as u64) << 32) | tv_sec_lo as u64) * 1_000_000 + tv_nsec as u64 / 1000;
+    let offset = monotonic_us() as i64 - continuum_core::now_us() as i64;
+    let shown = shown_mono as i64 - offset;
+    if shown <= 0 {
+      return;
+    }
+    let shown = shown as u64;
+    let mut v = state.shared.shown.lock().unwrap();
+    v.push((
+      if capture > 0 {
+        shown.saturating_sub(capture)
+      } else {
+        0
+      },
+      shown.saturating_sub(decoded)
+    ));
+    if v.len() > 1000 {
+      v.drain(..500);
     }
   }
 }
