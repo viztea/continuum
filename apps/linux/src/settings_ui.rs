@@ -26,7 +26,7 @@ pub const ABR: [&str; 3] = ["sensitive", "relaxed", "off"];
 const SHORTCUTS: [(&str, &str); 9] = [
   ("F", "Full screen"),
   ("1–9", "Switch display"),
-  ("S", "Stats in the window title"),
+  ("S", "Show stats"),
   ("L", "Pointer lock (relative mouse, for games)"),
   ("A", "Mute host audio"),
   ("C", "Clipboard sync on/off"),

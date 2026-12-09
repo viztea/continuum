@@ -6,7 +6,7 @@ fn main() {
 
   // Shaders → SPIR-V with glslc (shaderc).
   let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-  for name in ["video.vert", "video.frag"] {
+  for name in ["video.vert", "video.frag", "overlay.frag"] {
     let src = PathBuf::from("shaders").join(name);
     println!("cargo:rerun-if-changed={}", src.display());
     let status = Command::new("glslc")

@@ -258,7 +258,7 @@ target/release/continuum --install-desktop-file
   connect, or use **Connect…** for a name or address. `continuum
   192.168.1.20:9870` connects straight away.
 - Each stream opens in its own window. Shortcuts are Ctrl+Alt+Shift + the
-  Mac's keys (F full screen, 1–9 display, S stats in the title, L pointer
+  Mac's keys (F full screen, 1–9 display, S stats overlay, L pointer
   lock, A mute, C clipboard sync, 0 reset zoom, D disconnect, Q quit).
 - While streaming, the tray item has a Stream menu: the host's displays,
   full screen, stats, pointer lock, mute, clipboard sync, reset zoom and
@@ -438,7 +438,8 @@ Environment variables for testing:
 | `CONTINUUM_TEST_DROP=every_ms:for_ms` | Viewer: drop all video for `for_ms` once per `every_ms` |
 | `CONTINUUM_TRACE_PRESENT=1` | Viewer: log the present timeline every 30th frame |
 | `CONTINUUM_FULLSCREEN=1` | Viewer: start in full screen |
-| `CONTINUUM_DEBUG_CAPTURE=<file.ppm>` | Linux app: save the stream window's presented image after 240 pictures |
+| `CONTINUUM_DEBUG_CAPTURE=<file.ppm>` | Linux app: save the stream window's presented image after 240 pictures (`CONTINUUM_DEBUG_CAPTURE_AFTER=N` changes the count) |
+| `CONTINUUM_DEBUG_HUD=1` | Linux app: stats overlay on from the start |
 | `CONTINUUM_DEBUG_SNAPSHOT=<dir>` | Linux app: save the open windows as PNGs after 1.5 s |
 | `CONTINUUM_DEBUG_DUMP=<file>` | Linux app: append every access unit fed to the decoder (Annex-B) |
 | `CONTINUUM_DEBUG_DOWNLOAD=1` | Linux app: copy Vulkan-decoded frames instead of sampling them |

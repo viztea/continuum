@@ -210,7 +210,8 @@ fn run(
     pointer_inside: false,
     remote_cursor: None,
     remote_visible: true,
-    show_stats: false,
+    // CONTINUUM_DEBUG_HUD: stats on from the start (debugging aid).
+    show_stats: std::env::var_os("CONTINUUM_DEBUG_HUD").is_some(),
     reported_view: (false, false, false),
     reported_size: None,
     size_changed_at: None,
@@ -438,7 +439,7 @@ impl State {
     if self.show_stats || self.stats.log {
       self.stats.tick(self.client.as_deref(), &self.shared);
       if self.show_stats {
-        self.update_title();
+        self.show_overlay();
       }
     }
   }
@@ -462,14 +463,7 @@ impl State {
       .filter(|_| self.displays.len() > 1)
       .map(|d| format!(" · {}", d.name))
       .unwrap_or_default();
-    let stats = if self.show_stats {
-      format!(" — {}", self.stats.line())
-    } else {
-      String::new()
-    };
-    self
-      .window
-      .set_title(format!("{}{display}{stats}", self.title));
+    self.window.set_title(format!("{}{display}", self.title));
   }
 
   fn shutdown(&mut self) {
@@ -593,8 +587,24 @@ impl State {
 
   fn toggle_stats(&mut self) {
     self.show_stats = !self.show_stats;
-    self.update_title();
+    if self.show_stats {
+      self.show_overlay();
+    } else {
+      self.shared.update(|p| p.overlay = Some(None));
+    }
     self.report_view();
+  }
+
+  /// The stats overlay, at this window's scale.
+  fn show_overlay(&self) {
+    let mut text = self.stats.text();
+    if text.is_empty() {
+      text = "Measuring…".into();
+    }
+    let scale = self.scale() as f32;
+    self
+      .shared
+      .update(|p| p.overlay = Some(Some((text, scale))));
   }
 
   /// Tell the app (for the tray's Stream menu) when full screen, stats or

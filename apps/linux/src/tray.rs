@@ -131,9 +131,7 @@ impl AppTray {
     m.push(check("Full Screen", s.fullscreen, |t| {
       t.act(Action::ToggleFullscreen)
     }));
-    m.push(check("Stats in the Title", s.stats, |t| {
-      t.act(Action::ToggleStats)
-    }));
+    m.push(check("Show Stats", s.stats, |t| t.act(Action::ToggleStats)));
     m.push(check("Pointer Lock", s.pointer_locked, |t| {
       t.act(Action::TogglePointerLock)
     }));

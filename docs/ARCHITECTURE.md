@@ -927,6 +927,10 @@ stays MPL-2.0.
 - Fractional scaling: the swapchain is sized in real pixels and mapped onto
   the logical window size with a viewport (`wp_viewporter`), from
   `wp_fractional_scale_v1`. Without them, the integer buffer scale.
+- Stats (Ctrl+Alt+Shift+S, the tray): a panel of text over the video's
+  top-left, like the Mac's overlay. The font is whatever `fc-match
+  monospace` names, rasterized with fontdue into a premultiplied RGBA image
+  once a second, and drawn by a second pipeline with blending.
 - The host's cursor is our cursor surface (`wl_pointer.set_cursor` with an
   shm buffer, ARGB8888, which is exactly the premultiplied BGRA the host
   sends), scaled like the video with a viewport. With no shape from the
@@ -971,8 +975,8 @@ stays MPL-2.0.
 - Open at login writes an XDG autostart entry that runs
   `continuum --background` (tray only when hosting is on).
 - While streaming, the tray item (shown then too) has the Mac Stream
-  menu's controls: the host's displays (a radio group), full screen, stats
-  in the title, pointer lock, mute, clipboard sync, reset zoom, disconnect
+  menu's controls: the host's displays (a radio group), full screen, stats,
+  pointer lock, mute, clipboard sync, reset zoom, disconnect
   (Cancel while connecting). The window thread reports full screen, stats
   and pointer lock back for the checkmarks.
 - The tray item appears while hosting is on: status and viewers, a refused
@@ -1024,8 +1028,7 @@ included. The copy paths' numbers varied between runs (NVDEC H.264 was
   `linux-dmabuf` subsurface so KWin can scan it out without compositing.
 - **Frame timing:** `wp_presentation` feedback for presented times, and
   the "Align frames to this display" setting.
-- An in-window HUD and stats overlay (text rendered into the overlay
-  texture) instead of the tray menu and the window title.
+- An in-window HUD with the Stream menu's controls (the tray has them now).
 - AV1 streams.
 
 ## Trust model

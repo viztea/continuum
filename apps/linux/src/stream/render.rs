@@ -20,6 +20,7 @@ use continuum_core::now_us;
 
 use super::decode::{Layout, Picture};
 use super::gpu::{Gpu, HwDevice, VkFrameRef};
+use super::overlay;
 
 const TILE: u32 = continuum_core::wire::tiles::SIZE;
 
@@ -58,6 +59,8 @@ pub struct Pending {
   pub size: Option<(u32, u32)>,
   pub redraw: bool,
   pub smooth: Option<bool>,
+  /// The stats overlay: text and scale, or `Some(None)` to hide it.
+  pub overlay: Option<Option<(String, f32)>>,
   pub stop: bool
 }
 
@@ -110,7 +113,7 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
   };
   shared.publish_device(r.gpu.hw.clone());
   loop {
-    let (picture, tiles, reset, resize, smooth) = {
+    let (picture, tiles, reset, resize, smooth, overlay) = {
       let mut p = shared.pending.lock().unwrap();
       while !(p.stop ||
         p.picture.is_some() ||
@@ -118,6 +121,7 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
         p.size.is_some() ||
         p.redraw ||
         p.smooth.is_some() ||
+        p.overlay.is_some() ||
         p.stream_size.is_some())
       {
         p = shared
@@ -135,9 +139,13 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
         std::mem::take(&mut p.tiles),
         p.stream_size.take(),
         p.size.take(),
-        p.smooth.take()
+        p.smooth.take(),
+        p.overlay.take()
       )
     };
+    if let Some(o) = overlay {
+      r.set_overlay(o);
+    }
     if let Some(s) = smooth &&
       s != r.smooth
     {
@@ -238,6 +246,13 @@ struct Renderer {
   size: (u32, u32),
   smooth: bool,
   dirty: bool,
+  overlay: overlay::Pipeline,
+  /// The overlay's font (loaded on first use; `Err` if it can't be).
+  overlay_text: Option<Result<overlay::Text, ()>>,
+  overlay_image: Option<Image>,
+  /// Pixels to upload before the next draw.
+  overlay_pending: Option<(u32, u32, Vec<u8>)>,
+  overlay_visible: bool,
   /// `CONTINUUM_DEBUG_CAPTURE=<file.ppm>`: save the presented image once
   /// this many pictures have been shown.
   capture: Option<(std::path::PathBuf, u32)>
@@ -246,7 +261,7 @@ struct Renderer {
 // SAFETY: used only on the render thread after creation.
 unsafe impl Send for Renderer {}
 
-fn spirv(bytes: &[u8]) -> Vec<u32> {
+pub fn spirv(bytes: &[u8]) -> Vec<u32> {
   bytes
     .chunks_exact(4)
     .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -424,6 +439,7 @@ impl Renderer {
       )?;
       let acquired = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
 
+      let device_for_overlay = device.clone();
       let mut r = Self {
         gpu,
         device,
@@ -466,7 +482,18 @@ impl Renderer {
         size,
         smooth,
         dirty: true,
-        capture: std::env::var_os("CONTINUUM_DEBUG_CAPTURE").map(|p| (p.into(), 240))
+        overlay: overlay::Pipeline::new(&device_for_overlay, render_pass)?,
+        overlay_text: None,
+        overlay_image: None,
+        overlay_pending: None,
+        overlay_visible: false,
+        capture: std::env::var_os("CONTINUUM_DEBUG_CAPTURE").map(|p| {
+          let after = std::env::var("CONTINUUM_DEBUG_CAPTURE_AFTER")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(240);
+          (p.into(), after)
+        })
       };
       r.blank = r.create_image(1, 1, vk::Format::R8G8B8A8_UNORM, 4)?;
       r.ensure_staging(1 << 20)?;
@@ -939,6 +966,9 @@ impl Renderer {
     if let Some(size) = reset {
       self.reset_tiles(size)?;
     }
+    if let Some((w, h, px)) = self.overlay_pending.take() {
+      self.upload_overlay(w, h, &px)?;
+    }
     if self.dirty || self.swapchain.is_none() {
       self.recreate_swapchain()?;
     }
@@ -1214,6 +1244,41 @@ impl Renderer {
           .cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
         self.device.cmd_draw(cmd, 3, 1, 0, 0);
       }
+      if self.overlay_visible &&
+        let Some(img) = &self.overlay_image
+      {
+        // Top-left, a little in from the edge, at its own pixel size.
+        let margin = 12.0 * (extent.width as f32 / 1280.0).clamp(1.0, 2.0);
+        self.device.cmd_set_viewport(
+          cmd,
+          0,
+          &[vk::Viewport {
+            x: margin,
+            y: margin,
+            width: img.width as f32,
+            height: img.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0
+          }]
+        );
+        self.device.cmd_set_scissor(
+          cmd,
+          0,
+          &[vk::Rect2D { offset: vk::Offset2D::default(), extent }]
+        );
+        self
+          .device
+          .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.overlay.pipeline);
+        self.device.cmd_bind_descriptor_sets(
+          cmd,
+          vk::PipelineBindPoint::GRAPHICS,
+          self.overlay.layout,
+          0,
+          &[self.overlay.set],
+          &[]
+        );
+        self.device.cmd_draw(cmd, 3, 1, 0, 0);
+      }
       self.device.cmd_end_render_pass(cmd);
       let readback = match &mut self.capture {
         Some((_, n)) if new_picture && self.shown.is_some() => {
@@ -1403,6 +1468,66 @@ impl Renderer {
     Ok(())
   }
 
+  /// Show (rasterize) or hide the stats overlay.
+  fn set_overlay(&mut self, o: Option<(String, f32)>) {
+    let Some((text, scale)) = o else {
+      self.overlay_visible = false;
+      return;
+    };
+    let font = self.overlay_text.get_or_insert_with(|| {
+      overlay::Text::load().map_err(|e| log::warn!("stats overlay font: {e:#}"))
+    });
+    if let Ok(font) = font {
+      self.overlay_pending = Some(font.render(&text, scale));
+      self.overlay_visible = true;
+    }
+  }
+
+  fn upload_overlay(&mut self, w: u32, h: u32, px: &[u8]) -> Result<()> {
+    if self
+      .overlay_image
+      .as_ref()
+      .is_none_or(|i| (i.width, i.height) != (w, h))
+    {
+      if let Some(old) = self.overlay_image.take() {
+        self.destroy_image(&old);
+      }
+      let img = self.create_image(w, h, vk::Format::R8G8B8A8_UNORM, 4)?;
+      self
+        .overlay
+        .bind_image(&self.device, self.sampler, img.view);
+      self.overlay_image = Some(img);
+    }
+    self.ensure_staging(px.len())?;
+    // SAFETY: staging holds at least px.len() bytes, and no GPU work uses
+    // it (one_shot waits for the fence first).
+    unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), self.staging_ptr, px.len()) };
+    let image = self.overlay_image.as_ref().unwrap().image;
+    self.one_shot(|r, cmd| unsafe {
+      r.transition(
+        cmd,
+        image,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL
+      );
+      r.device.cmd_copy_buffer_to_image(
+        cmd,
+        r.staging,
+        image,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        &[vk::BufferImageCopy::default()
+          .image_subresource(layers())
+          .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })]
+      );
+      r.transition(
+        cmd,
+        image,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+      );
+    })
+  }
+
   /// Can the planes of this frame in FFmpeg's images be viewed: one image
   /// per plane, or one multi-planar image whose planes can take their own
   /// formats.
@@ -1580,6 +1705,10 @@ impl Renderer {
       if let Some(t) = self.tiles.take() {
         self.destroy_image(&t);
       }
+      if let Some(o) = self.overlay_image.take() {
+        self.destroy_image(&o);
+      }
+      self.overlay.destroy(&self.device);
       self.destroy_image(&self.blank);
       self.device.destroy_buffer(self.staging, None);
       self.device.free_memory(self.staging_mem, None);

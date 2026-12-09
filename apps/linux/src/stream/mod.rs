@@ -10,6 +10,7 @@ mod audio;
 mod clipboard;
 mod decode;
 mod gpu;
+mod overlay;
 mod render;
 mod window;
 
@@ -304,7 +305,7 @@ impl Handler for Net {
   }
 }
 
-/// Stats for the window title (Ctrl+Alt+Shift+S) and `CONTINUUM_LOG_STATS`.
+/// Stats for the overlay (Ctrl+Alt+Shift+S) and `CONTINUUM_LOG_STATS`.
 pub struct Stats {
   pub log: bool,
   frames: AtomicU64,
@@ -316,7 +317,7 @@ pub struct Stats {
 #[derive(Default)]
 struct StatsInner {
   decoder: String,
-  line: String,
+  text: String,
   last_at: u64,
   last_lost: u32
 }
@@ -345,8 +346,9 @@ impl Stats {
     self.decode_errors.fetch_add(1, Ordering::Relaxed);
   }
 
-  pub fn line(&self) -> String {
-    self.inner.lock().unwrap().line.clone()
+  /// The overlay's text: a few lines.
+  pub fn text(&self) -> String {
+    self.inner.lock().unwrap().text.clone()
   }
 
   /// Recompute the line once a second.
@@ -394,17 +396,32 @@ impl Stats {
     } else {
       format!("decode {decode_ms:.1} ms ({})", inner.decoder)
     };
-    inner.line = format!(
-      "{:.0} fps · {:.1} Mbps{target} · rtt {:.1} ms · net {:.1} ms · {decode} · capture→present \
-       {present} · lost {lost:.0}/s · skipped {} · decode errors {errors} · replaced {skipped}",
-      s.fps,
-      s.mbps,
-      s.rtt_us as f64 / 1000.0,
-      s.network_latency_us as f64 / 1000.0,
-      s.frames_skipped
-    );
+    let mut lines = vec![
+      format!(
+        "{:.0} fps   {:.1} Mbps{target}   rtt {:.1} ms",
+        s.fps,
+        s.mbps,
+        s.rtt_us as f64 / 1000.0
+      ),
+      format!(
+        "net {:.1} ms   {decode}",
+        s.network_latency_us as f64 / 1000.0
+      ),
+      format!("capture→present {present}"),
+      format!(
+        "lost {lost:.0}/s   skipped {}   decode errors {errors}   replaced {skipped}",
+        s.frames_skipped
+      ),
+    ];
+    if let Some(a) = c.audio_stats() {
+      lines.push(format!(
+        "audio {:.0} ms (target {:.0})   concealed {}   recovered {}   underruns {}",
+        a.buffered_ms, a.target_ms, a.concealed, a.recovered, a.underruns
+      ));
+    }
+    inner.text = lines.join("\n");
     if self.log {
-      log::info!("stats: {}", inner.line);
+      log::info!("stats: {}", lines.join(" | "));
     }
   }
 }
