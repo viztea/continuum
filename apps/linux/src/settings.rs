@@ -17,6 +17,8 @@ pub struct Settings {
   pub fullscreen_tearing: bool,
   pub lossless_tiles: bool,
   pub start_fullscreen: bool,
+  /// Resizing keeps the host display's shape (a physical display).
+  pub keep_aspect: bool,
   /// Experimental: the host times frames to this display's refresh.
   pub frame_timing: bool,
   // Input
@@ -66,6 +68,7 @@ impl Default for Settings {
       fullscreen_tearing: true,
       lossless_tiles: true,
       start_fullscreen: false,
+      keep_aspect: true,
       frame_timing: false,
       capture_system_shortcuts: false,
       reverse_scroll: false,

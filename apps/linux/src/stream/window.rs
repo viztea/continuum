@@ -227,6 +227,7 @@ fn run(
     hud: Hud::default(),
     over_hud: false,
     notice: None,
+    proposed: (0, 0),
     pointer_pos: (0.0, 0.0),
     enter_serial: 0,
     pointer_inside: false,
@@ -361,6 +362,8 @@ struct State {
   over_hud: bool,
   /// The message shown over the video (reconnecting).
   notice: Option<String>,
+  /// The compositor's last proposed size (before keeping the shape).
+  proposed: (u32, u32),
   pointer_pos: (f64, f64),
   enter_serial: u32,
   pointer_inside: bool,
@@ -771,6 +774,21 @@ impl State {
     }
   }
 
+  /// The shape to keep the window at (width / height): a physical
+  /// display's, while "Keep the window's shape" is on.
+  fn locked_aspect(&self) -> Option<f64> {
+    let d = self.displays.iter().find(|d| d.id == self.active_display)?;
+    if d.is_virtual || !settings::get().keep_aspect {
+      return None;
+    }
+    let (w, h) = if self.video.0 > 0 && self.video.1 > 0 {
+      self.video
+    } else {
+      (d.width, d.height)
+    };
+    (w > 0 && h > 0).then_some(w as f64 / h as f64)
+  }
+
   fn toggle_fullscreen(&mut self) {
     if self.fullscreen {
       self.window.unset_fullscreen();
@@ -945,6 +963,18 @@ enum HudAction {
 const HUD_LAYER: usize = 1;
 const STATS_LAYER: usize = 0;
 const NOTICE_LAYER: usize = 2;
+
+/// `proposed` (a compositor's resize) reshaped to `aspect`, following the
+/// side that changed most since its previous proposal, `last`.
+fn aspect_size(proposed: (u32, u32), last: (u32, u32), aspect: f64) -> (u32, u32) {
+  let change = |p: u32, c: u32| (p as f64 - c as f64).abs() / c.max(1) as f64;
+  let (w, h) = if change(proposed.0, last.0) >= change(proposed.1, last.1) {
+    (proposed.0 as f64, proposed.0 as f64 / aspect)
+  } else {
+    (proposed.1 as f64 * aspect, proposed.1 as f64)
+  };
+  ((w.round() as u32).max(320), (h.round() as u32).max(180))
+}
 
 fn contains(r: (f64, f64, f64, f64), p: (f64, f64)) -> bool {
   p.0 >= r.0 && p.1 >= r.1 && p.0 < r.0 + r.2 && p.1 < r.1 + r.3
@@ -1278,6 +1308,20 @@ impl WindowHandler for State {
       );
     self.update_tearing();
     self.report_view();
+    // "Keep the window's shape": Wayland has no aspect hint, but a client
+    // picks its own size; answer the proposed one with the video's shape.
+    // Which side leads comes from the compositor's own proposals: KWin
+    // bases each one on the size when the drag began, so the side that
+    // isn't dragged never changes in them.
+    let proposed = size;
+    let size = match self.locked_aspect() {
+      Some(_) if self.configured && !self.constrained && proposed == self.proposed => self.logical,
+      Some(aspect) if self.configured && !self.constrained => {
+        aspect_size(proposed, self.proposed, aspect)
+      }
+      _ => size
+    };
+    self.proposed = proposed;
     if !self.configured || size != self.logical {
       self.logical = size;
       self.configured = true;
@@ -1661,3 +1705,27 @@ delegate_relative_pointer!(State);
 delegate_xdg_shell!(State);
 delegate_xdg_window!(State);
 delegate_registry!(State);
+
+#[cfg(test)]
+mod tests {
+  use super::aspect_size;
+
+  #[test]
+  fn keeps_the_shape() {
+    // Wider by dragging the right edge: height follows.
+    assert_eq!(
+      aspect_size((1600, 720), (1280, 720), 16.0 / 9.0),
+      (1600, 900)
+    );
+    // Taller by dragging the bottom edge: width follows.
+    assert_eq!(
+      aspect_size((1280, 900), (1280, 720), 16.0 / 9.0),
+      (1600, 900)
+    );
+    // A corner: the larger change leads.
+    assert_eq!(
+      aspect_size((1300, 1000), (1280, 720), 16.0 / 9.0),
+      (1778, 1000)
+    );
+  }
+}

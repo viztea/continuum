@@ -155,6 +155,14 @@ fn display_page() -> SettingPage {
       &["tearing", "latency", "immediate", "vsync", "fullscreen"]
     ),
     toggle(
+      "Keep the window's shape",
+      "Resizing a stream window keeps the host display's shape, so there are no black bars. A \
+       virtual display follows the window instead.",
+      |s| s.keep_aspect,
+      |s, v| s.keep_aspect = v,
+      &["aspect", "ratio", "resize", "window", "black bars"]
+    ),
+    toggle(
       "Open streams in full screen",
       "Ctrl+Alt+Shift+F switches either way while streaming.",
       |s| s.start_fullscreen,

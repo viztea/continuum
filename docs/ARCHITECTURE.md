@@ -974,6 +974,23 @@ Other threads post messages (`ui::post`) to a foreground task.
   stream surface while it has focus.
 - Keyboard focus lost: `ReleaseAll`.
 
+### Keeping the window's shape
+
+xdg-shell has no aspect-ratio hint (X11's WM_NORMAL_HINTS had one), but a
+Wayland client picks its own size in answer to a configure, so the stream
+window reshapes each proposed size to the video's aspect ("Keep the
+window's shape", on by default; not for virtual displays, which follow the
+window, nor when maximized, tiled or full screen). The side that leads is
+the one that changed most since the compositor's *previous proposal*, not
+since our last size: KWin bases every proposal during a drag on the size
+when the drag began, so the undragged side never changes in them, and
+comparing against our reshaped size made the two sides take turns. Growing
+from an edge makes the window larger than proposed on the other side,
+which the protocol calls a maximum during `resizing`; mpv's Wayland
+backend does the same, and KWin keeps the size we commit. Verified in the
+nested KWin by dragging the right edge and the bottom-right corner
+(`eis_inject drag X1 Y1 X2 Y2`).
+
 ### Reconnecting
 
 A stream the host had admitted that then stops (no packets for the core's
