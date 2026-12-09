@@ -122,12 +122,17 @@ gpui_kit::actions!(
     RefreshHosts,
     CloseWindow,
     /// The home window's address field.
-    AskAddress
+    AskAddress,
+    /// The home window's host list.
+    SelectNext,
+    SelectPrevious,
+    ConnectSelected
   ]
 );
 
 /// The app's own windows' shortcuts (the Shortcuts page lists them).
-pub const APP_SHORTCUTS: [(&str, &str); 5] = [
+pub const APP_SHORTCUTS: [(&str, &str); 6] = [
+  ("↑ ↓ Enter", "Choose a host and connect"),
   ("Ctrl+L", "Connect to a name or address"),
   ("F5", "Refresh the host list"),
   ("Ctrl+,", "Settings"),
@@ -142,7 +147,12 @@ fn bind_keys(cx: &mut App) {
     KeyBinding::new("f5", RefreshHosts, None),
     KeyBinding::new("ctrl-r", RefreshHosts, None),
     KeyBinding::new("ctrl-w", CloseWindow, None),
-    KeyBinding::new("ctrl-l", AskAddress, None)
+    KeyBinding::new("ctrl-l", AskAddress, None),
+    // The address field's own up, down and enter come first while it has
+    // focus.
+    KeyBinding::new("down", SelectNext, Some("Home")),
+    KeyBinding::new("up", SelectPrevious, Some("Home")),
+    KeyBinding::new("enter", ConnectSelected, Some("Home"))
   ]);
   cx.on_action(|_: &QuitApp, cx| quit(cx));
   cx.on_action(|_: &OpenSettings, cx| open_settings(None, cx));

@@ -18,6 +18,9 @@ pub struct HomeView {
   focus: FocusHandle,
   input: Entity<InputState>,
   asking: bool,
+  /// The host chosen with the arrow keys, by address (the list is rebuilt
+  /// as hosts come and go).
+  selected: Option<String>,
   _subscriptions: Vec<Subscription>
 }
 
@@ -65,6 +68,7 @@ impl HomeView {
         focus,
         input,
         asking: false,
+        selected: None,
         _subscriptions: subscriptions
       }
     })
@@ -96,7 +100,7 @@ fn monitor() -> impl IntoElement {
     .child(div().w(px(12.)).h(px(4.)).rounded(px(2.)).bg(rgb(0x5b6ca0)))
 }
 
-fn host_card(ix: usize, row: &HostRow, enabled: bool) -> AnyElement {
+fn host_card(ix: usize, row: &HostRow, enabled: bool, selected: bool) -> AnyElement {
   if row.header {
     return div()
       .pt_2()
@@ -119,6 +123,10 @@ fn host_card(ix: usize, row: &HostRow, enabled: bool) -> AnyElement {
     .bg(white(0.05))
     .border_1()
     .border_color(white(0.07))
+    .when(selected, |el| {
+      el.bg(hsla(0.62, 1., 0.62, 0.20))
+        .border_color(hsla(0.62, 1., 0.70, 0.9))
+    })
     .when(enabled, |el| {
       el.cursor_pointer()
         .hover(|s| s.bg(white(0.13)).border_color(white(0.19)))
@@ -176,6 +184,48 @@ fn host_card(ix: usize, row: &HostRow, enabled: bool) -> AnyElement {
 }
 
 impl HomeView {
+  /// Move the arrow-key choice by `step` hosts (headers skipped).
+  fn step(&mut self, step: isize, cx: &mut Context<Self>) {
+    let hosts: Vec<String> = core(cx)
+      .model
+      .read(cx)
+      .hosts
+      .iter()
+      .filter(|r| !r.header)
+      .map(|r| r.address.clone())
+      .collect();
+    if hosts.is_empty() {
+      return;
+    }
+    let at = self
+      .selected
+      .as_ref()
+      .and_then(|a| hosts.iter().position(|h| h == a));
+    let next = match at {
+      Some(i) => (i as isize + step).clamp(0, hosts.len() as isize - 1) as usize,
+      None if step > 0 => 0,
+      None => hosts.len() - 1
+    };
+    self.selected = Some(hosts[next].clone());
+    cx.notify();
+  }
+
+  fn connect_selected(&mut self, cx: &mut Context<Self>) {
+    let Some(address) = &self.selected else {
+      return;
+    };
+    let row = core(cx)
+      .model
+      .read(cx)
+      .hosts
+      .iter()
+      .find(|r| !r.header && &r.address == address)
+      .map(|r| (r.address.clone(), r.name.clone()));
+    if let Some((address, name)) = row {
+      super::connect(&address, Some(&name), cx);
+    }
+  }
+
   fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.asking = true;
     self.input.update(cx, |i, cx| i.focus(window, cx));
@@ -319,12 +369,10 @@ impl Render for HomeView {
         .flex_1()
         .overflow_y_scroll()
         .gap(px(6.))
-        .children(
-          hosts
-            .iter()
-            .enumerate()
-            .map(|(ix, row)| host_card(ix, row, idle))
-        )
+        .children(hosts.iter().enumerate().map(|(ix, row)| {
+          let selected = self.selected.as_ref() == Some(&row.address);
+          host_card(ix, row, idle, selected && !row.header)
+        }))
         .into_any_element()
     };
 
@@ -357,6 +405,10 @@ impl Render for HomeView {
 
     div()
       .track_focus(&self.focus)
+      .key_context("Home")
+      .on_action(cx.listener(|this, _: &super::SelectNext, _, cx| this.step(1, cx)))
+      .on_action(cx.listener(|this, _: &super::SelectPrevious, _, cx| this.step(-1, cx)))
+      .on_action(cx.listener(|this, _: &super::ConnectSelected, _, cx| this.connect_selected(cx)))
       .on_action(cx.listener(|this, _: &super::AskAddress, window, cx| this.ask(window, cx)))
       // The address field passes Escape on when it has nothing to dismiss.
       .on_action(cx.listener(|this, _: &Escape, window, cx| {

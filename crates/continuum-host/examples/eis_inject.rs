@@ -197,6 +197,10 @@ fn main() -> anyhow::Result<()> {
         "backspace" => 14,
         "comma" => 51,
         "f5" => 63,
+        "up" => 103,
+        "down" => 108,
+        "left" => 105,
+        "right" => 106,
         _ => 0
       };
       if named != 0 {
