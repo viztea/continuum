@@ -269,7 +269,9 @@ target/release/continuum --install-desktop-file
   `continuum-host` (found next to `continuum`, on `PATH`, or at
   `CONTINUUM_HOST_BIN`) in the background, with a tray item for status,
   pairing, the fingerprint and the log. Pairing works as on the Mac: turn on
-  **Accept new viewers**, then connect.
+  **Accept new viewers**, then connect. A notification tells you when
+  someone starts viewing this PC, and when a viewer that isn't paired is
+  turned away (its **Accept new viewers** button pairs the next one).
 - If you installed the host as a systemd service (`--install-service`), it
   stays the host: the app shows its viewers and doesn't start another one.
 - Resizing a stream window keeps the host display's shape, so there are no

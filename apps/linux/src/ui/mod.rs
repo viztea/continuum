@@ -90,6 +90,10 @@ pub struct Core {
   target: Option<(String, String)>,
   /// Reconnecting after a lost connection: attempts made so far.
   reconnect: Option<u32>,
+  /// Viewers of this PC (addresses) and the last refusal already seen, for
+  /// notifications; None until the first host status.
+  seen_viewers: Option<Vec<String>>,
+  seen_refusal: Option<std::time::Instant>,
   tray: Option<ksni::blocking::Handle<AppTray>>,
   /// The open stream, for the tray's Stream menu.
   stream_view: StreamSection,
@@ -175,6 +179,8 @@ pub fn start(cx: &mut App, background: bool, address: Option<String>) {
     generation: 0,
     target: None,
     reconnect: None,
+    seen_viewers: None,
+    seen_refusal: None,
     tray: None,
     stream_view: StreamSection::default(),
     host_serial: u64::MAX,
@@ -604,12 +610,36 @@ pub fn end_stream(error: Option<String>, cx: &mut App) {
 // MARK: hosting
 
 /// Poll the host status (its log can be chatty): home, Settings, tray.
+/// Notify about viewers that connected and refusals since the last status
+/// (not about what was already so when the app started).
+fn notify_changes(st: &host_service::Status, cx: &mut App) {
+  let c = cx.global_mut::<Core>();
+  let viewers: Vec<String> = st.viewers.iter().map(|v| v.address.clone()).collect();
+  let before = c.seen_viewers.replace(viewers);
+  let refusal = st.rejected.as_ref().map(|r| r.1);
+  let new_refusal = refusal.is_some() && refusal != c.seen_refusal;
+  c.seen_refusal = refusal;
+  let Some(before) = before else { return };
+  if !settings::get().host.notify {
+    return;
+  }
+  for v in &st.viewers {
+    if !before.contains(&v.address) {
+      crate::notify::viewer_connected(&v.address, &v.fingerprint);
+    }
+  }
+  if new_refusal && let Some((fp, _)) = &st.rejected {
+    crate::notify::viewer_refused(fp, || post(Msg::Tray(Action::SetAcceptNew(true))));
+  }
+}
+
 pub fn refresh_host(force: bool, cx: &mut App) {
   let st = core(cx).host.status();
   if !force && st.serial == core(cx).host_serial {
     return;
   }
   cx.global_mut::<Core>().host_serial = st.serial;
+  notify_changes(&st, cx);
   let s = settings::get();
   use host_service::State as H;
   let n = st.viewers.len();

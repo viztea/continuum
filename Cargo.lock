@@ -1362,6 +1362,7 @@ dependencies = [
  "libc",
  "log",
  "mdns-sd",
+ "notify-rust",
  "png",
  "serde",
  "serde_json",

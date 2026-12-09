@@ -1062,6 +1062,14 @@ passes.
   fingerprint and address (click to copy), Open Continuum, Hosting
   Settings…, Host Log, Stop Hosting, Quit. Closing the home window keeps
   the app running while hosting or streaming.
+- Desktop notifications (org.freedesktop.Notifications, through
+  notify-rust, already in the tree for GPUI) when a viewer starts
+  streaming this PC, and when an unpaired one is turned away, with an
+  "Accept new viewers" button; not for what was already so when the app
+  started. Settings → Hosting can turn them off. Checked in the nested
+  KWin with a stand-in notification server that clicks the button: the
+  refused probe viewer's second try was paired and admitted, and Accept
+  new viewers turned itself off when it left.
 - Every window has the app id `dev.continuum.Continuum` (GPUI's through
   `WindowOptions::app_id`, the stream window's through xdg-shell), and
   `continuum --install-desktop-file` (or Settings → About) writes the

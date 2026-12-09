@@ -58,7 +58,9 @@ pub struct HostSettings {
   pub clipboard: bool,
   pub yuv444: bool,
   pub virtual_display: bool,
-  pub open_at_login: bool
+  pub open_at_login: bool,
+  /// Desktop notifications when a viewer connects or is turned away.
+  pub notify: bool
 }
 
 impl Default for Settings {
@@ -97,7 +99,8 @@ impl Default for HostSettings {
       clipboard: true,
       yuv444: false,
       virtual_display: true,
-      open_at_login: false
+      open_at_login: false,
+      notify: true
     }
   }
 }

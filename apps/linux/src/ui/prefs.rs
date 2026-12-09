@@ -374,6 +374,14 @@ fn hosting_page(cx: &App) -> SettingPage {
       |s| s.host.open_at_login,
       |s, v| s.host.open_at_login = v,
       &["startup", "autostart", "background"]
+    ),
+    toggle(
+      "Notify when someone connects",
+      "A notification when a viewer starts streaming this PC, and when one that isn't paired is \
+       turned away (with a button to accept new viewers).",
+      |s| s.host.notify,
+      |s, v| s.host.notify = v,
+      &["notification", "alert", "security", "viewer"]
     )
   ]);
 
