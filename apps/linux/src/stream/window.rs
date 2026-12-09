@@ -98,6 +98,8 @@ pub enum WinCmd {
   Displays(Vec<Display>, u32),
   RequestKeyframe,
   DecodeTime(u64),
+  /// A message over the video (reconnecting), or none.
+  Notice(Option<String>),
   ToggleFullscreen,
   ToggleStats,
   TogglePointerLock,
@@ -224,6 +226,7 @@ fn run(
     sans: None,
     hud: Hud::default(),
     over_hud: false,
+    notice: None,
     pointer_pos: (0.0, 0.0),
     enter_serial: 0,
     pointer_inside: false,
@@ -356,6 +359,8 @@ struct State {
   hud: Hud,
   /// The pointer is over the HUD: input stays local.
   over_hud: bool,
+  /// The message shown over the video (reconnecting).
+  notice: Option<String>,
   pointer_pos: (f64, f64),
   enter_serial: u32,
   pointer_inside: bool,
@@ -425,6 +430,9 @@ impl State {
     self.update_cursor();
     // Overlays are laid out in pixels: redo them at the new size.
     self.update_hud(true);
+    if self.notice.is_some() {
+      self.show_notice();
+    }
     if self.show_stats {
       self.show_overlay();
     }
@@ -474,6 +482,10 @@ impl State {
       WinCmd::ToggleFullscreen => self.toggle_fullscreen(),
       WinCmd::ToggleStats => self.toggle_stats(),
       WinCmd::TogglePointerLock => self.set_pointer_lock(self.locked.is_none()),
+      WinCmd::Notice(text) => {
+        self.notice = text;
+        self.show_notice();
+      }
       WinCmd::Close => self.exit = None
     }
   }
@@ -932,6 +944,7 @@ enum HudAction {
 
 const HUD_LAYER: usize = 1;
 const STATS_LAYER: usize = 0;
+const NOTICE_LAYER: usize = 2;
 
 fn contains(r: (f64, f64, f64, f64), p: (f64, f64)) -> bool {
   p.0 >= r.0 && p.1 >= r.1 && p.0 < r.0 + r.2 && p.1 < r.1 + r.3
@@ -1056,6 +1069,31 @@ impl State {
       .shared
       .update(|p| p.layers.push((HUD_LAYER, Some(image))));
     self.hud.drawn = Some(key);
+  }
+
+  /// The notice panel, centred, or hidden.
+  fn show_notice(&mut self) {
+    let Some(text) = self.notice.clone() else {
+      self.shared.update(|p| p.layers.push((NOTICE_LAYER, None)));
+      return;
+    };
+    if !Self::font(&mut self.sans, "sans-serif") {
+      return;
+    }
+    let scale = self.scale();
+    let font = self.sans.as_ref().unwrap().as_ref().unwrap();
+    let c = overlay::notice(font, &text, scale as f32);
+    let (pw, ph) = self.physical();
+    let image = LayerImage {
+      x: ((pw as i32 - c.w as i32) / 2).max(0),
+      y: ((ph as i32 - c.h as i32) / 2).max(0),
+      w: c.w as u32,
+      h: c.h as u32,
+      rgba: c.rgba
+    };
+    self
+      .shared
+      .update(|p| p.layers.push((NOTICE_LAYER, Some(image))));
   }
 
   fn show_hud(&mut self, pinned: bool) {

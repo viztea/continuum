@@ -88,6 +88,8 @@ pub struct Core {
   generation: u64,
   /// (name, address as asked for) of the stream being opened.
   target: Option<(String, String)>,
+  /// Reconnecting after a lost connection: attempts made so far.
+  reconnect: Option<u32>,
   tray: Option<ksni::blocking::Handle<AppTray>>,
   /// The open stream, for the tray's Stream menu.
   stream_view: StreamSection,
@@ -122,6 +124,7 @@ pub fn start(cx: &mut App, background: bool, address: Option<String>) {
     phase: Phase::Home,
     generation: 0,
     target: None,
+    reconnect: None,
     tray: None,
     stream_view: StreamSection::default(),
     host_serial: u64::MAX,
@@ -156,7 +159,9 @@ pub fn start(cx: &mut App, background: bool, address: Option<String>) {
   refresh_hosts(cx);
   refresh_host(true, cx);
   host_service::set_open_at_login(settings::get().host.open_at_login);
-  if !(background && settings::get().host.enabled) {
+  // `continuum <host>` opens just the stream (the home window comes when it
+  // ends); `--background` with hosting on starts in the tray.
+  if address.is_none() && !(background && settings::get().host.enabled) {
     open_home(cx);
   }
   if std::env::var_os("CONTINUUM_OPEN_SETTINGS").is_some() {
@@ -422,6 +427,12 @@ fn stream_event(generation: u64, e: Event, cx: &mut App) {
     Event::Connected(fp) => {
       ::log::info!("connected; host fingerprint {fp}");
       let c = cx.global_mut::<Core>();
+      if c.reconnect.take().is_some() {
+        ::log::info!("reconnected");
+        if let Some(s) = c.stream.lock().unwrap().as_ref() {
+          s.notice(None);
+        }
+      }
       c.phase = Phase::Streaming;
       if let Some((name, address)) = c.target.clone() {
         settings::remember(&name, &address);
@@ -449,6 +460,16 @@ fn stream_event(generation: u64, e: Event, cx: &mut App) {
       v.pointer_locked = pointer_locked;
       update_tray(cx);
     }
+    Event::Lost(why) => {
+      ::log::warn!("{why} Reconnecting.");
+      cx.global_mut::<Core>().reconnect = Some(0);
+      schedule_reconnect(cx);
+    }
+    // A reconnection attempt that failed: try again, or give up.
+    Event::Ended(why) if core(cx).reconnect.is_some() => {
+      ::log::info!("reconnecting: {}", why.as_deref().unwrap_or("closed"));
+      schedule_reconnect(cx);
+    }
     Event::Ended(why) => end_stream(why, cx),
     Event::Disconnect => end_stream(None, cx),
     Event::Quit => {
@@ -458,8 +479,52 @@ fn stream_event(generation: u64, e: Event, cx: &mut App) {
   }
 }
 
+/// Seconds before each reconnection attempt.
+const RECONNECT_DELAYS: [u64; 4] = [1, 2, 4, 8];
+
+/// After a lost connection: show it in the window and try again shortly,
+/// up to four times, in the same window.
+fn schedule_reconnect(cx: &mut App) {
+  let c = core(cx);
+  let Some(attempt) = c.reconnect else { return };
+  let name = c.target.as_ref().map_or_else(String::new, |t| t.0.clone());
+  let Some(&delay) = RECONNECT_DELAYS.get(attempt as usize) else {
+    end_stream(
+      Some(format!(
+        "Lost the connection to {name}, and it didn't come back."
+      )),
+      cx
+    );
+    return;
+  };
+  if let Some(s) = c.stream.lock().unwrap().as_ref() {
+    s.notice(Some(format!("Connection to {name} lost. Reconnecting…")));
+  }
+  let generation = c.generation;
+  cx.spawn(async move |cx| {
+    cx.background_executor()
+      .timer(Duration::from_secs(delay))
+      .await;
+    cx.update(|cx| {
+      let c = cx.global_mut::<Core>();
+      // Still this stream, still reconnecting (not closed meanwhile).
+      if c.generation != generation || c.reconnect.is_none() {
+        return;
+      }
+      c.reconnect = Some(attempt + 1);
+      let result = c.stream.lock().unwrap().as_mut().map(Stream::reconnect);
+      if let Some(Err(e)) = result {
+        ::log::info!("reconnecting: {e:#}");
+        schedule_reconnect(cx);
+      }
+    });
+  })
+  .detach();
+}
+
 pub fn end_stream(error: Option<String>, cx: &mut App) {
   let c = cx.global_mut::<Core>();
+  c.reconnect = None;
   c.generation += 1;
   c.phase = Phase::Home;
   c.stream_view = StreamSection::default();

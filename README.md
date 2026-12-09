@@ -272,6 +272,8 @@ target/release/continuum --install-desktop-file
   **Accept new viewers**, then connect.
 - If you installed the host as a systemd service (`--install-service`), it
   stays the host: the app shows its viewers and doesn't start another one.
+- If the host goes away mid-stream (a restart, a network blip), the
+  window waits and reconnects by itself, for about half a minute.
 - In full screen, frames are shown the moment they're decoded (tearing
   allowed): about 2 ms from decode to the display on the development PC,
   6 ms from capture on the host. Settings → Display → Lowest latency in

@@ -157,6 +157,21 @@ pub fn stats(font: &Text, text: &str, scale: f32) -> Canvas {
   c
 }
 
+/// A message panel for the middle of the window ("Reconnecting…"):
+/// `text` at 15 px × `scale`.
+pub fn notice(font: &Text, text: &str, scale: f32) -> Canvas {
+  let text = font.ascii_fallbacks(text);
+  let px = 15.0 * scale;
+  let (pad_x, pad_y) = ((20.0 * scale).round(), (13.0 * scale).round());
+  let (ascent, line_h) = font.line(px);
+  let width = font.width(&text, px).ceil() + 2.0 * pad_x;
+  let height = line_h + 2.0 * pad_y;
+  let mut c = Canvas::new(width as usize, height as usize);
+  c.round_rect(0.0, 0.0, width, height, 12.0 * scale, PANEL);
+  font.draw(&mut c, pad_x, pad_y + ascent, &text, px, WHITE);
+  c
+}
+
 /// One HUD button.
 #[derive(Clone, PartialEq)]
 pub struct HudButton {
@@ -238,8 +253,8 @@ fn corner_coverage(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
   (r - d + 0.5).clamp(0.0, 1.0)
 }
 
-/// Overlay layers: stats, HUD.
-pub const LAYERS: usize = 2;
+/// Overlay layers: stats, HUD, notice.
+pub const LAYERS: usize = 3;
 
 /// The overlays' pipeline (premultiplied alpha blending) and a descriptor
 /// set per layer.

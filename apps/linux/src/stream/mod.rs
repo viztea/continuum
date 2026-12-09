@@ -44,6 +44,9 @@ pub enum Event {
   Displays(Vec<Display>, u32),
   /// The connection ended: why, if it wasn't asked for.
   Ended(Option<String>),
+  /// An admitted stream lost its host (it stopped answering or closed the
+  /// session): worth reconnecting. The message says why.
+  Lost(String),
   /// The stream window's full screen, stats and pointer lock.
   View {
     fullscreen: bool,
@@ -68,7 +71,12 @@ pub struct Stream {
   shared: Arc<render::Shared>,
   window: window::WindowThread,
   audio: audio::Audio,
-  clipboard: clipboard::ClipboardSync
+  clipboard: clipboard::ClipboardSync,
+  /// For reconnecting.
+  dial: String,
+  title: String,
+  events: Events,
+  stats: Arc<Stats>
 }
 
 impl Stream {
@@ -84,22 +92,7 @@ impl Stream {
       events.clone()
     )?;
     let clipboard = clipboard::ClipboardSync::start();
-    let s = settings::get();
-    let net = Net {
-      decoder: None,
-      shared: shared.clone(),
-      win: window.tx.clone(),
-      events,
-      stats,
-      clipboard: clipboard.sender(),
-      tiles: s.lossless_tiles,
-      last_keyframe_request: 0,
-      failing_since: 0,
-      last_error_log: 0,
-      name: title.to_string(),
-      admitted: false,
-      fingerprint: String::new()
-    };
+    let net = Net::new(&shared, &window, &events, &stats, &clipboard, title);
     let client = match Client::connect(dial, &settings::config_dir(), net) {
       Ok(c) => Arc::new(c),
       Err(e) => {
@@ -111,7 +104,47 @@ impl Stream {
     let _ = window.tx.send(WinCmd::Client(client.clone()));
     clipboard.attach(client.clone());
     let audio = audio::Audio::start(client.clone());
-    Ok(Self { client, shared, window, audio, clipboard })
+    Ok(Self {
+      client,
+      shared,
+      window,
+      audio,
+      clipboard,
+      dial: dial.to_string(),
+      title: title.to_string(),
+      events,
+      stats
+    })
+  }
+
+  /// Connect again in the same window (after [`Event::Lost`]): a new
+  /// client and decoder; the window, presentation and last picture stay.
+  pub fn reconnect(&mut self) -> Result<()> {
+    let net = Net::new(
+      &self.shared,
+      &self.window,
+      &self.events,
+      &self.stats,
+      &self.clipboard,
+      &self.title
+    );
+    let client = Arc::new(Client::connect(&self.dial, &settings::config_dir(), net)?);
+    let _ = self.window.tx.send(WinCmd::Client(client.clone()));
+    self.clipboard.attach(client.clone());
+    let old_audio = std::mem::replace(&mut self.audio, audio::Audio::start(client.clone()));
+    let old = std::mem::replace(&mut self.client, client);
+    // Its network thread has ended; joining it (and the audio thread) off
+    // the caller's thread anyway.
+    std::thread::spawn(move || {
+      old_audio.stop();
+      drop(old);
+    });
+    Ok(())
+  }
+
+  /// A message over the video (reconnecting), or none.
+  pub fn notice(&self, text: Option<String>) {
+    let _ = self.window.tx.send(WinCmd::Notice(text));
   }
 
   /// Connected: apply the audio and clipboard settings.
@@ -182,6 +215,27 @@ struct Net {
 }
 
 impl Net {
+  fn new(
+    shared: &Arc<render::Shared>, window: &window::WindowThread, events: &Events,
+    stats: &Arc<Stats>, clipboard: &clipboard::ClipboardSync, title: &str
+  ) -> Self {
+    Net {
+      decoder: None,
+      shared: shared.clone(),
+      win: window.tx.clone(),
+      events: events.clone(),
+      stats: stats.clone(),
+      clipboard: clipboard.sender(),
+      tiles: settings::get().lossless_tiles,
+      last_keyframe_request: 0,
+      failing_since: 0,
+      last_error_log: 0,
+      name: title.to_string(),
+      admitted: false,
+      fingerprint: String::new()
+    }
+  }
+
   fn request_keyframe(&mut self, now: u64) {
     if now.saturating_sub(self.last_keyframe_request) > 100_000 {
       self.last_keyframe_request = now;
@@ -204,6 +258,14 @@ impl Handler for Net {
            → Hosting, or its menu bar or tray item), then connect again.",
           self.name
         ))))
+      }
+      // The host went away mid-stream (restarted, network blip): the app
+      // tries to reconnect.
+      State::Disconnected if self.admitted && message.contains("host closed") => {
+        (self.events)(Event::Lost(format!("{} closed the connection.", self.name)))
+      }
+      State::Failed if self.admitted && message.starts_with("host stopped responding") => {
+        (self.events)(Event::Lost(friendly(&self.name, message)))
       }
       State::Disconnected => (self.events)(Event::Ended(
         (message != "closed").then(|| format!("Disconnected: {message}"))

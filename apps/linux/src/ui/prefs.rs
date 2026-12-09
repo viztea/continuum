@@ -114,6 +114,7 @@ fn value_row(
     h_flex()
       .w_full()
       .gap_3()
+      .text_sm()
       .child(div().flex_1().child(title.clone()))
       .child(div().text_color(color).child(value.clone()))
       .children(button.clone().map(|(label, f)| {

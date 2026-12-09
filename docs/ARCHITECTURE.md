@@ -974,6 +974,22 @@ Other threads post messages (`ui::post`) to a foreground task.
   stream surface while it has focus.
 - Keyboard focus lost: `ReleaseAll`.
 
+### Reconnecting
+
+A stream the host had admitted that then stops (no packets for the core's
+5 s idle timeout, or the host closing the session: a restart, a network
+blip, settings applied) isn't ended. The window keeps the last picture
+with "Connection to … lost. Reconnecting…" over it, and the app connects
+again after 1, 2, 4 and 8 s (each attempt has the core's 5 s of handshake
+retries), in the same window: a new client and decoder, the same
+presentation, audio restarted on the new client. Refusals and changed host
+keys end the stream as before. Verified in the nested KWin by killing the
+test host and starting it again: the stream was back a second after the
+loss was noticed.
+
+`continuum <host>` opens only the stream; the home window comes when it
+ends.
+
 ### Testing input end to end
 
 `apps/linux/tests/input_e2e.sh` runs a nested, virtual KWin
