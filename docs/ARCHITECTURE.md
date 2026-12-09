@@ -347,6 +347,28 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   out in `sendmmsg` batches of up to 64 (Linux) instead of a `sendto`
   each: send max 0.16–1.96 ms after, average send ~0.1 ms either way. The
   kernel's per-datagram work, not the syscall count, is most of it.
+  Pacing and sending now run on their own thread (`video-send`): the video
+  thread seals each part and queues it, so a big frame (keyframe,
+  refinement, `--pace-mbps`) or a lossless tile burst draining no longer
+  holds back the next encode. Two queues: video first, tiles only while no
+  video waits (a tile batch yields between `sendmmsg` batches). Video
+  frames stay in order and are never cut short or dropped: later frames
+  reference them. Tiles may go out after a newer frame; the viewer drops
+  any that frame changed. Bounded: two frames of video (counting the one
+  being sent; a third waits, "send queue full" in the stats) and 128 KiB of
+  tiles (the video thread compresses more only below that). "Send max" is
+  now a frame's last part queued → its last datagram out, measured on the
+  send thread (it no longer includes FEC and sealing; "encode" no longer
+  includes sending). Measured on an M5 Mac over loopback, real desktop
+  with lossless tiles, `--pace-mbps 10` to stretch sends: new frames
+  waited up to 181 and 238 ms behind tile bursts before; at most 14.6 ms
+  after (the connect keyframe; 0.1–5.4 ms otherwise). Send max went from
+  0.05–1.1 ms to 2.9–4.1 ms: frames now wait for pacer tokens the tiles
+  drained in the background, where before the tiles waited in front of the
+  encode instead. Queue full 3× in the connect window (keyframe, max
+  71 ms), 0× after. Default pacing and the test pattern at 60 fps:
+  unchanged (60.2 fps, capture → delivered 5.7 vs 5.8 ms; send max
+  0.06–0.10 ms).
 - **Mouse moves aren't coalesced while streaming** (`NSEvent.
   isMouseCoalescingEnabled = false`): AppKit otherwise merges them to about
   the display refresh, ~8 ms average delay for pointer motion.
