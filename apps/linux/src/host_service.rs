@@ -113,6 +113,11 @@ impl HostService {
   }
 
   /// Forget a paired viewer; it must pair again to connect.
+  /// This PC's host fingerprint (without copying the whole status).
+  pub fn fingerprint(&self) -> Option<String> {
+    self.status.lock().unwrap().fingerprint.clone()
+  }
+
   pub fn forget(&self, fingerprint: &str) {
     let _ = self.tx.send(Cmd::Forget(fingerprint.to_string()));
   }

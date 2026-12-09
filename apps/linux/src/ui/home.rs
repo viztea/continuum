@@ -146,7 +146,19 @@ fn host_card(ix: usize, row: &HostRow, enabled: bool) -> AnyElement {
             .child(row.detail.clone())
         )
     )
-    .when(!row.recent, |el| {
+    .when(row.this_pc, |el| {
+      el.child(
+        div()
+          .px_2()
+          .py(px(2.))
+          .rounded_full()
+          .bg(white(0.10))
+          .text_xs()
+          .text_color(white(0.75))
+          .child("This PC")
+      )
+    })
+    .when(!row.recent && !row.this_pc, |el| {
       el.child(div().size(px(8.)).rounded_full().bg(rgb(0x3ddc84)))
     })
     .when(row.recent, |el| {

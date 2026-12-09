@@ -59,7 +59,9 @@ pub struct HostRow {
   pub name: String,
   pub detail: String,
   pub address: String,
-  pub recent: bool
+  pub recent: bool,
+  /// This PC's own host (listed last; connecting streams this screen).
+  pub this_pc: bool
 }
 
 /// What the windows show.
@@ -348,7 +350,10 @@ pub fn home_closed(cx: &mut App) {
 // MARK: home
 
 pub fn refresh_hosts(cx: &mut App) {
-  let found = core(cx).discovery.hosts();
+  let mut found = core(cx).discovery.hosts();
+  let me = core(cx).host.fingerprint();
+  let is_me = |h: &crate::discovery::Host| me.is_some() && h.fingerprint == me;
+  found.sort_by_key(|h| is_me(h));
   let s = settings::get();
   let mut rows = Vec::new();
   let header = |name: &str| HostRow {
@@ -356,21 +361,25 @@ pub fn refresh_hosts(cx: &mut App) {
     name: name.into(),
     detail: String::new(),
     address: String::new(),
-    recent: false
+    recent: false,
+    this_pc: false
   };
   if !found.is_empty() {
     rows.push(header("On this network"));
     for h in &found {
+      let this_pc = is_me(h);
       rows.push(HostRow {
         header: false,
         name: h.name.clone(),
         detail: match (&h.fingerprint, h.dial()) {
+          _ if this_pc => format!("{} · streams this screen", h.dial().unwrap_or_default()),
           (Some(fp), Some(a)) => format!("{a} · {fp}"),
           (None, Some(a)) => a,
           _ => String::new()
         },
         address: h.dial().unwrap_or_default(),
-        recent: false
+        recent: false,
+        this_pc
       });
     }
   }
@@ -388,11 +397,13 @@ pub fn refresh_hosts(cx: &mut App) {
         name: r.name.clone(),
         detail: r.address.clone(),
         address: r.address.clone(),
-        recent: true
+        recent: true,
+        this_pc: false
       });
     }
   }
-  let subtitle = match found.len() {
+  // Other hosts: this PC isn't one to find.
+  let subtitle = match found.iter().filter(|h| !is_me(h)).count() {
     0 => "Looking for hosts on this network".to_string(),
     1 => "1 host on this network".into(),
     n => format!("{n} hosts on this network")
