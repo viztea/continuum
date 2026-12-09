@@ -108,10 +108,60 @@ pub fn core(cx: &App) -> &Core {
   cx.global::<Core>()
 }
 
+gpui_kit::actions!(
+  continuum,
+  [
+    QuitApp,
+    OpenSettings,
+    RefreshHosts,
+    CloseWindow,
+    /// The home window's address field.
+    AskAddress
+  ]
+);
+
+/// The app's own windows' shortcuts (the Shortcuts page lists them).
+pub const APP_SHORTCUTS: [(&str, &str); 5] = [
+  ("Ctrl+L", "Connect to a name or address"),
+  ("F5", "Refresh the host list"),
+  ("Ctrl+,", "Settings"),
+  ("Ctrl+W", "Close the window"),
+  ("Ctrl+Q", "Quit Continuum")
+];
+
+fn bind_keys(cx: &mut App) {
+  cx.bind_keys([
+    KeyBinding::new("ctrl-q", QuitApp, None),
+    KeyBinding::new("ctrl-,", OpenSettings, None),
+    KeyBinding::new("f5", RefreshHosts, None),
+    KeyBinding::new("ctrl-r", RefreshHosts, None),
+    KeyBinding::new("ctrl-w", CloseWindow, None),
+    KeyBinding::new("ctrl-l", AskAddress, None)
+  ]);
+  cx.on_action(|_: &QuitApp, cx| quit(cx));
+  cx.on_action(|_: &OpenSettings, cx| open_settings(None, cx));
+  cx.on_action(|_: &RefreshHosts, cx| refresh_hosts(cx));
+  cx.on_action(|_: &CloseWindow, cx| {
+    let Some(window) = cx.active_window() else {
+      return;
+    };
+    // As its close button does.
+    if core(cx).home == Some(window) {
+      home_closed(cx);
+    }
+    // After this dispatch: the window is checked out while its key event
+    // is handled, so updating it now fails.
+    cx.defer(move |cx| {
+      let _ = window.update(cx, |_, window, _| window.remove_window());
+    });
+  });
+}
+
 /// Start the UI: windows, polling, the message loop.
 pub fn start(cx: &mut App, background: bool, address: Option<String>) {
   gpui_kit::init(cx);
   Theme::change(ThemeMode::Dark, None, cx);
+  bind_keys(cx);
 
   let (tx, mut rx) = unbounded::<Msg>();
   let _ = TX.set(tx);

@@ -4,11 +4,11 @@
 //! with its own session bus (see `apps/linux/tests/input_e2e.sh`); never
 //! point it at a desktop you're using.
 //!
-//! With steps (`move X Y`, `click X Y`, `drag X1 Y1 X2 Y2`, ...), does
-//! just those, a second apart. Otherwise moves the pointer to (x, y), clicks,
-//! types "ab" (a with Shift held for b), presses Enter, scrolls one wheel notch
-//! down and a little smoothly, then presses Ctrl+Alt+Shift+S (a local viewer
-//! shortcut).
+//! With steps (`move X Y`, `click X Y`, `drag X1 Y1 X2 Y2`, `key ctrl+l`,
+//! `type 127.0.0.1:9870`, ...), does just those, a second apart. Otherwise
+//! moves the pointer to (x, y), clicks, types "ab" (a with Shift held for b),
+//! presses Enter, scrolls one wheel notch down and a little smoothly, then
+//! presses Ctrl+Alt+Shift+S (a local viewer shortcut).
 //!
 //! ```sh
 //! cargo run -p continuum-host --example eis_inject -- 640 400
@@ -28,18 +28,25 @@ fn main() -> anyhow::Result<()> {
   // Steps `move X Y` / `click X Y`, a second apart (for driving UI),
   // instead of the default sequence.
   let words: Vec<String> = std::env::args().skip(1).collect();
-  // (kind, points): "move"/"click" take one point, "drag" two.
-  let mut steps: Vec<(String, Vec<f32>)> = Vec::new();
+  // (kind, points, text): "move"/"click" take one point, "drag" two;
+  // "key" a combo like ctrl+l, "type" text.
+  let mut steps: Vec<(String, Vec<f32>, String)> = Vec::new();
   let mut it = words.iter().peekable();
   while let Some(w) = it.next() {
     let n = match w.as_str() {
       "move" | "click" => 2,
       "drag" => 4,
+      "key" | "type" => {
+        if let Some(t) = it.next() {
+          steps.push((w.clone(), Vec::new(), t.clone()));
+        }
+        continue;
+      }
       _ => continue
     };
     let nums: Vec<f32> = (0..n).filter_map(|_| it.next()?.parse().ok()).collect();
     if nums.len() == n {
-      steps.push((w.clone(), nums));
+      steps.push((w.clone(), nums, String::new()));
     }
   }
   let args: Vec<f32> = words.iter().filter_map(|a| a.parse().ok()).collect();
@@ -170,8 +177,63 @@ fn main() -> anyhow::Result<()> {
         )
       }
     };
-    for (kind, p) in &steps {
-      println!("{kind} {p:?}");
+    // evdev codes, US layout.
+    let code = |name: &str| -> Option<u32> {
+      const ROWS: [(&str, u32); 4] = [
+        ("1234567890-=", 2),
+        ("qwertyuiop", 16),
+        ("asdfghjkl;", 30),
+        ("zxcvbnm,./", 44)
+      ];
+      let named = match name {
+        "ctrl" => 29,
+        "shift" => 42,
+        "alt" => 56,
+        "super" => 125,
+        "enter" => 28,
+        "escape" | "esc" => 1,
+        "tab" => 15,
+        "space" => 57,
+        "backspace" => 14,
+        "comma" => 51,
+        "f5" => 63,
+        _ => 0
+      };
+      if named != 0 {
+        return Some(named);
+      }
+      let c = name.chars().next().filter(|_| name.chars().count() == 1)?;
+      ROWS
+        .iter()
+        .find_map(|(row, first)| row.find(c).map(|i| first + i as u32))
+    };
+    for (kind, p, text) in &steps {
+      println!("{kind} {p:?} {text}");
+      if kind == "key" || kind == "type" {
+        // Combos hold every key but the last; text is typed key by key
+        // (':' as Shift+;).
+        let combos: Vec<Vec<u32>> = if kind == "key" {
+          vec![text.split('+').filter_map(code).collect()]
+        } else {
+          text
+            .chars()
+            .filter_map(|c| match c {
+              ':' => Some(vec![42, 39]),
+              c => code(&c.to_string()).map(|k| vec![k])
+            })
+            .collect()
+        };
+        for combo in combos {
+          for &k in &combo {
+            emit(&keyboard, &key(k, true))?;
+          }
+          for &k in combo.iter().rev() {
+            emit(&keyboard, &key(k, false))?;
+          }
+        }
+        std::thread::sleep(Duration::from_millis(900));
+        continue;
+      }
       let to = |x: f32, y: f32| {
         move |d: &reis::event::Device| {
           d.interface::<ei::PointerAbsolute>()

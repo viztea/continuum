@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -13,6 +13,9 @@ use gpui_kit::*;
 use super::{HostRow, core};
 
 pub struct HomeView {
+  /// The window's own focus, so its shortcuts work with nothing else
+  /// focused.
+  focus: FocusHandle,
   input: Entity<InputState>,
   asking: bool,
   _subscriptions: Vec<Subscription>
@@ -56,7 +59,10 @@ impl HomeView {
         }
       })
       .detach();
+      let focus = cx.focus_handle();
+      window.focus(&focus, cx);
       Self {
+        focus,
         input,
         asking: false,
         _subscriptions: subscriptions
@@ -157,6 +163,14 @@ fn host_card(ix: usize, row: &HostRow, enabled: bool) -> AnyElement {
     .into_any_element()
 }
 
+impl HomeView {
+  fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.asking = true;
+    self.input.update(cx, |i, cx| i.focus(window, cx));
+    cx.notify();
+  }
+}
+
 impl Render for HomeView {
   fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let m = core(cx).model.read(cx);
@@ -189,11 +203,13 @@ impl Render for HomeView {
           .primary()
           .label("Connect…")
           .on_click(cx.listener(|this, _, window, cx| {
-            this.asking = !this.asking;
             if this.asking {
-              this.input.update(cx, |i, cx| i.focus(window, cx));
+              this.asking = false;
+              window.focus(&this.focus, cx);
+              cx.notify();
+            } else {
+              this.ask(window, cx);
             }
-            cx.notify();
           }))
       )
       .child(
@@ -327,18 +343,34 @@ impl Render for HomeView {
       )
     });
 
-    div().size_full().relative().bg(rgb(0x0c0e14)).child(
-      v_flex()
-        .absolute()
-        .inset_0()
-        .p_4()
-        .gap_3()
-        .child(header)
-        .children(address_row)
-        .children(error_banner)
-        .children(status_line)
-        .child(list)
-        .children(hosting_pill)
-    )
+    div()
+      .track_focus(&self.focus)
+      .on_action(cx.listener(|this, _: &super::AskAddress, window, cx| this.ask(window, cx)))
+      // The address field passes Escape on when it has nothing to dismiss.
+      .on_action(cx.listener(|this, _: &Escape, window, cx| {
+        if this.asking {
+          this.asking = false;
+          window.focus(&this.focus, cx);
+          cx.notify();
+        } else {
+          cx.propagate();
+        }
+      }))
+      .size_full()
+      .relative()
+      .bg(rgb(0x0c0e14))
+      .child(
+        v_flex()
+          .absolute()
+          .inset_0()
+          .p_4()
+          .gap_3()
+          .child(header)
+          .children(address_row)
+          .children(error_banner)
+          .children(status_line)
+          .child(list)
+          .children(hosting_pill)
+      )
   }
 }

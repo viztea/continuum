@@ -551,20 +551,34 @@ fn allow_virtual_display(_: &str, cx: &mut App) {
 }
 
 fn shortcuts_page() -> SettingPage {
-  SettingPage::new("Shortcuts").group(
-    SettingGroup::new()
-      .description("While a stream window is focused. They're never sent to the host.")
-      .items(SHORTCUTS.iter().map(|(key, what)| {
+  SettingPage::new("Shortcuts")
+    .group(
+      SettingGroup::new()
+        .title("While streaming")
+        .description("While a stream window is focused. They're never sent to the host.")
+        .items(SHORTCUTS.iter().map(|(key, what)| {
+          value_row(
+            &format!("shortcut-{key}"),
+            what,
+            format!("Ctrl+Alt+Shift+{key}"),
+            false,
+            None,
+            &["shortcut", "keyboard", "hotkey"]
+          )
+        }))
+    )
+    .group(SettingGroup::new().title("In Continuum's windows").items(
+      super::APP_SHORTCUTS.iter().map(|(key, what)| {
         value_row(
-          &format!("shortcut-{key}"),
+          &format!("app-shortcut-{key}"),
           what,
-          format!("Ctrl+Alt+Shift+{key}"),
+          key.to_string(),
           false,
           None,
           &["shortcut", "keyboard", "hotkey"]
         )
-      }))
-  )
+      })
+    ))
 }
 
 fn about_page() -> SettingPage {
