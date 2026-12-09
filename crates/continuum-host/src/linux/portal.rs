@@ -972,9 +972,11 @@ struct Target {
   h: f64
 }
 
-/// Injects input via libei when the portal grants it, otherwise through
-/// RemoteDesktop D-Bus calls. TODO: switch to libei
-/// (`ConnectToEIS` + `reis`) to skip a D-Bus round trip per event.
+/// Injects input via libei (`ConnectToEIS` + `reis`, see `eis.rs`) when the
+/// portal grants it: keys, buttons, relative and absolute motion, smooth
+/// scroll and wheel notches all go through EIS. RemoteDesktop D-Bus calls
+/// are the fallback (`--no-libei`, older portals, or an event EIS can't
+/// take). The virtual display's pointer is placed with KWin fake input.
 struct PortalInput {
   rt: tokio::runtime::Runtime,
   remote: RemoteDesktop,
