@@ -52,9 +52,12 @@ impl Discovery {
     Self { hosts, stop }
   }
 
-  /// Sorted by name.
+  /// Sorted by name. A host advertised on several interfaces (each
+  /// advertisement after the first renamed "name (n)") is listed once, by
+  /// its key fingerprint, with every address.
   pub fn hosts(&self) -> Vec<Host> {
-    self.hosts.lock().unwrap().values().cloned().collect()
+    let subnets = local_subnets();
+    merge(self.hosts.lock().unwrap().values().cloned(), &subnets)
   }
 }
 
@@ -112,6 +115,87 @@ fn browse(
   Ok(())
 }
 
+/// One entry per fingerprint (entries without one stay as they are): the
+/// shortest name, all addresses, best first ([`rank`]).
+fn merge(hosts: impl Iterator<Item = Host>, subnets: &[(u32, u32)]) -> Vec<Host> {
+  let mut out: Vec<Host> = Vec::new();
+  for h in hosts {
+    let same = out
+      .iter_mut()
+      .find(|o| o.fingerprint.is_some() && o.fingerprint == h.fingerprint);
+    match same {
+      Some(o) => {
+        if h.name.len() < o.name.len() {
+          o.name = h.name.clone();
+        }
+        for a in h.addresses {
+          if !o.addresses.contains(&a) {
+            o.addresses.push(a);
+          }
+        }
+      }
+      None => out.push(h)
+    }
+  }
+  for h in &mut out {
+    h.addresses.sort_by_key(|a| (rank(*a, subnets), *a));
+  }
+  out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+  out
+}
+
+/// Lower is better: IPv4 on one of this PC's subnets, other IPv4, IPv6,
+/// then VPN addresses.
+fn rank(a: IpAddr, subnets: &[(u32, u32)]) -> u8 {
+  if crate::lan::is_vpn(a) {
+    return 3;
+  }
+  match a {
+    IpAddr::V4(v4) => {
+      let ip = u32::from(v4);
+      if subnets.iter().any(|&(net, mask)| ip & mask == net & mask) {
+        0
+      } else {
+        1
+      }
+    }
+    IpAddr::V6(_) => 2
+  }
+}
+
+/// (address, netmask) of this PC's IPv4 interfaces that are up.
+fn local_subnets() -> Vec<(u32, u32)> {
+  let mut out = Vec::new();
+  let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+  // SAFETY: getifaddrs/freeifaddrs pair; the list is only read in between.
+  unsafe {
+    if libc::getifaddrs(&mut list) != 0 {
+      return out;
+    }
+    let mut p = list;
+    while !p.is_null() {
+      let ifa = &*p;
+      p = ifa.ifa_next;
+      if ifa.ifa_addr.is_null() ||
+        ifa.ifa_netmask.is_null() ||
+        ifa.ifa_flags & libc::IFF_UP as u32 == 0 ||
+        ifa.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 ||
+        (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET
+      {
+        continue;
+      }
+      let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+      let mask = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+      out.push((
+        u32::from_be(addr.sin_addr.s_addr),
+        u32::from_be(mask.sin_addr.s_addr)
+      ));
+    }
+    libc::freeifaddrs(list);
+  }
+  out
+}
+
 /// "Desk PC._continuum._udp.local." → "Desk PC".
 fn instance_name(fullname: &str) -> String {
   fullname
@@ -123,6 +207,31 @@ fn instance_name(fullname: &str) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn merges_by_fingerprint() {
+    let host = |name: &str, fp: Option<&str>, ip: &str| Host {
+      name: name.into(),
+      fingerprint: fp.map(Into::into),
+      addresses: vec![ip.parse().unwrap()],
+      port: 9870
+    };
+    let lan = (u32::from(std::net::Ipv4Addr::new(10, 0, 0, 1)), 0xffff_ff00);
+    let merged = merge(
+      [
+        host("pc (2)", Some("ab"), "172.22.0.1"),
+        host("pc", Some("ab"), "10.0.0.60"),
+        host("other", None, "10.0.0.7"),
+        host("other (2)", None, "10.0.0.8")
+      ]
+      .into_iter(),
+      &[lan]
+    );
+    assert_eq!(merged.len(), 3);
+    let pc = merged.iter().find(|h| h.fingerprint.is_some()).unwrap();
+    assert_eq!(pc.name, "pc");
+    assert_eq!(pc.dial().as_deref(), Some("10.0.0.60:9870"));
+  }
 
   #[test]
   fn names() {
