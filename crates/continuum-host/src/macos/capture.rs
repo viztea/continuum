@@ -2,10 +2,12 @@
 //! size, BGRA, cursor excluded. Each complete frame's IOSurface-backed pixel
 //! buffer is published into the [`FrameSlot`] as is (no copy), with SCK's
 //! dirty rects as damage. Idle frames (nothing changed) aren't published.
+//! While no viewer is connected the streams are stopped ([`Capture::pause`]);
+//! starting them again takes ~60 ms.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
@@ -255,7 +257,11 @@ fn display_pixels(id: CGDirectDisplayID, bounds: CGRect) -> (u32, u32) {
 pub struct Capture {
   pub displays: Vec<Display>,
   pub info: Vec<DisplayInfo>,
+  slot: FrameSlot,
   streams: Vec<(Retained<SCStream>, Retained<StreamOutput>)>,
+  /// The streams are stopped because nobody watches. Held while streams
+  /// start or stop, so pausing, resuming and restarting don't interleave.
+  paused: Mutex<bool>,
   _queues: Vec<DispatchRetained<DispatchQueue>>
 }
 
@@ -273,8 +279,82 @@ impl Capture {
       .any(|(_, o)| o.ivars().stopped.load(Ordering::Relaxed))
   }
 
+  /// Is a viewer connected?
+  pub fn watched(&self) -> bool {
+    self.slot.watched().is_some()
+  }
+
+  /// Stop every stream while no viewer is connected: SCK's work (the
+  /// WindowServer rendering each frame for us) is wasted then. What was
+  /// captured so far becomes out of date. No-op if paused or watched.
+  pub fn pause(&self) {
+    let mut paused = self.paused.lock().unwrap();
+    if *paused || self.watched() {
+      return;
+    }
+    let calls: Vec<_> = self
+      .streams
+      .iter()
+      .map(|(stream, _)| {
+        let (done, rx) = completion();
+        unsafe { stream.stopCaptureWithCompletionHandler(Some(&done)) };
+        (done, rx)
+      })
+      .collect();
+    for ((_, out), (_, rx)) in self.streams.iter().zip(&calls) {
+      if let Err(e) = wait(rx) {
+        // Already stopped (display asleep): stays stopped.
+        log::debug!("display {} stop: {e:#}", out.ivars().index);
+      }
+    }
+    *paused = true;
+    self.slot.discard();
+    log::info!("no viewer: capture paused");
+  }
+
+  /// Start the streams again for a viewer (all at once: ~60 ms to the first
+  /// frame). Each display's next frame is complete and counts as all new.
+  /// No-op unless paused.
+  pub fn resume(&self) {
+    let mut paused = self.paused.lock().unwrap();
+    if !*paused {
+      return;
+    }
+    let t0 = Instant::now();
+    let calls: Vec<_> = self
+      .streams
+      .iter()
+      .map(|(stream, _)| {
+        let (done, rx) = completion();
+        unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
+        (done, rx)
+      })
+      .collect();
+    for ((_, out), (_, rx)) in self.streams.iter().zip(&calls) {
+      let iv = out.ivars();
+      *iv.damage.lock().unwrap() = None;
+      match wait(rx) {
+        Ok(()) => iv.stopped.store(false, Ordering::Relaxed),
+        Err(e) => {
+          // Display asleep: the capture watchdog wakes it and retries.
+          log::debug!("display {} resume: {e:#}", iv.index);
+          iv.stopped.store(true, Ordering::Relaxed);
+        }
+      }
+    }
+    *paused = false;
+    log::info!(
+      "viewer connected: capture resumed in {} ms",
+      t0.elapsed().as_millis()
+    );
+  }
+
   /// Start stopped streams again; true if all run.
   pub fn restart_stopped(&self) -> bool {
+    let paused = self.paused.lock().unwrap();
+    if *paused {
+      return false; // resumed as a whole
+    }
     let mut all = true;
     for (stream, out) in &self.streams {
       let iv = out.ivars();
@@ -298,17 +378,30 @@ impl Capture {
   }
 }
 
-fn start_stream(stream: &SCStream) -> Result<()> {
+/// Where an SCStream call's outcome arrives: its error, if any.
+type Outcome = mpsc::Receiver<Option<String>>;
+
+/// A completion handler for SCStream calls, and where its outcome arrives.
+fn completion() -> (RcBlock<dyn Fn(*mut NSError)>, Outcome) {
   let (tx, rx) = mpsc::channel();
   let done = RcBlock::new(move |err: *mut NSError| {
     let _ = tx.send(unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string()));
   });
-  unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
+  (done, rx)
+}
+
+fn wait(rx: &Outcome) -> Result<()> {
   match rx.recv_timeout(Duration::from_secs(10)) {
     Ok(None) => Ok(()),
     Ok(Some(e)) => bail!("{e}"),
     Err(_) => bail!("no answer")
   }
+}
+
+fn start_stream(stream: &SCStream) -> Result<()> {
+  let (done, rx) = completion();
+  unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
+  wait(&rx)
 }
 
 /// Start one stream per display; the main display is index 0. `audio`
@@ -458,5 +551,12 @@ pub fn start(slot: &FrameSlot, fps: u32, yuv: bool, audio: Option<AudioSink>) ->
     streams.push((stream, output));
     queues.push(queue);
   }
-  Ok(Capture { displays, info, streams, _queues: queues })
+  Ok(Capture {
+    displays,
+    info,
+    slot: slot.clone(),
+    streams,
+    paused: Mutex::new(false),
+    _queues: queues
+  })
 }

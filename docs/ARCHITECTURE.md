@@ -208,6 +208,23 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
   doesn't work here: DMA-BUF-mapped frames lack exportable semaphores.
 - **Fallback:** shared-memory BGRx copied once into the frame slot. It's used if
   zero-copy init or the first imports fail, or with `--no-zero-copy`.
+- **No viewer, no full-rate import** (not yet verified on a Linux host: written
+  on a Mac without a Linux toolchain). While no viewer is connected,
+  `FrameSlot::wants` treats every display as a standby display: one import
+  (or shared-memory copy) per 500 ms instead of one per buffer. A zero-copy
+  import is ~2.5 ms of GPU work, so a screen animating at 144 Hz cost ~360 ms
+  of GPU time a second with nobody watching; now ~5 ms. The server sets the
+  state (`FrameSlot::set_watched`) when the first viewer connects and the
+  last one leaves. Skipped buffers are still dequeued and returned at once,
+  and their damage still accumulates, so the next imported frame carries all
+  change since the last one. A connecting viewer wakes the server, which
+  sends the last imported frame as its keyframe at once; the next buffer is
+  imported in full. The PipeWire streams themselves keep running (no
+  `pw_stream_set_active`), so the portal session and restore token are
+  untouched. Limitation, shared with standby displays: KWin sends buffers
+  only on damage, so a change within 500 ms of the last import that's
+  followed by a still screen is never imported, and a viewer connecting
+  later sees the screen as of that import until something changes.
 - **TODO (AMD/Intel):** `DRM_PRIME` → `VAAPI` mapping + `scale_vaapi` to NV12.
 - **Damage and static refinement** (`--refine-ms`, default 100; 0 = off):
   the host asks PipeWire for KWin's damage rects (`SPA_META_VideoDamage`,
@@ -447,6 +464,28 @@ same as on Linux.
     (`IOPMAssertionDeclareUserActivity`) at startup, holds a
     `PreventUserIdleDisplaySleep` assertion while a viewer watches (through
     `StreamHooks`), and restarts stopped streams while one does.
+  - **Paused while nobody watches.** SCK costs the WindowServer even when
+    no frame is used: with the lock screen's animated wallpaper on screen,
+    WindowServer took 26% CPU next to an idle host that kept capturing, 21%
+    with no host. Five seconds after the last viewer leaves (so a quick
+    reconnect skips the restart), the capture watchdog (`power.rs`) stops
+    every stream (`Capture::pause`). `FrameSlot::discard` then drops each
+    display's frame and marks everything captured until then stale, so the
+    server waits for a current picture instead of sending the old one. When
+    a viewer connects, the `StreamHooks` call wakes the display and starts
+    all streams at once (`Capture::resume`): running again after 69–113 ms.
+    The first frame reached the probe 84–100 ms after it started connecting,
+    against 33–38 ms while capture runs (a host's first connection also
+    creates the encoder: 148–191 ms against 113–117 ms). That's cheap enough
+    that raising `minimumFrameInterval` while idle wasn't needed. Each
+    stream's first frame is complete and counts as all changed, so lossless
+    tiles are re-sent in full. A stream that fails to start (display
+    asleep) is left to the watchdog's restart. The idle host process
+    measured 0.4–2% CPU (network and cursor timers), against 1.4–2% before,
+    and 5.5–6.5% once a viewer had come and gone: the video loop polled
+    every 200 µs for a frame nobody was waiting for. With no viewer it now
+    sleeps until a frame comes or a viewer connects (`FrameSlot::set_watched`
+    wakes it).
 - **Encode** (`vt.rs`): VideoToolbox driven directly, hardware encoder
   required. HEVC Main (H.264 High with `--codec h264`), real time, no frame
   reordering, `MaxFrameDelayCount` 0, infinite GOP with keyframes on

@@ -316,7 +316,8 @@ struct Displays {
   /// Puts viewer clipboard text on the host clipboard.
   clipboard_remote: Option<mpsc::Sender<Content>>,
   hooks: Option<Arc<dyn StreamHooks>>,
-  /// Last value given to `hooks` (outer None: never told).
+  /// What's streamed, as last told to the slot and `hooks` (outer None:
+  /// never told).
   hooks_told: Mutex<Option<Option<u32>>>
 }
 
@@ -588,14 +589,18 @@ fn net_loop(
 
     // Timers: retransmits, pings, liveness.
     let mut guard = shared.peer.lock().unwrap();
-    if let Some(h) = &displays.hooks {
+    {
       let now_streaming = guard.as_ref().map(|_| displays.slot.active());
       let mut told = displays.hooks_told.lock().unwrap();
       if *told != Some(now_streaming) {
         *told = Some(now_streaming);
-        // kscreen-doctor takes ~50 ms; keep it off the network thread.
-        let h = h.clone();
-        std::thread::spawn(move || h.streaming(now_streaming));
+        // Capture idles while no viewer is connected.
+        displays.slot.set_watched(now_streaming.is_some());
+        if let Some(h) = &displays.hooks {
+          // kscreen-doctor takes ~50 ms; keep it off the network thread.
+          let h = h.clone();
+          std::thread::spawn(move || h.streaming(now_streaming));
+        }
       }
     }
     if let Some(a) = &displays.audio_active {
@@ -1370,7 +1375,11 @@ fn video_loop(
       log::info!("encoding at most {cap} fps (the viewer's refresh)");
     }
     let tail = tail_until.is_some_and(|t| Instant::now() < t);
-    let wait = if pending {
+    let wait = if shared.peer_addr().is_none() {
+      // Nobody to send to: just keep the newest frame. A connecting viewer
+      // wakes the slot.
+      Duration::from_millis(500)
+    } else if pending {
       hold_until
         .map_or(fresh_due, |h| h.max(fresh_due))
         .saturating_duration_since(Instant::now())
@@ -1425,6 +1434,14 @@ fn video_loop(
       if let Some(old) = last.replace(f) {
         source.slot.recycle(old);
       }
+    }
+    // Capture paused while nobody watched: wait for a current frame (all of
+    // it new) rather than show the last one it saw.
+    if last.as_ref().is_some_and(|f| source.slot.is_stale(f)) &&
+      let Some(old) = last.take()
+    {
+      source.slot.recycle(old);
+      damage = None;
     }
     let Some(addr) = shared.peer_addr() else {
       // A failed encoder is reopened for the next viewer, afresh.

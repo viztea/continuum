@@ -38,7 +38,9 @@ use continuum_viewer::client::{Client, Frame, Handler, State};
 struct Probe {
   out: Option<File>,
   frames: Arc<Mutex<(u32, u32, u64)>>, // frames, keyframes, latency sum
-  tiles: Option<Canvas>
+  tiles: Option<Canvas>,
+  /// When the connection started, until the first frame arrives.
+  connecting: Option<Instant>
 }
 
 /// Lossless tiles assembled into the stream's picture.
@@ -191,6 +193,24 @@ impl Handler for Probe {
   }
 
   fn frame(&mut self, f: &Frame<'_>) {
+    if let Some(at) = self.connecting.take() {
+      // How long a connecting viewer waits for a picture, and how old that
+      // picture is (a stale one was captured long before the viewer asked).
+      eprintln!(
+        "first frame {:.1} ms after connecting ({}), captured {}",
+        at.elapsed().as_secs_f64() * 1e3,
+        if f.keyframe {
+          "keyframe"
+        } else {
+          "not a keyframe"
+        },
+        f.capture_local_us
+          .map_or("at an unknown time".into(), |c| format!(
+            "{:.1} ms before it arrived",
+            now_us().saturating_sub(c) as f64 / 1e3
+          ))
+      );
+    }
     let mut s = self.frames.lock().unwrap();
     s.0 += 1;
     s.1 += f.keyframe as u32;
@@ -218,6 +238,7 @@ fn main() -> anyhow::Result<()> {
     Probe {
       out,
       frames: frames.clone(),
+      connecting: Some(Instant::now()),
       tiles: std::env::var_os("CONTINUUM_PROBE_TILES").map(|d| {
         let dir = PathBuf::from(d);
         std::fs::create_dir_all(&dir).unwrap();
