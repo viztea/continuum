@@ -417,6 +417,15 @@ cargo test --workspace
 cargo fmt --all
 ```
 
+The Linux app's input path has an end-to-end test that runs in a nested,
+virtual KWin, so it doesn't touch your desktop:
+
+```sh
+cargo build --release -p continuum-linux -p continuum-host
+cargo build -p continuum-host --example eis_inject
+apps/linux/tests/input_e2e.sh
+```
+
 `cargo fmt` uses a 2-space indent; see `rustfmt.toml`.
 
 You can test on one Mac. The host streams the Mac's own screen (or a

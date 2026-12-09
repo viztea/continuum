@@ -1,0 +1,82 @@
+#!/bin/sh
+# End-to-end input test for the Linux app, without touching your desktop:
+# a nested, virtual KWin on its own session bus runs the app full screen,
+# streaming a test-pattern host that logs the input it receives; libei
+# input (examples/eis_inject.rs, through KWin's EIS interface) is typed
+# into the app, and the host's log must show the matching wire events.
+#
+#   cargo build --release -p continuum-linux -p continuum-host
+#   cargo build -p continuum-host --example eis_inject
+#   apps/linux/tests/input_e2e.sh
+set -eu
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+out=$(mktemp -d)
+export out root
+echo "logs in $out"
+
+dbus-run-session -- sh -c '
+  kwin_wayland --virtual --socket continuum-e2e --width 1280 --height 800 \
+    --no-lockscreen --no-global-shortcuts --no-kactivities > "$out/kwin.log" 2>&1 &
+  kwin=$!
+  for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/continuum-e2e" ] && break; sleep 0.1; done
+  RUST_LOG=info,continuum_host::input=debug "$root/target/release/continuum-host" \
+    --source testpattern --trust-any --no-mdns --no-audio --no-clipboard \
+    --bind 127.0.0.1:9879 > "$out/host.log" 2>&1 &
+  host=$!
+  sleep 1
+  WAYLAND_DISPLAY=continuum-e2e XDG_CONFIG_HOME="$out/cfg" CONTINUUM_FULLSCREEN=1 \
+    "$root/target/release/continuum" 127.0.0.1:9879 > "$out/app.log" 2>&1 &
+  app=$!
+  sleep 5
+  "$root/target/debug/examples/eis_inject" 640 400 > "$out/inject.log" 2>&1 || true
+  sleep 1
+  kill $app; sleep 1; kill $host $kwin 2>/dev/null || true
+' > "$out/session.log" 2>&1
+
+# The wire events, in order, without timestamps or pointer positions.
+grep -o "input .*" "$out/host.log" | sed -E "s/MoveAbs \{.*\}/MoveAbs/; s/MoveRel \{.*\}/MoveRel/" \
+  | uniq > "$out/events.txt"
+cat > "$out/expected.txt" <<'EXPECTED'
+input ReleaseAll
+input MoveAbs
+input Button { button: Left, down: true }
+input Button { button: Left, down: false }
+input Key { usage: 4, down: true }
+input Key { usage: 4, down: false }
+input Key { usage: 225, down: true }
+input Key { usage: 5, down: true }
+input Key { usage: 5, down: false }
+input Key { usage: 225, down: false }
+input Key { usage: 40, down: true }
+input Key { usage: 40, down: false }
+input Scroll { dx: 0.0, dy: 120.0, precise: false }
+input Scroll { dx: 0.0, dy: 15.0, precise: true }
+input Key { usage: 224, down: true }
+input Key { usage: 226, down: true }
+input Key { usage: 225, down: true }
+input Key { usage: 225, down: false }
+input Key { usage: 226, down: false }
+input Key { usage: 224, down: false }
+input Key { usage: 224, down: true }
+input Key { usage: 226, down: true }
+input Key { usage: 225, down: true }
+input Key { usage: 225, down: false }
+input Key { usage: 226, down: false }
+input Key { usage: 224, down: false }
+input MoveRel
+input Key { usage: 224, down: true }
+input Key { usage: 226, down: true }
+input Key { usage: 225, down: true }
+input Key { usage: 225, down: false }
+input Key { usage: 226, down: false }
+input Key { usage: 224, down: false }
+EXPECTED
+# ReleaseAll (focus changes, closing) depends on timing: not compared.
+grep -v '^input ReleaseAll$' "$out/expected.txt" > "$out/expected.cmp"
+grep -v '^input ReleaseAll$' "$out/events.txt" > "$out/events.cmp"
+if diff -u "$out/expected.cmp" "$out/events.cmp"; then
+  echo "PASS: every injected event reached the host as expected"
+else
+  echo "FAIL: see the diff above and $out"
+  exit 1
+fi

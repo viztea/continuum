@@ -206,6 +206,7 @@ fn run(
     inhibitor: None,
     seat_handle: None,
     mods: Modifiers::default(),
+    swallowed: Vec::new(),
     enter_serial: 0,
     pointer_inside: false,
     remote_cursor: None,
@@ -311,6 +312,8 @@ struct State {
   inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
   seat_handle: Option<wl_seat::WlSeat>,
   mods: Modifiers,
+  /// Keys pressed as local shortcuts: their releases stay local too.
+  swallowed: Vec<u32>,
   enter_serial: u32,
   pointer_inside: bool,
   remote_cursor: Option<RemoteCursor>,
@@ -847,6 +850,8 @@ impl KeyboardHandler for State {
     event: KeyEvent
   ) {
     if self.hotkey(event.raw_code) {
+      // Its release mustn't reach the host either.
+      self.swallowed.push(event.raw_code);
       return;
     }
     if let Some(usage) = u16::try_from(event.raw_code).ok().and_then(evdev_to_hid) {
@@ -865,6 +870,10 @@ impl KeyboardHandler for State {
     &mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32,
     event: KeyEvent
   ) {
+    if let Some(i) = self.swallowed.iter().position(|&c| c == event.raw_code) {
+      self.swallowed.swap_remove(i);
+      return;
+    }
     if let Some(usage) = u16::try_from(event.raw_code).ok().and_then(evdev_to_hid) {
       self.send(InputEvent::Key { usage, down: false });
     }
@@ -960,14 +969,9 @@ impl RelativePointerHandler for State {
     event: RelativeMotionEvent
   ) {
     if self.locked.is_some() {
-      // Logical units → host pixels at the video's scale.
-      let k = self
-        .video_rect()
-        .map_or(1.0, |r| self.video.0.max(1) as f64 / r.2.max(1.0));
-      self.send(InputEvent::MoveRel {
-        dx: (event.delta.0 * k) as f32,
-        dy: (event.delta.1 * k) as f32
-      });
+      // As the Mac app sends them: the compositor's (accelerated) deltas,
+      // unscaled, so the feel doesn't change with the window's size.
+      self.send(InputEvent::MoveRel { dx: event.delta.0 as f32, dy: event.delta.1 as f32 });
     }
   }
 }

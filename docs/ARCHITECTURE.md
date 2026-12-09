@@ -944,14 +944,30 @@ stays MPL-2.0.
 - Local shortcuts are Ctrl+Alt+Shift + key (F, 1–9, S, L, A, C, 0, D, Q),
   the Mac's ⌃⌥⌘ set.
 - Pointer: absolute positions normalized to the video rectangle. Pointer
-  lock (Ctrl+Alt+Shift+L) uses `zwp_locked_pointer_v1` and sends relative
-  motion, scaled from logical units to host pixels.
+  lock (Ctrl+Alt+Shift+L) uses `zwp_locked_pointer_v1` and sends the
+  relative-pointer deltas unscaled, as the Mac app does.
+- A local shortcut's key release stays local too (it used to reach the
+  host as a key-up it never saw pressed).
 - Scroll: wheels send `value120` (120 per notch), touchpads send pixels
   (`precise`), both positive = down as Wayland reports them, which is what
   the host expects. Settings: reverse, touchpad speed.
 - "Send system shortcuts to the host": keyboard-shortcuts-inhibit on the
   stream surface while it has focus.
 - Keyboard focus lost: `ReleaseAll`.
+
+### Testing input end to end
+
+`apps/linux/tests/input_e2e.sh` runs a nested, virtual KWin
+(`kwin_wayland --virtual`) on its own session bus, so nothing reaches the
+desktop you're using. The app runs full screen in it, streaming a
+test-pattern host whose input sink logs every event. `eis_inject` (a
+`continuum-host` example) connects to that KWin's EIS interface
+(`org.kde.KWin.EIS.RemoteDesktop.connectToEIS`, as krdp does) and moves,
+clicks, types a, Shift+b and Enter, scrolls a wheel notch and 15 px,
+presses Ctrl+Alt+Shift+S (local), then locks the pointer and moves it
+relatively. The host must log exactly the matching HID usages, buttons,
+scrolls and relative moves, and nothing for the local shortcuts. It
+passes.
 
 ### Hosting
 

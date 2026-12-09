@@ -330,7 +330,9 @@ impl App {
       stream,
       on_action: Arc::new(|a| post(move |app| app.tray_action(a)))
     };
-    match item.spawn() {
+    // Registers whenever a tray host is there: at login Continuum may start
+    // before Plasma's panel.
+    match item.assume_sni_available(true).spawn() {
       Ok(h) => *tray = Some(h),
       Err(e) => log::warn!("tray item: {e}")
     }

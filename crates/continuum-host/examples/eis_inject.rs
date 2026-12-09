@@ -1,0 +1,243 @@
+//! Test aid: inject input into a KWin session through its EIS interface
+//! (`org.kde.KWin.EIS.RemoteDesktop.connectToEIS`), the way krdp does.
+//! Used to drive the Linux viewer end to end inside a nested, virtual KWin
+//! with its own session bus (see `apps/linux/tests/input_e2e.sh`); never
+//! point it at a desktop you're using.
+//!
+//! Moves the pointer to (x, y), clicks, types "ab" (a with Shift held for
+//! b), presses Enter, scrolls one wheel notch down and a little smoothly,
+//! then presses Ctrl+Alt+Shift+S (a local viewer shortcut).
+//!
+//! ```sh
+//! cargo run -p continuum-host --example eis_inject -- 640 400
+//! ```
+
+#[cfg(target_os = "linux")]
+#[allow(deprecated)] // zvariant::OwnedFd: what this zbus deserializes into
+fn main() -> anyhow::Result<()> {
+  use std::os::fd::OwnedFd;
+  use std::os::unix::net::UnixStream;
+  use std::time::{Duration, Instant};
+
+  use ashpd::zbus;
+  use reis::ei;
+  use reis::event::{DeviceCapability, EiEvent};
+
+  let args: Vec<f32> = std::env::args()
+    .skip(1)
+    .filter_map(|a| a.parse().ok())
+    .collect();
+  let (x, y) = (
+    *args.first().unwrap_or(&640.0),
+    *args.get(1).unwrap_or(&400.0)
+  );
+
+  // Keyboard (1) | pointer (2), as the portal's device types.
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()?;
+  let fd: zbus::zvariant::OwnedFd = rt.block_on(async {
+    let conn = zbus::Connection::session().await?;
+    let reply = conn
+      .call_method(
+        Some("org.kde.KWin"),
+        "/org/kde/KWin/EIS/RemoteDesktop",
+        Some("org.kde.KWin.EIS.RemoteDesktop"),
+        "connectToEIS",
+        &(3i32,)
+      )
+      .await?;
+    let (fd, _cookie): (zbus::zvariant::OwnedFd, i32) = reply.body().deserialize()?;
+    anyhow::Ok(fd)
+  })?;
+  let fd: OwnedFd = fd.into();
+  let context = ei::Context::new(UnixStream::from(fd))?;
+  let (connection, mut events) =
+    context.handshake_blocking("continuum-test", ei::handshake::ContextType::Sender)?;
+
+  // Wait for resumed devices with the capabilities we need.
+  let mut devices: Vec<reis::event::Device> = Vec::new();
+  let mut resumed = std::collections::HashSet::new();
+  let deadline = Instant::now() + Duration::from_secs(5);
+  let wanted = [
+    DeviceCapability::PointerAbsolute,
+    DeviceCapability::Button,
+    DeviceCapability::Keyboard,
+    DeviceCapability::Scroll
+  ];
+  let ready = |devices: &[reis::event::Device], resumed: &std::collections::HashSet<ei::Device>| {
+    wanted.iter().all(|c| {
+      devices
+        .iter()
+        .any(|d| d.has_capability(*c) && resumed.contains(d.device()))
+    })
+  };
+  while !ready(&devices, &resumed) {
+    if Instant::now() > deadline {
+      anyhow::bail!("EIS devices didn't appear");
+    }
+    match events.next() {
+      Some(Ok(EiEvent::SeatAdded(s))) => {
+        s.seat.bind_capabilities(
+          DeviceCapability::Pointer |
+            DeviceCapability::PointerAbsolute |
+            DeviceCapability::Keyboard |
+            DeviceCapability::Button |
+            DeviceCapability::Scroll
+        );
+        connection.flush()?;
+      }
+      Some(Ok(EiEvent::DeviceAdded(d))) => devices.push(d.device),
+      Some(Ok(EiEvent::DeviceResumed(d))) => {
+        resumed.insert(d.device.device().clone());
+      }
+      Some(Ok(_)) => {}
+      Some(Err(e)) => anyhow::bail!("EIS: {e}"),
+      None => anyhow::bail!("EIS closed")
+    }
+  }
+  let find = |c| {
+    devices
+      .iter()
+      .find(|d| d.has_capability(c))
+      .unwrap()
+      .clone()
+  };
+  let (abs, buttons, keyboard, scroll) = (
+    find(DeviceCapability::PointerAbsolute),
+    find(DeviceCapability::Button),
+    find(DeviceCapability::Keyboard),
+    find(DeviceCapability::Scroll)
+  );
+
+  let mut sequence = 1;
+  let now_us = || {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+  };
+  let mut emit =
+    |d: &reis::event::Device, f: &dyn Fn(&reis::event::Device)| -> anyhow::Result<()> {
+      let serial = connection.serial();
+      d.device().start_emulating(serial, sequence);
+      sequence += 1;
+      f(d);
+      d.device().frame(serial, now_us());
+      d.device().stop_emulating(serial);
+      connection.flush()?;
+      std::thread::sleep(Duration::from_millis(120));
+      Ok(())
+    };
+  let key = |code: u32, down: bool| {
+    move |d: &reis::event::Device| {
+      d.interface::<ei::Keyboard>().unwrap().key(
+        code,
+        if down {
+          ei::keyboard::KeyState::Press
+        } else {
+          ei::keyboard::KeyState::Released
+        }
+      )
+    }
+  };
+
+  println!("move to {x},{y}");
+  emit(&abs, &|d| {
+    d.interface::<ei::PointerAbsolute>()
+      .unwrap()
+      .motion_absolute(x, y)
+  })?;
+  println!("click");
+  for down in [true, false] {
+    emit(&buttons, &|d| {
+      d.interface::<ei::Button>().unwrap().button(
+        0x110,
+        if down {
+          ei::button::ButtonState::Press
+        } else {
+          ei::button::ButtonState::Released
+        }
+      )
+    })?;
+  }
+  println!("type a, Shift+b, Enter");
+  const A: u32 = 30;
+  const B: u32 = 48;
+  const SHIFT: u32 = 42;
+  const ENTER: u32 = 28;
+  for (code, down) in [
+    (A, true),
+    (A, false),
+    (SHIFT, true),
+    (B, true),
+    (B, false),
+    (SHIFT, false),
+    (ENTER, true),
+    (ENTER, false)
+  ] {
+    emit(&keyboard, &key(code, down))?;
+  }
+  println!("scroll: one notch down, then 15 px");
+  emit(&scroll, &|d| {
+    d.interface::<ei::Scroll>().unwrap().scroll_discrete(0, 120)
+  })?;
+  emit(&scroll, &|d| {
+    let s = d.interface::<ei::Scroll>().unwrap();
+    s.scroll(0.0, 15.0);
+    s.scroll_stop(0, 1, 0);
+  })?;
+  println!("Ctrl+Alt+Shift+S");
+  const CTRL: u32 = 29;
+  const ALT: u32 = 56;
+  const S: u32 = 31;
+  for (code, down) in [
+    (CTRL, true),
+    (ALT, true),
+    (SHIFT, true),
+    (S, true),
+    (S, false),
+    (SHIFT, false),
+    (ALT, false),
+    (CTRL, false)
+  ] {
+    emit(&keyboard, &key(code, down))?;
+  }
+  println!("pointer lock (Ctrl+Alt+Shift+L), relative motion 3 × (10, 5), unlock");
+  const L: u32 = 38;
+  let hotkey = |emit: &mut dyn FnMut(
+    &reis::event::Device,
+    &dyn Fn(&reis::event::Device)
+  ) -> anyhow::Result<()>,
+                code: u32|
+   -> anyhow::Result<()> {
+    for (c, down) in [
+      (CTRL, true),
+      (ALT, true),
+      (SHIFT, true),
+      (code, true),
+      (code, false),
+      (SHIFT, false),
+      (ALT, false),
+      (CTRL, false)
+    ] {
+      emit(&keyboard, &key(c, down))?;
+    }
+    Ok(())
+  };
+  hotkey(&mut emit, L)?;
+  std::thread::sleep(Duration::from_millis(300));
+  let rel = find(DeviceCapability::Pointer);
+  for _ in 0..3 {
+    emit(&rel, &|d| {
+      d.interface::<ei::Pointer>()
+        .unwrap()
+        .motion_relative(10.0, 5.0)
+    })?;
+  }
+  hotkey(&mut emit, L)?;
+  println!("done");
+  Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
