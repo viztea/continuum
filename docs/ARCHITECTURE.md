@@ -1031,6 +1031,13 @@ relatively. The host must log exactly the matching HID usages, buttons,
 scrolls and relative moves, and nothing for the local shortcuts. It
 passes.
 
+`apps/linux/tests/clipboard_e2e.sh` runs two nested KWins: one for a
+test-pattern host using that session's clipboard
+(`CONTINUUM_TESTPATTERN_CLIPBOARD`, the host's `ext_data_control_v1`
+clipboard), one for the app streaming it. Text copied on either side
+(the `wl_copy` example) must paste on the other (`wl_paste`). It passes,
+both ways.
+
 `apps/linux/tests/hosting_e2e.sh` does the same for hosting, with
 stand-in notification and tray servers on that session bus
 (`fake_notifyd.py`, which clicks "Accept new viewers", and

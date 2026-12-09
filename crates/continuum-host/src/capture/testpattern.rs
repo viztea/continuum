@@ -44,10 +44,22 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
     displays: super::DisplayRegistry::new(displays),
     virtual_display: None,
     audio: None,
-    clipboard: None,
+    // CONTINUUM_TESTPATTERN_CLIPBOARD (Linux): this Wayland session's
+    // clipboard, as the screen sources have, for testing clipboard sync.
+    clipboard: test_clipboard(),
     hooks: None,
     cursor: None
   }
+}
+
+#[cfg(target_os = "linux")]
+fn test_clipboard() -> Option<super::clipboard::ClipboardChannel> {
+  std::env::var_os("CONTINUUM_TESTPATTERN_CLIPBOARD").and_then(|_| crate::linux::clipboard::start())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn test_clipboard() -> Option<super::clipboard::ClipboardChannel> {
+  None
 }
 
 fn run(slot: FrameSlot, sizes: &[(u32, u32)], fps: u32) {
