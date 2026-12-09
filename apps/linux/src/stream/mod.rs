@@ -1,0 +1,374 @@
+//! One stream: the viewer core's client, its window, decode, presentation,
+//! audio and clipboard.
+//!
+//! Threads: the client's network thread decodes each frame as it completes
+//! (like the Mac app) and hands the picture to the render thread, which
+//! keeps only the newest. The window thread owns the Wayland connection and
+//! forwards input straight to the client.
+
+mod audio;
+mod clipboard;
+mod decode;
+mod render;
+mod window;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use continuum_core::now_us;
+use continuum_core::wire::{CursorState, DisplayList, StreamConfig};
+use continuum_viewer::client::{Client, CursorShape, Frame, Handler, State};
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
+
+use self::decode::Decoder;
+use self::render::TileOp;
+use self::window::WinCmd;
+use crate::settings::{self, Settings};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Display {
+  pub id: u32,
+  pub name: String,
+  pub width: u32,
+  pub height: u32,
+  pub is_virtual: bool
+}
+
+/// What a stream tells the app (from any thread).
+pub enum Event {
+  /// Connected; the host's key fingerprint.
+  Connected(String),
+  Displays(Vec<Display>, u32),
+  /// The connection ended: why, if it wasn't asked for.
+  Ended(Option<String>),
+  /// Closed by the user (window closed, shortcut).
+  Disconnect,
+  Quit
+}
+
+pub type Events = Arc<dyn Fn(Event) + Send + Sync>;
+
+pub struct Stream {
+  client: Arc<Client>,
+  shared: Arc<render::Shared>,
+  window: window::WindowThread,
+  audio: audio::Audio,
+  clipboard: clipboard::ClipboardSync
+}
+
+impl Stream {
+  /// Open the window and connect to `dial` ("host:port"). `title` names
+  /// the host in the window title.
+  pub fn open(dial: &str, title: &str, events: Events) -> Result<Self> {
+    let shared = Arc::new(render::Shared::default());
+    let stats = Arc::new(Stats::new());
+    let window = window::spawn(
+      title.to_string(),
+      shared.clone(),
+      stats.clone(),
+      events.clone()
+    )?;
+    let clipboard = clipboard::ClipboardSync::start();
+    let s = settings::get();
+    let net = Net {
+      decoder: None,
+      shared: shared.clone(),
+      win: window.tx.clone(),
+      events,
+      stats,
+      clipboard: clipboard.sender(),
+      tiles: s.lossless_tiles,
+      last_keyframe_request: 0,
+      failing_since: 0,
+      last_error_log: 0
+    };
+    let client = match Client::connect(dial, &settings::config_dir(), net) {
+      Ok(c) => Arc::new(c),
+      Err(e) => {
+        let _ = window.tx.send(WinCmd::Close);
+        let _ = window.thread.join();
+        return Err(e);
+      }
+    };
+    let _ = window.tx.send(WinCmd::Client(client.clone()));
+    clipboard.attach(client.clone());
+    let audio = audio::Audio::start(client.clone());
+    Ok(Self { client, shared, window, audio, clipboard })
+  }
+
+  /// Connected: apply the audio and clipboard settings.
+  pub fn connected(&self) {
+    self.apply(&settings::get());
+  }
+
+  /// Live settings: mute, clipboard sync, smooth presentation.
+  pub fn apply(&self, s: &Settings) {
+    self.client.set_audio_enabled(!s.audio_muted);
+    self.audio.set_playing(!s.audio_muted);
+    self.client.set_clipboard_sync(s.clipboard_sync);
+    self.clipboard.set_enabled(s.clipboard_sync);
+    self.shared.update(|p| p.smooth = Some(s.smooth_present));
+  }
+
+  /// Close the window and disconnect (blocks briefly; call off the UI
+  /// thread).
+  pub fn close(self) {
+    let _ = self.window.tx.send(WinCmd::Close);
+    let _ = self.window.thread.join();
+    self.audio.stop();
+    self.clipboard.stop();
+    // The last reference: joins the network thread.
+    drop(self.client);
+  }
+}
+
+/// The client's callbacks, on its network thread.
+struct Net {
+  decoder: Option<Decoder>,
+  shared: Arc<render::Shared>,
+  win: Sender<WinCmd>,
+  events: Events,
+  stats: Arc<Stats>,
+  clipboard: std::sync::mpsc::Sender<clipboard::Msg>,
+  tiles: bool,
+  last_keyframe_request: u64,
+  /// First decode failure of the current run (0 = decoding fine).
+  failing_since: u64,
+  last_error_log: u64
+}
+
+impl Net {
+  fn request_keyframe(&mut self, now: u64) {
+    if now.saturating_sub(self.last_keyframe_request) > 100_000 {
+      self.last_keyframe_request = now;
+      let _ = self.win.send(WinCmd::RequestKeyframe);
+    }
+  }
+}
+
+impl Handler for Net {
+  fn state(&mut self, state: State, message: &str) {
+    match state {
+      State::Connecting => {}
+      State::Connected => (self.events)(Event::Connected(message.to_string())),
+      State::Disconnected => (self.events)(Event::Ended(
+        (message != "closed").then(|| format!("Disconnected: {message}"))
+      )),
+      State::Failed => (self.events)(Event::Ended(Some(message.to_string())))
+    }
+  }
+
+  fn stream_config(&mut self, c: StreamConfig) {
+    log::info!("stream {}x{}@{} {:?}", c.width, c.height, c.fps, c.codec);
+    let (w, h) = (c.width as u32, c.height as u32);
+    let _ = self.win.send(WinCmd::VideoSize(w, h));
+    self.shared.update(|p| p.stream_size = Some((w, h)));
+  }
+
+  fn displays(&mut self, list: &DisplayList) {
+    let displays: Vec<Display> = list
+      .displays
+      .iter()
+      .map(|d| Display {
+        id: d.id,
+        name: d.name.clone(),
+        width: d.width,
+        height: d.height,
+        is_virtual: d.is_virtual
+      })
+      .collect();
+    let _ = self
+      .win
+      .send(WinCmd::Displays(displays.clone(), list.active));
+    (self.events)(Event::Displays(displays, list.active));
+  }
+
+  fn cursor_shape(&mut self, s: &CursorShape) {
+    let _ = self.win.send(WinCmd::CursorShape {
+      width: s.width as u32,
+      height: s.height as u32,
+      hot: (s.hot_x as u32, s.hot_y as u32),
+      bgra: s.bgra.clone()
+    });
+  }
+
+  fn cursor_state(&mut self, s: CursorState) {
+    let _ = self.win.send(WinCmd::CursorVisible(s.visible));
+  }
+
+  fn clipboard(&mut self, kind: u8, data: &[u8]) {
+    let _ = self
+      .clipboard
+      .send(clipboard::Msg::FromHost(kind, data.to_vec()));
+  }
+
+  fn wants_tiles(&self) -> bool {
+    self.tiles
+  }
+
+  fn tile(&mut self, x: u32, y: u32, w: u32, h: u32, bgra: &[u8]) {
+    let bgra = bgra.to_vec();
+    self
+      .shared
+      .update(|p| p.tiles.push(TileOp::Set { x, y, w, h, bgra }));
+  }
+
+  fn drop_tiles(&mut self, tiles: Option<&[(u8, u8)]>) {
+    let list = tiles.map(<[_]>::to_vec).unwrap_or_default();
+    self.shared.update(|p| p.tiles.push(TileOp::Drop(list)));
+  }
+
+  fn frame(&mut self, f: &Frame<'_>) {
+    if self.decoder.as_ref().is_none_or(|d| d.codec() != f.codec) {
+      match Decoder::new(f.codec) {
+        Ok(d) => {
+          self.stats.set_decoder(d.hw().name());
+          self.decoder = Some(d);
+        }
+        Err(e) => {
+          log::error!("{e:#}");
+          (self.events)(Event::Ended(Some(format!("Can't decode this stream: {e}"))));
+          return;
+        }
+      }
+    }
+    let dec = self.decoder.as_mut().unwrap();
+    let start = now_us();
+    match dec.decode(&f.au.to_annexb(), f.keyframe) {
+      Ok(Some(picture)) => {
+        self.failing_since = 0;
+        let now = now_us();
+        let us = now - start;
+        self.stats.decoded(us);
+        let _ = self.win.send(WinCmd::DecodeTime(us));
+        let capture = f.capture_local_us.unwrap_or(0);
+        self.shared.update(|p| {
+          if p.picture.replace((picture, capture, now)).is_some() {
+            p.skipped += 1;
+          }
+        });
+      }
+      Ok(None) => {}
+      Err(e) => {
+        let now = now_us();
+        self.stats.decode_failed();
+        if now.saturating_sub(self.last_error_log) > 2_000_000 {
+          self.last_error_log = now;
+          log::debug!("frame {}: {e:#}", f.frame_id);
+        }
+        // Self-healing stream: damage after a loss clears with the next
+        // refresh wave, so only escalate to a keyframe if decoding stays
+        // broken for a while (or can't start at all).
+        if f.refresh && dec.primed() {
+          if self.failing_since == 0 {
+            self.failing_since = now;
+          }
+          if now - self.failing_since < 500_000 {
+            return;
+          }
+        }
+        self.request_keyframe(now);
+      }
+    }
+  }
+}
+
+/// Stats for the window title (Ctrl+Alt+Shift+S) and `CONTINUUM_LOG_STATS`.
+pub struct Stats {
+  pub log: bool,
+  frames: AtomicU64,
+  decode_sum: AtomicU64,
+  decode_errors: AtomicU64,
+  inner: Mutex<StatsInner>
+}
+
+#[derive(Default)]
+struct StatsInner {
+  decoder: String,
+  line: String,
+  last_at: u64,
+  last_lost: u32
+}
+
+impl Stats {
+  fn new() -> Self {
+    Self {
+      log: std::env::var_os("CONTINUUM_LOG_STATS").is_some(),
+      frames: AtomicU64::new(0),
+      decode_sum: AtomicU64::new(0),
+      decode_errors: AtomicU64::new(0),
+      inner: Mutex::default()
+    }
+  }
+
+  fn set_decoder(&self, name: &str) {
+    self.inner.lock().unwrap().decoder = name.to_string();
+  }
+
+  fn decoded(&self, us: u64) {
+    self.frames.fetch_add(1, Ordering::Relaxed);
+    self.decode_sum.fetch_add(us, Ordering::Relaxed);
+  }
+
+  fn decode_failed(&self) {
+    self.decode_errors.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn line(&self) -> String {
+    self.inner.lock().unwrap().line.clone()
+  }
+
+  /// Recompute the line once a second.
+  pub fn tick(&self, client: Option<&Client>, shared: &render::Shared) {
+    let now = now_us();
+    let mut inner = self.inner.lock().unwrap();
+    if now.saturating_sub(inner.last_at) < 1_000_000 {
+      return;
+    }
+    let secs = if inner.last_at > 0 {
+      (now - inner.last_at) as f64 / 1e6
+    } else {
+      1.0
+    };
+    inner.last_at = now;
+    let Some(c) = client else { return };
+    let s = c.stats();
+    let frames = self.frames.swap(0, Ordering::Relaxed).max(1);
+    let decode_ms = self.decode_sum.swap(0, Ordering::Relaxed) as f64 / frames as f64 / 1000.0;
+    let errors = self.decode_errors.swap(0, Ordering::Relaxed);
+    let mut lat = std::mem::take(&mut *shared.latencies.lock().unwrap());
+    lat.sort_unstable();
+    let present = if lat.is_empty() {
+      "–".to_string()
+    } else {
+      format!(
+        "{:.1} ms (p95 {:.1})",
+        lat.iter().sum::<u64>() as f64 / lat.len() as f64 / 1000.0,
+        lat[lat.len() * 95 / 100] as f64 / 1000.0
+      )
+    };
+    let lost = s.frames_lost.wrapping_sub(inner.last_lost) as f64 / secs;
+    inner.last_lost = s.frames_lost;
+    let skipped = std::mem::take(&mut shared.pending.lock().unwrap().skipped);
+    let target = c.target_bitrate();
+    let target = if target > 0 {
+      format!(" (target {:.1})", target as f64 / 1e6)
+    } else {
+      String::new()
+    };
+    inner.line = format!(
+      "{:.0} fps · {:.1} Mbps{target} · rtt {:.1} ms · net {:.1} ms · decode {:.1} ms ({}) · \
+       capture→present {present} · lost {lost:.0}/s · decode errors {errors} · replaced {skipped}",
+      s.fps,
+      s.mbps,
+      s.rtt_us as f64 / 1000.0,
+      s.network_latency_us as f64 / 1000.0,
+      decode_ms,
+      inner.decoder
+    );
+    if self.log {
+      log::info!("stats: {}", inner.line);
+    }
+  }
+}

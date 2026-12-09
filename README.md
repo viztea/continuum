@@ -14,6 +14,7 @@ to how the Mac presents frames, and latency is measured, not assumed.
 |---|---|
 | **Host: Linux (Wayland)** | Working. KDE Plasma and GNOME through the desktop portal; NVIDIA via direct NVENC, AMD/Intel via VAAPI |
 | **Viewer: macOS** | Working. Native AppKit/Metal app, macOS 14+ |
+| **Linux app** | First version: views and hosts. Wayland (KDE Plasma), Vulkan, FFmpeg hardware decode |
 | **Host: macOS** | Working. Built into the Mac app (Settings → Hosting), or as a command-line host. ScreenCaptureKit, VideoToolbox HEVC, macOS 14+ |
 | Host: Windows | Planned |
 
@@ -234,6 +235,37 @@ To connect straight away:
 open apps/macos/Continuum.app --args 192.168.1.20:9870
 ```
 
+### Linux app
+
+`continuum` views other hosts and hosts this PC, like the Mac app. It runs
+on Wayland; KDE Plasma is the target. You need, on top of the host's
+requirements: a Vulkan driver, `glslc` (shaderc) to build the shaders, and
+for hardware decoding FFmpeg with NVDEC (NVIDIA) or VAAPI (AMD/Intel).
+
+```sh
+cargo build --release -p continuum-linux -p continuum-host
+target/release/continuum
+```
+
+- The main window lists hosts on your network and recent ones; click one to
+  connect, or use **Connect…** for a name or address. `continuum
+  192.168.1.20:9870` connects straight away.
+- Each stream opens in its own window. Shortcuts are Ctrl+Alt+Shift + the
+  Mac's keys (F full screen, 1–9 display, S stats in the title, L pointer
+  lock, A mute, C clipboard sync, 0 reset zoom, D disconnect, Q quit).
+- **Settings → Hosting → Allow connections to this PC** runs
+  `continuum-host` (found next to `continuum`, on `PATH`, or at
+  `CONTINUUM_HOST_BIN`) in the background, with a tray item for status,
+  pairing, the fingerprint and the log. Pairing works as on the Mac: turn on
+  **Accept new viewers**, then connect.
+- If you installed the host as a systemd service (`--install-service`), it
+  stays the host: the app shows its viewers and doesn't start another one.
+- `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
+  `CONTINUUM_LOG_STATS=1` logs stats every second.
+
+Not yet: zero-copy decode (frames are copied through system memory), a
+stream HUD and display picker (use Ctrl+Alt+Shift+1–9), frame timing, AV1.
+
 ## Using the viewer
 
 Shortcuts while streaming (also in the Stream menu):
@@ -361,6 +393,7 @@ the same Mac):
 | `crates/continuum-host` | Host binary: capture, encode, input, server loop |
 | `crates/continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
 | `apps/macos` | Mac app (SwiftPM): viewer, and host through the bundled host binary |
+| `apps/linux` | Linux app (Rust, Slint, Vulkan): viewer, and host through `continuum-host` |
 | `docs/ARCHITECTURE.md` | Design and measurements |
 
 ```sh

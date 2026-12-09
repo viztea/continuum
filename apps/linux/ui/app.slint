@@ -1,0 +1,420 @@
+// Continuum for Linux: the home window (hosts on the network and recent
+// ones), Settings (searchable, same groups as the Mac app) and the host log.
+// Stream windows aren't Slint windows: they're raw Wayland surfaces that
+// Vulkan presents into (src/stream/window.rs).
+
+import { AboutSlint, Button, ComboBox, LineEdit, ListView, Palette, ScrollView, Slider, Switch } from "std-widgets.slint";
+
+export struct HostRow {
+    // A section title ("On this network", "Recent") rather than a host.
+    header: bool,
+    name: string,
+    detail: string,
+    address: string,
+    recent: bool,
+}
+
+component HostItem inherits Rectangle {
+    in property <HostRow> host;
+    in property <bool> enabled: true;
+    callback activated();
+    callback forget();
+
+    height: host.header ? 30px : 56px;
+    border-radius: 8px;
+    background: !host.header && touch.has-hover && root.enabled ? Palette.alternate-background : transparent;
+
+    if host.header: Text {
+        x: 12px;
+        y: parent.height - self.height - 4px;
+        text: host.name;
+        font-size: 11px;
+        font-weight: 600;
+        color: Palette.foreground.with-alpha(0.6);
+    }
+    if !host.header: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: host.name;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: host.detail;
+                font-size: 11px;
+                color: Palette.foreground.with-alpha(0.6);
+                overflow: elide;
+            }
+        }
+        if host.recent: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Forget";
+                clicked => { root.forget(); }
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: !host.header && root.enabled;
+        // The Forget button sits on top; keep clear of it.
+        width: host.recent ? parent.width - 90px : parent.width;
+        x: 0;
+        clicked => { root.activated(); }
+    }
+}
+
+export component HomeWindow inherits Window {
+    title: "Continuum";
+    icon: @image-url("icon.svg");
+    preferred-width: 440px;
+    preferred-height: 600px;
+    min-width: 360px;
+    min-height: 360px;
+
+    in property <[HostRow]> hosts;
+    in property <string> error;
+    // "Connecting to …" while a stream starts.
+    in property <string> status;
+    // Hosting status line (empty when hosting is off).
+    in property <string> hosting;
+    in-out property <bool> asking-address;
+
+    callback connect-address(string);
+    callback connect-host(HostRow);
+    callback forget(string);
+    callback refresh();
+    callback open-settings();
+    callback quit();
+    callback dismiss-error();
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: "Continuum";
+                font-size: 20px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Connect…";
+                primary: true;
+                clicked => {
+                    root.asking-address = !root.asking-address;
+                }
+            }
+            Button {
+                text: "Refresh";
+                clicked => { root.refresh(); }
+            }
+            Button {
+                text: "Settings";
+                clicked => { root.open-settings(); }
+            }
+            Button {
+                text: "Quit";
+                clicked => { root.quit(); }
+            }
+        }
+
+        if root.asking-address: HorizontalLayout {
+            spacing: 6px;
+            address := LineEdit {
+                placeholder-text: "Name or address, e.g. desk-pc or 192.168.1.20:9870";
+                accepted(text) => {
+                    root.connect-address(text);
+                }
+                init => { self.focus(); }
+            }
+            Button {
+                text: "Connect";
+                enabled: address.text != "";
+                clicked => { root.connect-address(address.text); }
+            }
+        }
+
+        if root.error != "": Rectangle {
+            background: #c0392b30;
+            border-radius: 8px;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 8px;
+                Text {
+                    text: root.error;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Dismiss";
+                    clicked => { root.dismiss-error(); }
+                }
+            }
+        }
+
+        if root.status != "": Text {
+            text: root.status;
+            color: Palette.foreground.with-alpha(0.7);
+        }
+
+        if root.hosts.length == 0: Rectangle {
+            vertical-stretch: 1;
+            Text {
+                text: "Looking for hosts on this network…\nUse Connect… to reach one by name or address.";
+                horizontal-alignment: center;
+                color: Palette.foreground.with-alpha(0.6);
+                wrap: word-wrap;
+                width: parent.width - 40px;
+            }
+        }
+        if root.hosts.length > 0: ListView {
+            vertical-stretch: 1;
+            for row in root.hosts: HostItem {
+                host: row;
+                enabled: root.status == "";
+                activated => { root.connect-host(row); }
+                forget => { root.forget(row.address); }
+            }
+        }
+
+        if root.hosting != "": Text {
+            text: root.hosting;
+            font-size: 11px;
+            color: Palette.foreground.with-alpha(0.6);
+            overflow: elide;
+        }
+    }
+}
+
+// One row of a settings page. Kinds:
+// 0 section title (`title`, `help` as its footer note)
+// 1 switch, 2 choice (`options`, `index`), 3 text field (`text`),
+// 4 slider (`value` in `min`..`max`), 5 value (`text`, plus a button when
+// `button` is set), 6 note (`help`).
+export struct SettingRow {
+    kind: int,
+    key: string,
+    title: string,
+    help: string,
+    checked: bool,
+    options: [string],
+    index: int,
+    text: string,
+    placeholder: string,
+    value: float,
+    min: float,
+    max: float,
+    button: string,
+    warn: bool,
+}
+
+component SettingItem inherits VerticalLayout {
+    in-out property <SettingRow> setting;
+    callback toggled(string, bool);
+    callback chosen(string, int);
+    callback edited(string, string);
+    callback slid(string, float);
+    callback action(string, string);
+
+    padding-top: setting.kind == 0 ? 14px : 4px;
+    padding-bottom: 4px;
+
+    if setting.kind == 0: Text {
+        text: setting.title;
+        font-size: 13px;
+        font-weight: 700;
+    }
+    if setting.kind == 6: Text {
+        text: setting.help;
+        wrap: word-wrap;
+        font-size: 11px;
+        color: Palette.foreground.with-alpha(0.65);
+    }
+    if setting.kind >= 1 && setting.kind <= 5: HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: setting.title;
+                wrap: word-wrap;
+            }
+            if setting.help != "": Text {
+                text: setting.help;
+                wrap: word-wrap;
+                font-size: 11px;
+                color: Palette.foreground.with-alpha(0.65);
+            }
+        }
+        if setting.kind == 1: Switch {
+            checked <=> setting.checked;
+            toggled => { root.toggled(setting.key, self.checked); }
+        }
+        if setting.kind == 2: ComboBox {
+            min-width: 150px;
+            model: setting.options;
+            current-index <=> setting.index;
+            selected => { root.chosen(setting.key, self.current-index); }
+        }
+        if setting.kind == 3: LineEdit {
+            min-width: 200px;
+            text <=> setting.text;
+            placeholder-text: setting.placeholder;
+            edited(t) => { root.edited(setting.key, t); }
+        }
+        if setting.kind == 4: HorizontalLayout {
+            spacing: 6px;
+            Slider {
+                min-width: 160px;
+                minimum: setting.min;
+                maximum: setting.max;
+                value <=> setting.value;
+                changed(v) => { root.slid(setting.key, v); }
+            }
+            Text {
+                text: round(setting.value * 100) / 100 + "×";
+                vertical-alignment: center;
+                min-width: 40px;
+            }
+        }
+        if setting.kind == 5: HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Text {
+                text: setting.text;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                wrap: word-wrap;
+                max-width: 300px;
+                color: setting.warn ? #e74c3c : Palette.foreground.with-alpha(0.8);
+            }
+            if setting.button != "": Button {
+                text: setting.button;
+                clicked => { root.action(setting.key, setting.text); }
+            }
+        }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "Settings";
+    icon: @image-url("icon.svg");
+    preferred-width: 720px;
+    preferred-height: 520px;
+    min-width: 560px;
+    min-height: 360px;
+
+    in property <[string]> groups;
+    in-out property <int> group;
+    in-out property <string> search;
+    in property <[SettingRow]> rows;
+    // The About page shows Slint's attribution.
+    in property <bool> about;
+
+    callback group-selected(int);
+    callback search-edited(string);
+    callback toggled(string, bool);
+    callback chosen(string, int);
+    callback edited(string, string);
+    callback slid(string, float);
+    callback action(string, string);
+
+    HorizontalLayout {
+        Rectangle {
+            width: 200px;
+            background: Palette.alternate-background;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
+                LineEdit {
+                    placeholder-text: "Search";
+                    text <=> root.search;
+                    edited(t) => { root.search-edited(t); }
+                }
+                for name[i] in root.groups: Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: i == root.group && root.search == "" ? Palette.accent-background.with-alpha(0.25) : side-touch.has-hover ? Palette.background.with-alpha(0.5) : transparent;
+                    Text {
+                        x: 10px;
+                        text: name;
+                        vertical-alignment: center;
+                        height: parent.height;
+                    }
+                    side-touch := TouchArea {
+                        clicked => { root.group-selected(i); }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+        ScrollView {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 18px;
+                padding-top: 6px;
+                spacing: 2px;
+                alignment: start;
+                for row in root.rows: SettingItem {
+                    setting <=> row;
+                    toggled(k, v) => { root.toggled(k, v); }
+                    chosen(k, v) => { root.chosen(k, v); }
+                    edited(k, v) => { root.edited(k, v); }
+                    slid(k, v) => { root.slid(k, v); }
+                    action(k, v) => { root.action(k, v); }
+                }
+                if root.about: AboutSlint {
+                    max-height: 200px;
+                }
+            }
+        }
+    }
+}
+
+export component LogWindow inherits Window {
+    title: "Host Log";
+    icon: @image-url("icon.svg");
+    preferred-width: 760px;
+    preferred-height: 420px;
+    min-width: 400px;
+    min-height: 200px;
+
+    in property <[string]> lines;
+    callback copy-all();
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        list := ListView {
+            vertical-stretch: 1;
+            for line in root.lines: Text {
+                text: line;
+                font-family: "monospace";
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            Button {
+                text: "Copy All";
+                clicked => { root.copy-all(); }
+            }
+        }
+    }
+
+    changed lines => {
+        list.content-y = min(0px, list.visible-height - list.content-height - 20px);
+    }
+}

@@ -4,7 +4,8 @@ Local-first, ultra-low-latency remote desktop. No cloud, no accounts: hosts are
 discovered on the LAN over mDNS and peers authenticate each other with pinned
 Noise static keys.
 
-Targets: **host on Wayland Linux or macOS**, **viewer on macOS**.
+Targets: **host on Wayland Linux or macOS**, **viewer on macOS or Wayland
+Linux**.
 
 ```
  HOST (Linux/Wayland)                                   VIEWER (macOS)
@@ -28,6 +29,7 @@ Targets: **host on Wayland Linux or macOS**, **viewer on macOS**.
 | `crates/continuum-host` | Host binary. Capture sources (`testpattern`, `portal` on Linux, `screen` on macOS), encoders (direct NVENC, direct VideoToolbox, FFmpeg), input sinks, UDP server. |
 | `crates/continuum-viewer-ffi` | `staticlib` exposing a C ABI (`include/continuum.h`) to the Swift viewer. Owns the socket + network thread. |
 | `apps/macos/` | SwiftPM Mac app: decode, render, input capture; hosting through the bundled `continuum-host`. |
+| `apps/linux/` | Rust Linux app (`continuum`): FFmpeg decode, Vulkan presentation on a Wayland surface, input; hosting through `continuum-host`. See [Linux app](#linux-app). |
 
 ## Latency budget (target, 60–240 Hz LAN)
 
@@ -802,6 +804,182 @@ its own when AirDrop is used).
 - **Portal D-Bus calls** (`--no-libei`, or when `ConnectToEIS` isn't
   offered): NotifyKeyboardKeycode / NotifyPointer*, one D-Bus call per
   event.
+- **Never both.** Once `ConnectToEIS` has succeeded, xdg-desktop-portal
+  refuses every Notify* call for that session ("Session is not allowed to
+  call NotifyPointer methods": its notify check fails for sessions that use
+  EIS; the message is in xdg-desktop-portal 1.22 on the development PC).
+  Events EIS can't take (no resumed device with the capability, the EI
+  connection closed) used to fall back to those calls and fail. They're now
+  dropped, with a debug line at most every 5 s. A closed EI connection
+  therefore stops input until the host restarts; reconnecting needs a new
+  portal session. The journal on the development PC had no "input
+  injection failed" lines (it only reached back two days), and the one EI
+  close it recorded was followed by no input.
+
+## Linux app
+
+`apps/linux` builds `continuum`, a native Wayland app that views remote hosts
+and hosts this PC, like the Mac app. Target desktop: KDE Plasma on Wayland.
+
+### Stack
+
+| Part | Choice | Why |
+|---|---|---|
+| Language | Rust, with `continuum-viewer-ffi` as a crate (its `rlib`) | The viewer core's Rust API directly (`Client`, `Handler`): no C ABI hop |
+| Discovery | `mdns-sd` | The host's own responder; `_continuum._udp` with the `fp` TXT key |
+| Audio | `cpal` (ALSA, so PipeWire's ALSA plugin on Plasma) | The output callback pulls from the core's jitter buffer |
+| Clipboard | `arboard` with `wayland-data-control` | Works without focus; polled, fingerprints stop echoes |
+| Decode | FFmpeg, NVDEC (CUDA) on NVIDIA, VAAPI on AMD/Intel, software last | `CONTINUUM_HWDEC=cuda\|vaapi\|vulkan\|none` overrides; Vulkan Video only on request (below) |
+| Presentation | Vulkan (`ash`) on the window's `wl_surface`, MAILBOX, else IMMEDIATE, else FIFO | FIFO when Smooth presentation is on |
+| Stream window | `smithay-client-toolkit` on its own Wayland connection and thread | relative-pointer, pointer-constraints, keyboard-shortcuts-inhibit, cursor-shape, fractional-scale + viewporter |
+| Home, Settings, log | Slint (winit backend, FemtoVG renderer) | See below |
+| Tray | `ksni` (StatusNotifierItem) | Plasma's tray speaks SNI natively |
+
+**Slint over egui.** The app has to keep running with no window open (hosting
+in the tray) and reopen its windows from the tray. Slint hides and shows
+windows and keeps its event loop running without any
+(`run_event_loop_until_quit`). eframe can neither hide a window on Wayland
+(winit has no `set_visible` there) nor start a second event loop after the
+first window closes, so it would have needed a hand-written winit host.
+
+Slint's licence: Slint is offered under GPLv3, a royalty-free licence or a
+commercial one. The app uses the royalty-free licence, which allows
+proprietary and open-source desktop apps on condition of attribution: the
+About page in Settings shows Slint's `AboutSlint` badge. Continuum's own code
+stays MPL-2.0.
+
+### Threads
+
+- **UI (main):** Slint. Discovery and host status change on other threads;
+  a 300 ms timer polls them, so a chatty host log can't flood the UI.
+- **Network (`continuum-net`, from the core):** reassembly, then decode right
+  there, as the Mac app does. The decoded picture goes to the render
+  thread's latest-wins slot (`render::Pending`). A picture replaced before
+  it was drawn counts as "replaced" in the stats.
+- **Render (`stream-render`):** owns all Vulkan state. It waits for a
+  picture, tile changes or a resize, uploads the planes, draws, presents.
+  One frame in flight: the GPU work is well under a millisecond, and waiting
+  for it keeps one upload buffer.
+- **Window (`stream-window`):** its own Wayland connection, a calloop loop.
+  Input goes from here straight to `Client::send_input`. Commands from the
+  network thread (cursor shapes, keyframe requests, decode times) come in
+  over a calloop channel.
+- **Audio, clipboard:** a thread each.
+
+### Decode
+
+- Annex-B in (`AccessUnit::to_annexb`), with `AV_CODEC_FLAG_LOW_DELAY`, one
+  thread for hardware and slice threads only for software, so every packet
+  gives its picture back at once.
+- First version: the picture is copied to system memory
+  (`av_hwframe_transfer_data`) and uploaded through a staging buffer, with
+  `bufferRowLength` taken from FFmpeg's line size, so there's no repacking.
+  NV12, I420 and I444 (HEVC 4:4:4) are drawn; the matrix (BT.709/601) and
+  range come from the frame.
+- Vulkan Video (`CONTINUUM_HWDEC=vulkan`) crashes: FFmpeg creating its own
+  Vulkan device in this process calls a null pointer inside the loader
+  (`vkEnumerateInstanceExtensionProperties`), with or without implicit
+  layers, while `ffmpeg -init_hw_device vulkan` on its own works. Not
+  investigated yet; it isn't in the automatic list. Handing FFmpeg the
+  renderer's own device (the zero-copy plan below) avoids that path.
+- Errors: like the Mac app, a self-healing (intra refresh) stream keeps
+  decoding for 500 ms after a failure before asking for a keyframe;
+  otherwise it asks at once, at most every 100 ms.
+
+### Presentation
+
+- One full-screen triangle with the viewport set to the video's fitted
+  rectangle; black bars are the clear colour.
+- Lossless tiles: a BGRA image at the stream's size, alpha 1 where a tile
+  is set. Dropped tiles are cleared by copying a zeroed 64×64 block; "drop
+  all" clears the image. The shader mixes it over the video.
+- Fractional scaling: the swapchain is sized in real pixels and mapped onto
+  the logical window size with a viewport (`wp_viewporter`), from
+  `wp_fractional_scale_v1`. Without them, the integer buffer scale.
+- The host's cursor is our cursor surface (`wl_pointer.set_cursor` with an
+  shm buffer, ARGB8888, which is exactly the premultiplied BGRA the host
+  sends), scaled like the video with a viewport. With no shape from the
+  host, the compositor's default arrow (cursor-shape-v1).
+
+### Input
+
+- Keys: `wl_keyboard` reports evdev codes; `continuum_core::input::evdev`
+  (shared with the host, which maps the other way) turns them into HID
+  usages. Repeats aren't sent: the host repeats.
+- Local shortcuts are Ctrl+Alt+Shift + key (F, 1–9, S, L, A, C, 0, D, Q),
+  the Mac's ⌃⌥⌘ set.
+- Pointer: absolute positions normalized to the video rectangle. Pointer
+  lock (Ctrl+Alt+Shift+L) uses `zwp_locked_pointer_v1` and sends relative
+  motion, scaled from logical units to host pixels.
+- Scroll: wheels send `value120` (120 per notch), touchpads send pixels
+  (`precise`), both positive = down as Wayland reports them, which is what
+  the host expects. Settings: reverse, touchpad speed.
+- "Send system shortcuts to the host": keyboard-shortcuts-inhibit on the
+  stream surface while it has focus.
+- Keyboard focus lost: `ReleaseAll`.
+
+### Hosting
+
+`host_service.rs` mirrors the Mac app's `HostService`:
+
+- With "Allow connections to this PC" on, `continuum-host` runs as a child
+  with `CONTINUUM_EXIT_WITH_PARENT=1`, from `CONTINUUM_HOST_BIN`, next to
+  `continuum`, or on `PATH`. It restarts with backoff (1 s doubling to 30 s)
+  if it exits. Settings changes restart it once no viewer is connected.
+- Its log lines (`RUST_LOG_STYLE=never`) drive the state, the viewers, the
+  last refused viewer and the fingerprint, which is also read from
+  `host.key` up front.
+- Accept new viewers passes `--pair` and turns itself off once the viewer
+  that paired disconnects. Paired viewers can be forgotten; the host
+  restarts to reload its trust store.
+- **The systemd service keeps working.** While `continuum-host.service` is
+  active (`--install-service`), it is this PC's host: the app doesn't
+  start a second one (it couldn't bind the port), shows "Hosting through
+  the systemd service", and follows its journal (`journalctl -f -o cat`)
+  for viewers and refusals. The service keeps its own options.
+- Open at login writes an XDG autostart entry that runs
+  `continuum --background` (tray only when hosting is on).
+- The tray item appears while hosting is on: status and viewers, a refused
+  viewer with a shortcut to accept new ones, Accept New Viewers, this PC's
+  fingerprint and address (click to copy), Open Continuum, Hosting
+  Settings…, Host Log, Stop Hosting, Quit. Closing the home window keeps
+  the app running while hosting or streaming.
+- One app per user (`flock` on `linux-app.lock`): a second one would start
+  a second host on the same port.
+- Virtual display: Settings → Hosting runs `continuum-host
+  --install-desktop-file` for KWin's permission, then restarts the host
+  once idle.
+
+### Measured
+
+Loopback on the development PC (RTX 3060 presenting, Radeon 610M iGPU for
+VAAPI; KDE Plasma 6.8 Wayland), release builds, test pattern host at
+1920×1080@144, H.264 (NVENC, 40 Mbps), viewer window 1280×800, MAILBOX.
+"capture→present" is host capture to `vkQueuePresentKHR` returning, not
+to light on the screen.
+
+| Decoder | fps | Decode (incl. copy to RAM) | Capture→frame received | Capture→present (p95) |
+|---|---|---|---|---|
+| NVDEC | 144 | 1.9 ms | 3.6 ms | 5.9 ms (6.5) |
+| VAAPI (610M) | 145 | 2.2 ms | 3.8 ms | 6.3 ms (7.3) |
+| Software (I420) | 144 | 1.0 ms | 3.7 ms | 5.1 ms (5.8) |
+
+Capture→frame received is mostly the host's encode (3.6 ms average here).
+Software decode is fastest at 1080p H.264 because it skips the GPU→RAM
+copy. Higher resolutions and HEVC aren't measured yet.
+
+### Next
+
+- **Zero-copy decode:** let FFmpeg decode into our Vulkan device
+  (`AVVulkanDeviceContext` built from the renderer's instance and device,
+  then sample the `AVVkFrame` images), or import VAAPI surfaces as DMA-BUFs.
+  That removes the copy to system memory and the upload.
+- **Direct scanout:** in full screen, put the decoded frame on a
+  `linux-dmabuf` subsurface so KWin can scan it out without compositing.
+- **Frame timing:** `wp_presentation` feedback for presented times, and
+  the "Align frames to this display" setting.
+- A stream HUD (display picker, stats overlay) instead of the window title.
+- AV1 streams.
 
 ## Trust model
 

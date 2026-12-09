@@ -1,0 +1,31 @@
+#version 450
+// YCbCr -> RGB (matrix and range from push constants), then lossless tiles
+// drawn over the video where they're set (alpha 1).
+
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
+
+layout(set = 0, binding = 0) uniform sampler2D luma;
+layout(set = 0, binding = 1) uniform sampler2D cb;  // CbCr when interleaved
+layout(set = 0, binding = 2) uniform sampler2D cr;
+layout(set = 0, binding = 3) uniform sampler2D tiles;
+
+layout(push_constant) uniform Params {
+  vec4 r;  // rows of a 3x4 matrix applied to (Y, Cb, Cr, 1)
+  vec4 g;
+  vec4 b;
+  int interleaved;
+  int use_tiles;
+} p;
+
+void main() {
+  float y = texture(luma, uv).r;
+  vec2 c = p.interleaved != 0 ? texture(cb, uv).rg : vec2(texture(cb, uv).r, texture(cr, uv).r);
+  vec4 ycc = vec4(y, c, 1.0);
+  vec3 rgb = clamp(vec3(dot(p.r, ycc), dot(p.g, ycc), dot(p.b, ycc)), 0.0, 1.0);
+  if (p.use_tiles != 0) {
+    vec4 t = texture(tiles, uv);
+    rgb = mix(rgb, t.rgb, t.a);
+  }
+  color = vec4(rgb, 1.0);
+}
