@@ -932,6 +932,9 @@ impl State {
   }
 }
 
+/// Buttons, hovered one, title, size: the HUD as last drawn.
+type HudDrawn = (Vec<HudButton>, Option<usize>, String, (u32, u32));
+
 /// The HUD bar at the top of the stream window (the Mac app's controls):
 /// shown when the pointer touches the top edge or with Ctrl+Alt+Shift+M.
 #[derive(Default)]
@@ -941,7 +944,7 @@ struct Hud {
   pinned: bool,
   hover: Option<usize>,
   /// What's drawn (to redraw only on change).
-  drawn: Option<(Vec<HudButton>, Option<usize>, String, (u32, u32))>,
+  drawn: Option<HudDrawn>,
   /// The bar and its buttons, in logical window coordinates.
   rect: (f64, f64, f64, f64),
   buttons: Vec<((f64, f64, f64, f64), HudAction)>,

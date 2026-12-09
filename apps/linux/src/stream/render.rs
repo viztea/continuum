@@ -307,8 +307,10 @@ unsafe impl Send for Renderer {}
 
 pub fn spirv(bytes: &[u8]) -> Vec<u32> {
   bytes
-    .chunks_exact(4)
-    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    .as_chunks::<4>()
+    .0
+    .iter()
+    .map(|c| u32::from_le_bytes(*c))
     .collect()
 }
 
@@ -1510,7 +1512,7 @@ impl Renderer {
       let px = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
       let bgra = self.format.format == vk::Format::B8G8R8A8_UNORM;
       let mut out = format!("P6\n{} {}\n255\n", extent.width, extent.height).into_bytes();
-      for p in px.chunks_exact(4) {
+      for p in px.as_chunks::<4>().0 {
         if bgra {
           out.extend_from_slice(&[p[2], p[1], p[0]]);
         } else {
@@ -1705,7 +1707,7 @@ impl Renderer {
           let dst =
             unsafe { std::slice::from_raw_parts_mut(self.staging_ptr.add(offset), bgra.len()) };
           dst.copy_from_slice(&bgra);
-          for px in dst.chunks_exact_mut(4) {
+          for px in dst.as_chunks_mut::<4>().0 {
             px[3] = 255;
           }
           copies.push(

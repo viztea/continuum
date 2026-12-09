@@ -102,7 +102,9 @@ fn decode_png(data: &[u8]) -> Option<arboard::ImageData<'static>> {
   let rgba = match info.color_type {
     png::ColorType::Rgba => buf,
     png::ColorType::GrayscaleAlpha => buf
-      .chunks_exact(2)
+      .as_chunks::<2>()
+      .0
+      .iter()
       .flat_map(|p| [p[0], p[0], p[0], p[1]])
       .collect(),
     _ => return None
