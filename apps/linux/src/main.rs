@@ -28,7 +28,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 use crate::discovery::Discovery;
 use crate::host_service::HostService;
 use crate::stream::{Event, Stream};
-use crate::tray::{Action, HostTray};
+use crate::tray::{Action, AppTray, HostSection, StreamSection};
 
 slint::include_modules!();
 
@@ -68,7 +68,9 @@ struct App {
   generation: Cell<u64>,
   /// (name, address as asked for) of the stream being opened.
   target: RefCell<Option<(String, String)>>,
-  tray: RefCell<Option<ksni::blocking::Handle<HostTray>>>,
+  tray: RefCell<Option<ksni::blocking::Handle<AppTray>>>,
+  /// The open stream, for the tray's Stream menu.
+  stream_view: RefCell<StreamSection>,
   host_serial: Cell<u64>,
   discovered: RefCell<Vec<discovery::Host>>
 }
@@ -151,9 +153,14 @@ impl App {
     let generation = self.generation.get() + 1;
     self.generation.set(generation);
     *self.target.borrow_mut() = Some((name.clone(), address.clone()));
+    *self.stream_view.borrow_mut() = StreamSection {
+      host: name.clone(),
+      connecting: true,
+      ..Default::default()
+    };
+    self.update_tray();
 
     let discovered = self.discovered.borrow().clone();
-    let slot = self.stream.clone();
     std::thread::spawn(move || {
       let dial = if settings::get().prefer_lan {
         lan::choose(&address, &discovered)
@@ -163,9 +170,18 @@ impl App {
       let events: stream::Events =
         Arc::new(move |e| post(move |app| app.stream_event(generation, e)));
       match Stream::open(&dial, &name, events) {
-        Ok(s) => {
-          *slot.lock().unwrap() = Some(s);
-        }
+        // Kept only if it's still wanted (not cancelled meanwhile); its
+        // Connected event may already have been handled.
+        Ok(s) => post(move |app| {
+          if app.generation.get() != generation {
+            std::thread::spawn(move || s.close());
+            return;
+          }
+          if app.phase.get() == Phase::Streaming {
+            s.connected();
+          }
+          *app.stream.lock().unwrap() = Some(s);
+        }),
         Err(e) => {
           let msg = format!("Couldn't connect to {name}: {e:#}");
           post(move |app| {
@@ -193,11 +209,28 @@ impl App {
         if let Some(s) = self.stream.lock().unwrap().as_ref() {
           s.connected();
         }
+        self.stream_view.borrow_mut().connecting = false;
+        self.update_tray();
         self.refresh_hosts();
       }
       Event::Displays(list, active) => {
         let names: Vec<_> = list.iter().map(|d| d.name.as_str()).collect();
         log::info!("host displays {names:?}, streaming {active}");
+        {
+          let mut v = self.stream_view.borrow_mut();
+          v.displays = list.iter().map(|d| (d.id, d.name.clone())).collect();
+          v.active = active;
+        }
+        self.update_tray();
+      }
+      Event::View { fullscreen, stats, pointer_locked } => {
+        {
+          let mut v = self.stream_view.borrow_mut();
+          v.fullscreen = fullscreen;
+          v.stats = stats;
+          v.pointer_locked = pointer_locked;
+        }
+        self.update_tray();
       }
       Event::Ended(why) => self.end_stream(why),
       Event::Disconnect => self.end_stream(None),
@@ -223,6 +256,8 @@ impl App {
         s.close();
       }
     });
+    *self.stream_view.borrow_mut() = StreamSection::default();
+    self.update_tray();
     self.show_home();
   }
 
@@ -259,30 +294,39 @@ impl App {
         .log_lines
         .set_vec(st.log.iter().map(SharedString::from).collect::<Vec<_>>());
     }
-    self.update_tray(&s, &st);
+    self.update_tray();
   }
 
-  fn update_tray(&self, s: &settings::Settings, st: &host_service::Status) {
+  /// The tray item: shown while hosting or streaming.
+  fn update_tray(&self) {
+    let s = settings::get();
+    let host = s.host.enabled.then(|| HostSection {
+      status: self.host.status(),
+      accept_new: s.host.accept_new,
+      address: HostService::address()
+    });
+    let stream = (self.phase.get() != Phase::Home).then(|| StreamSection {
+      muted: s.audio_muted,
+      clipboard_sync: s.clipboard_sync,
+      ..self.stream_view.borrow().clone()
+    });
     let mut tray = self.tray.borrow_mut();
-    if !s.host.enabled {
+    if host.is_none() && stream.is_none() {
       if let Some(t) = tray.take() {
         t.shutdown().wait();
       }
       return;
     }
-    let (status, accept_new, address) = (st.clone(), s.host.accept_new, HostService::address());
     if let Some(t) = tray.as_ref() {
       t.update(move |t| {
-        t.status = status;
-        t.accept_new = accept_new;
-        t.address = address;
+        t.host = host;
+        t.stream = stream;
       });
       return;
     }
-    let item = HostTray {
-      status,
-      accept_new,
-      address,
+    let item = AppTray {
+      host,
+      stream,
       on_action: Arc::new(|a| post(move |app| app.tray_action(a)))
     };
     match item.spawn() {
@@ -301,6 +345,21 @@ impl App {
       Action::StopHosting => settings::update(|s| s.host.enabled = false),
       Action::Quit => {
         let _ = slint::quit_event_loop();
+      }
+      Action::SetMuted(on) => settings::update(|s| s.audio_muted = on),
+      Action::SetClipboardSync(on) => settings::update(|s| s.clipboard_sync = on),
+      Action::Disconnect => self.end_stream(None),
+      a => {
+        let stream = self.stream.lock().unwrap();
+        let Some(st) = stream.as_ref() else { return };
+        match a {
+          Action::SelectDisplay(id) => st.select_display(id),
+          Action::ToggleFullscreen => st.toggle_fullscreen(),
+          Action::ToggleStats => st.toggle_stats(),
+          Action::TogglePointerLock => st.toggle_pointer_lock(),
+          Action::ResetZoom => st.reset_zoom(),
+          _ => {}
+        }
       }
     }
   }
@@ -485,6 +544,7 @@ fn run(background: bool, address: Option<String>) -> anyhow::Result<()> {
     generation: Cell::new(0),
     target: RefCell::new(None),
     tray: RefCell::new(None),
+    stream_view: RefCell::new(StreamSection::default()),
     host_serial: Cell::new(u64::MAX),
     discovered: RefCell::new(Vec::new())
   });

@@ -43,6 +43,12 @@ pub enum Event {
   Displays(Vec<Display>, u32),
   /// The connection ended: why, if it wasn't asked for.
   Ended(Option<String>),
+  /// The stream window's full screen, stats and pointer lock.
+  View {
+    fullscreen: bool,
+    stats: bool,
+    pointer_locked: bool
+  },
   /// Closed by the user (window closed, shortcut).
   Disconnect,
   Quit
@@ -110,6 +116,26 @@ impl Stream {
     self.client.set_clipboard_sync(s.clipboard_sync);
     self.clipboard.set_enabled(s.clipboard_sync);
     self.shared.update(|p| p.smooth = Some(s.smooth_present));
+  }
+
+  pub fn toggle_fullscreen(&self) {
+    let _ = self.window.tx.send(WinCmd::ToggleFullscreen);
+  }
+
+  pub fn toggle_stats(&self) {
+    let _ = self.window.tx.send(WinCmd::ToggleStats);
+  }
+
+  pub fn toggle_pointer_lock(&self) {
+    let _ = self.window.tx.send(WinCmd::TogglePointerLock);
+  }
+
+  pub fn select_display(&self, id: u32) {
+    self.client.select_display(id);
+  }
+
+  pub fn reset_zoom(&self) {
+    self.client.reset_zoom();
   }
 
   /// Close the window and disconnect (blocks briefly; call off the UI

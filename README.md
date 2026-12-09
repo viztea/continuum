@@ -253,6 +253,9 @@ target/release/continuum
 - Each stream opens in its own window. Shortcuts are Ctrl+Alt+Shift + the
   Mac's keys (F full screen, 1–9 display, S stats in the title, L pointer
   lock, A mute, C clipboard sync, 0 reset zoom, D disconnect, Q quit).
+- While streaming, the tray item has a Stream menu: the host's displays,
+  full screen, stats, pointer lock, mute, clipboard sync, reset zoom and
+  disconnect.
 - **Settings → Hosting → Allow connections to this PC** runs
   `continuum-host` (found next to `continuum`, on `PATH`, or at
   `CONTINUUM_HOST_BIN`) in the background, with a tray item for status,
@@ -266,8 +269,8 @@ target/release/continuum
   `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
   `CONTINUUM_LOG_STATS=1` logs stats every second.
 
-Not yet: a stream HUD and display picker (use Ctrl+Alt+Shift+1–9), frame
-timing, AV1.
+Not yet: an in-window HUD (the tray's Stream menu covers its controls),
+frame timing, AV1.
 
 ## Using the viewer
 

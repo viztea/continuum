@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use crate::settings::{self, HostSettings};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum State {
+  #[default]
   Off,
   Starting,
   Running,
@@ -35,7 +36,7 @@ pub struct Viewer {
   pub address: String
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Status {
   pub state: State,
   pub viewers: Vec<Viewer>,

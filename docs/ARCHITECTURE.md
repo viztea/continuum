@@ -970,6 +970,11 @@ stays MPL-2.0.
   for viewers and refusals. The service keeps its own options.
 - Open at login writes an XDG autostart entry that runs
   `continuum --background` (tray only when hosting is on).
+- While streaming, the tray item (shown then too) has the Mac Stream
+  menu's controls: the host's displays (a radio group), full screen, stats
+  in the title, pointer lock, mute, clipboard sync, reset zoom, disconnect
+  (Cancel while connecting). The window thread reports full screen, stats
+  and pointer lock back for the checkmarks.
 - The tray item appears while hosting is on: status and viewers, a refused
   viewer with a shortcut to accept new ones, Accept New Viewers, this PC's
   fingerprint and address (click to copy), Open Continuum, Hosting
@@ -1014,7 +1019,8 @@ included. The copy paths' numbers varied between runs (NVDEC H.264 was
   `linux-dmabuf` subsurface so KWin can scan it out without compositing.
 - **Frame timing:** `wp_presentation` feedback for presented times, and
   the "Align frames to this display" setting.
-- A stream HUD (display picker, stats overlay) instead of the window title.
+- An in-window HUD and stats overlay (text rendered into the overlay
+  texture) instead of the tray menu and the window title.
 - AV1 streams.
 
 ## Trust model

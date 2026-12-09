@@ -93,6 +93,9 @@ pub enum WinCmd {
   Displays(Vec<Display>, u32),
   RequestKeyframe,
   DecodeTime(u64),
+  ToggleFullscreen,
+  ToggleStats,
+  TogglePointerLock,
   Close
 }
 
@@ -208,6 +211,7 @@ fn run(
     remote_cursor: None,
     remote_visible: true,
     show_stats: false,
+    reported_view: (false, false, false),
     reported_size: None,
     size_changed_at: None,
     exit: None
@@ -311,6 +315,8 @@ struct State {
   remote_cursor: Option<RemoteCursor>,
   remote_visible: bool,
   show_stats: bool,
+  /// (full screen, stats, pointer locked) as last reported to the app.
+  reported_view: (bool, bool, bool),
   /// Last size sent with `viewer_size`, and when the window last changed.
   reported_size: Option<(u32, u32, u16)>,
   size_changed_at: Option<Instant>,
@@ -392,6 +398,9 @@ impl State {
           c.report_decode_time(us);
         }
       }
+      WinCmd::ToggleFullscreen => self.toggle_fullscreen(),
+      WinCmd::ToggleStats => self.toggle_stats(),
+      WinCmd::TogglePointerLock => self.set_pointer_lock(self.locked.is_none()),
       WinCmd::Close => self.exit = None
     }
   }
@@ -574,6 +583,34 @@ impl State {
     }
   }
 
+  fn toggle_fullscreen(&mut self) {
+    if self.fullscreen {
+      self.window.unset_fullscreen();
+    } else {
+      self.window.set_fullscreen(None);
+    }
+  }
+
+  fn toggle_stats(&mut self) {
+    self.show_stats = !self.show_stats;
+    self.update_title();
+    self.report_view();
+  }
+
+  /// Tell the app (for the tray's Stream menu) when full screen, stats or
+  /// pointer lock change.
+  fn report_view(&mut self) {
+    let view = (self.fullscreen, self.show_stats, self.locked.is_some());
+    if view != self.reported_view {
+      self.reported_view = view;
+      (self.events)(Event::View {
+        fullscreen: view.0,
+        stats: view.1,
+        pointer_locked: view.2
+      });
+    }
+  }
+
   fn set_pointer_lock(&mut self, on: bool) {
     if on == self.locked.is_some() {
       return;
@@ -593,6 +630,7 @@ impl State {
         .ok();
     }
     self.update_cursor();
+    self.report_view();
   }
 
   fn update_inhibitor(&mut self) {
@@ -631,17 +669,8 @@ impl State {
           c.select_display(d.id);
         }
       }
-      33 => {
-        if self.fullscreen {
-          self.window.unset_fullscreen();
-        } else {
-          self.window.set_fullscreen(None);
-        }
-      }
-      31 => {
-        self.show_stats = !self.show_stats;
-        self.update_title();
-      }
+      33 => self.toggle_fullscreen(),
+      31 => self.toggle_stats(),
       38 => self.set_pointer_lock(self.locked.is_none()),
       30 => settings::update(|s| s.audio_muted = !s.audio_muted),
       46 => settings::update(|s| s.clipboard_sync = !s.clipboard_sync),
@@ -724,6 +753,7 @@ impl WindowHandler for State {
       h.map_or(self.logical.1, |v| v.get())
     );
     self.fullscreen = configure.state.contains(WindowState::FULLSCREEN);
+    self.report_view();
     if !self.configured || size != self.logical {
       self.logical = size;
       self.configured = true;
