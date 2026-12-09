@@ -18,13 +18,23 @@ layout(push_constant) uniform Params {
   int use_tiles;
 } p;
 
+// continuum_core::wire::tiles::SIZE
+const int TILE = 64;
+
 void main() {
   float y = texture(luma, uv).r;
   vec2 c = p.interleaved != 0 ? texture(cb, uv).rg : vec2(texture(cb, uv).r, texture(cr, uv).r);
   vec4 ycc = vec4(y, c, 1.0);
   vec3 rgb = clamp(vec3(dot(p.r, ycc), dot(p.g, ycc), dot(p.b, ycc)), 0.0, 1.0);
   if (p.use_tiles != 0) {
-    vec4 t = texture(tiles, uv);
+    // Only within the tile under this pixel: scaled, the linear filter
+    // would blend in the neighbouring tile's texels (alpha 0 and black if
+    // never set, old pixels if dropped) and draw a dark line along the edge.
+    vec2 size = vec2(textureSize(tiles, 0));
+    ivec2 tile = ivec2(uv * size) / TILE;
+    vec2 lo = (vec2(tile * TILE) + 0.5) / size;
+    vec2 hi = (min(vec2((tile + 1) * TILE), size) - 0.5) / size;
+    vec4 t = texture(tiles, clamp(uv, lo, hi));
     rgb = mix(rgb, t.rgb, t.a);
   }
   color = vec4(rgb, 1.0);
