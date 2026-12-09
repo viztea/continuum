@@ -2,8 +2,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-  slint_build::compile("ui/app.slint").expect("compiling the Slint UI");
-
   // Shaders → SPIR-V with glslc (shaderc).
   let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
   for name in ["video.vert", "video.frag", "overlay.frag"] {

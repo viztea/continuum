@@ -411,7 +411,7 @@ the same Mac):
 | `crates/continuum-host` | Host binary: capture, encode, input, server loop |
 | `crates/continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
 | `apps/macos` | Mac app (SwiftPM): viewer, and host through the bundled host binary |
-| `apps/linux` | Linux app (Rust, Slint, Vulkan): viewer, and host through `continuum-host` |
+| `apps/linux` | Linux app (Rust, GPUI, Vulkan): viewer, and host through `continuum-host` |
 | `docs/ARCHITECTURE.md` | Design and measurements |
 
 ```sh
@@ -454,7 +454,6 @@ Environment variables for testing:
 | `CONTINUUM_FULLSCREEN=1` | Viewer: start in full screen |
 | `CONTINUUM_DEBUG_CAPTURE=<file.ppm>` | Linux app: save the stream window's presented image after 240 pictures (`CONTINUUM_DEBUG_CAPTURE_AFTER=N` changes the count) |
 | `CONTINUUM_DEBUG_HUD=1` | Linux app: stats overlay on from the start |
-| `CONTINUUM_DEBUG_SNAPSHOT=<dir>` | Linux app: save the open windows as PNGs after 1.5 s |
 | `CONTINUUM_DEBUG_DUMP=<file>` | Linux app: append every access unit fed to the decoder (Annex-B) |
 | `CONTINUUM_DEBUG_DOWNLOAD=1` | Linux app: copy Vulkan-decoded frames instead of sampling them |
 | `CONTINUUM_VULKAN_DEVICE=<name>` | Linux app: the GPU to decode and present with |

@@ -832,25 +832,25 @@ and hosts this PC, like the Mac app. Target desktop: KDE Plasma on Wayland.
 | Decode | FFmpeg: Vulkan Video on the presenting device (zero-copy), then NVDEC (CUDA) or VAAPI with a copy, software last | `CONTINUUM_HWDEC=cuda\|vaapi\|vulkan\|none` overrides |
 | Presentation | Vulkan (`ash`) on the window's `wl_surface`, MAILBOX, else IMMEDIATE, else FIFO, on a device shared with FFmpeg | FIFO when Smooth presentation is on |
 | Stream window | `smithay-client-toolkit` on its own Wayland connection and thread | relative-pointer, pointer-constraints, keyboard-shortcuts-inhibit, cursor-shape, fractional-scale + viewporter |
-| Home, Settings, log | Slint (winit backend, FemtoVG renderer) | See below |
+| Home, Settings, log | GPUI (Zed's UI framework) with gpui-kit's components | See below |
 | Tray | `ksni` (StatusNotifierItem) | Plasma's tray speaks SNI natively |
 
-**Slint over egui.** The app has to keep running with no window open (hosting
-in the tray) and reopen its windows from the tray. Slint hides and shows
-windows and keeps its event loop running without any
-(`run_event_loop_until_quit`). eframe can neither hide a window on Wayland
-(winit has no `set_visible` there) nor start a second event loop after the
-first window closes, so it would have needed a hand-written winit host.
+**GPUI.** The windows are GPUI views (`ui/`), with gpui-kit's components
+(buttons, inputs, and its settings view: sidebar, search, grouped rows
+bound to get/set closures). GPUI draws with wgpu on Vulkan, keeps running
+with no window open (hosting in the tray) and opens windows again on
+demand, which an eframe app can't (no hiding on Wayland, no second event
+loop). It replaced Slint, which needed an attribution badge under its
+royalty-free licence; GPUI and gpui-kit are Apache-2.0. gpui-kit pins its
+GPUI snapshot (published as `gpui-pre`).
 
-Slint's licence: Slint is offered under GPLv3, a royalty-free licence or a
-commercial one. The app uses the royalty-free licence, which allows
-proprietary and open-source desktop apps on condition of attribution: the
-About page in Settings shows Slint's `AboutSlint` badge. Continuum's own code
-stays MPL-2.0.
+App logic is a GPUI global (`ui::Core`: streams, hosting, the tray, the
+windows); what the windows show is an entity (`ui::Model`) they observe.
+Other threads post messages (`ui::post`) to a foreground task.
 
 ### Threads
 
-- **UI (main):** Slint. Discovery and host status change on other threads;
+- **UI (main):** GPUI. Discovery and host status change on other threads;
   a 300 ms timer polls them, so a chatty host log can't flood the UI.
 - **Network (`continuum-net`, from the core):** reassembly, then decode right
   there, as the Mac app does. The decoded picture goes to the render
@@ -898,6 +898,14 @@ stays MPL-2.0.
   `bufferRowLength` taken from FFmpeg's line size, so there's no repacking.
   NV12, I420 and I444 (HEVC 4:4:4) are drawn; the matrix (BT.709/601) and
   range come from the frame.
+- **The process's Vulkan objects are made once, at startup** (`gpu::init_early`,
+  before GPUI starts): FFmpeg's shared device and an instance for the
+  fallback path. Streams then create only surfaces, swapchains and (on the
+  fallback) devices. With GPUI the loader crashed again (a null call inside
+  `vkCreateInstance`) when a stream's renderer created an instance while
+  GPUI's wgpu was creating its own, which our lock can't cover. Verified
+  with two streams in one run (connect, disconnect from the HUD, connect
+  from Recent).
 - **Vulkan initialisation is serialised** (`gpu::INIT`). The renderer
   creating its instance while FFmpeg created its own device on the network
   thread crashed in the loader (a null call inside
@@ -1011,8 +1019,8 @@ passes.
   fingerprint and address (click to copy), Open Continuum, Hosting
   Settings…, Host Log, Stop Hosting, Quit. Closing the home window keeps
   the app running while hosting or streaming.
-- Every window has the app id `dev.continuum.Continuum` (Slint's through
-  `set_xdg_app_id`, the stream window's through xdg-shell), and
+- Every window has the app id `dev.continuum.Continuum` (GPUI's through
+  `WindowOptions::app_id`, the stream window's through xdg-shell), and
   `continuum --install-desktop-file` (or Settings → About) writes the
   matching launcher entry and icon under `~/.local/share`, so KDE shows the
   app's name and icon for its windows.

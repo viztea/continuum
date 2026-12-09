@@ -1,0 +1,331 @@
+//! The home window: hosts found on the network and recent ones; connect by
+//! name or address; the hosting status.
+
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{HostRow, core};
+
+pub struct HomeView {
+  input: Entity<InputState>,
+  asking: bool,
+  _subscriptions: Vec<Subscription>
+}
+
+impl HomeView {
+  pub fn build(window: &mut Window, cx: &mut App) -> Entity<Self> {
+    window.on_window_should_close(cx, |_, cx| {
+      super::home_closed(cx);
+      true
+    });
+    cx.new(|cx| {
+      let input = cx.new(|cx| {
+        InputState::new(window, cx)
+          .placeholder("Name or address, e.g. desk-pc or 192.168.1.20:9870")
+      });
+      let subscriptions = vec![
+        cx.observe(&core(cx).model.clone(), |_: &mut Self, _, cx| cx.notify()),
+        cx.subscribe_in(&input, window, |this, input, e: &InputEvent, _, cx| {
+          if let InputEvent::PressEnter { .. } = e {
+            let address = input.read(cx).value().to_string();
+            this.asking = false;
+            super::connect(&address, None, cx);
+          }
+        }),
+      ];
+      Self {
+        input,
+        asking: false,
+        _subscriptions: subscriptions
+      }
+    })
+  }
+}
+
+fn white(alpha: f32) -> Hsla {
+  hsla(0., 0., 1., alpha)
+}
+
+/// A small monitor in the app icon's colours.
+fn monitor() -> impl IntoElement {
+  v_flex()
+    .items_center()
+    .gap(px(1.))
+    .child(
+      div()
+        .w(px(34.))
+        .h(px(21.))
+        .rounded(px(5.))
+        .p(px(3.))
+        .bg(linear_gradient(
+          135.,
+          linear_color_stop(rgb(0x5b8cff), 0.),
+          linear_color_stop(rgb(0xb05bff), 1.)
+        ))
+        .child(div().size_full().rounded(px(3.)).bg(rgb(0x111522)))
+    )
+    .child(div().w(px(12.)).h(px(4.)).rounded(px(2.)).bg(rgb(0x5b6ca0)))
+}
+
+fn host_card(ix: usize, row: &HostRow, enabled: bool) -> AnyElement {
+  if row.header {
+    return div()
+      .pt_2()
+      .pb_1()
+      .px(px(6.))
+      .text_xs()
+      .font_weight(FontWeight::SEMIBOLD)
+      .text_color(white(0.55))
+      .child(row.name.clone())
+      .into_any_element();
+  }
+  let (name, address) = (row.name.clone(), row.address.clone());
+  let forget_address = row.address.clone();
+  h_flex()
+    .id(("host", ix))
+    .gap_3()
+    .px(px(14.))
+    .h(px(64.))
+    .rounded(px(12.))
+    .bg(white(0.05))
+    .border_1()
+    .border_color(white(0.07))
+    .when(enabled, |el| {
+      el.cursor_pointer()
+        .hover(|s| s.bg(white(0.13)).border_color(white(0.19)))
+        .on_click(move |_, _, cx| super::connect(&address, Some(&name), cx))
+    })
+    .child(monitor())
+    .child(
+      v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+          div()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(white(1.))
+            .truncate()
+            .child(row.name.clone())
+        )
+        .child(
+          div()
+            .text_xs()
+            .text_color(white(0.55))
+            .truncate()
+            .child(row.detail.clone())
+        )
+    )
+    .when(!row.recent, |el| {
+      el.child(div().size(px(8.)).rounded_full().bg(rgb(0x3ddc84)))
+    })
+    .when(row.recent, |el| {
+      el.child(
+        Button::new(("forget", ix))
+          .label("Forget")
+          .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            super::forget_recent(&forget_address);
+          })
+      )
+    })
+    .child(div().text_xl().text_color(white(0.35)).child("›"))
+    .into_any_element()
+}
+
+impl Render for HomeView {
+  fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    let m = core(cx).model.read(cx);
+    let (hosts, subtitle, error, status, hosting, hosting_state) = (
+      m.hosts.clone(),
+      m.subtitle.clone(),
+      m.error.clone(),
+      m.status.clone(),
+      m.hosting.clone(),
+      m.hosting_state
+    );
+    let idle = status.is_empty();
+    // The connecting indicator pulses: draw every frame while it shows.
+    if !idle {
+      window.request_animation_frame();
+    }
+
+    let header = h_flex()
+      .gap_2()
+      .child(
+        v_flex()
+          .flex_1()
+          .child(
+            div()
+              .text_2xl()
+              .font_weight(FontWeight::BOLD)
+              .text_color(white(1.))
+              .child("Continuum")
+          )
+          .child(div().text_xs().text_color(white(0.55)).child(subtitle))
+      )
+      .child(
+        Button::new("connect")
+          .primary()
+          .label("Connect…")
+          .on_click(cx.listener(|this, _, window, cx| {
+            this.asking = !this.asking;
+            if this.asking {
+              this.input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            cx.notify();
+          }))
+      )
+      .child(
+        Button::new("refresh")
+          .label("Refresh")
+          .on_click(|_, _, cx| super::refresh_hosts(cx))
+      )
+      .child(
+        Button::new("settings")
+          .label("Settings")
+          .on_click(|_, _, cx| super::open_settings(None, cx))
+      )
+      .child(
+        Button::new("quit")
+          .label("Quit")
+          .on_click(|_, _, cx| super::quit(cx))
+      );
+
+    let address_row = self.asking.then(|| {
+      h_flex()
+        .gap_2()
+        .p_2()
+        .rounded(px(12.))
+        .bg(white(0.07))
+        .border_1()
+        .border_color(white(0.10))
+        .child(div().flex_1().child(Input::new(&self.input)))
+        .child(
+          Button::new("go")
+            .primary()
+            .label("Connect")
+            .on_click(cx.listener(|this, _, _, cx| {
+              let address = this.input.read(cx).value().to_string();
+              this.asking = false;
+              super::connect(&address, None, cx);
+            }))
+        )
+    });
+
+    let error_banner = (!error.is_empty()).then(|| {
+      h_flex()
+        .gap_3()
+        .p_3()
+        .rounded(px(12.))
+        .bg(hsla(0., 0.66, 0.56, 0.20))
+        .border_1()
+        .border_color(hsla(0., 0.66, 0.56, 0.40))
+        .child(div().flex_1().text_sm().text_color(white(1.)).child(error))
+        .child(
+          Button::new("dismiss")
+            .label("Dismiss")
+            .on_click(|_, _, cx| super::dismiss_error(cx))
+        )
+    });
+
+    let status_line = (!idle).then(|| {
+      static START: OnceLock<Instant> = OnceLock::new();
+      let t = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+      h_flex()
+        .gap_3()
+        .px_3()
+        .h(px(34.))
+        .rounded(px(12.))
+        .bg(hsla(0.62, 1., 0.62, 0.15))
+        .child(
+          div()
+            .size(px(8.))
+            .rounded_full()
+            .bg(rgb(0x5b8cff))
+            .opacity(0.4 + 0.6 * (t * std::f32::consts::PI).sin().abs())
+        )
+        .child(div().text_sm().text_color(white(1.)).child(status.clone()))
+    });
+
+    let list = if hosts.is_empty() {
+      v_flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .px_8()
+        .child(monitor())
+        .child(
+          div()
+            .text_color(white(0.8))
+            .child("Looking for hosts on this network…")
+        )
+        .child(div().text_sm().text_center().text_color(white(0.5)).child(
+          "Hosts running Continuum appear here. Use Connect… to reach one by name or address."
+        ))
+        .into_any_element()
+    } else {
+      v_flex()
+        .id("hosts")
+        .flex_1()
+        .overflow_y_scroll()
+        .gap(px(6.))
+        .children(
+          hosts
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| host_card(ix, row, idle))
+        )
+        .into_any_element()
+    };
+
+    let hosting_pill = (!hosting.is_empty()).then(|| {
+      let dot = match hosting_state {
+        1 => rgb(0x5b8cff),
+        2 => rgb(0xf5b342),
+        3 => rgb(0xe5484d),
+        _ => rgb(0x3ddc84)
+      };
+      h_flex().child(
+        h_flex()
+          .gap_2()
+          .px_3()
+          .h(px(28.))
+          .rounded_full()
+          .bg(white(0.07))
+          .border_1()
+          .border_color(white(0.08))
+          .child(div().size(px(8.)).rounded_full().bg(dot))
+          .child(
+            div()
+              .text_xs()
+              .text_color(white(0.8))
+              .truncate()
+              .child(hosting)
+          )
+      )
+    });
+
+    div().size_full().relative().bg(rgb(0x0c0e14)).child(
+      v_flex()
+        .absolute()
+        .inset_0()
+        .p_4()
+        .gap_3()
+        .child(header)
+        .children(address_row)
+        .children(error_banner)
+        .children(status_line)
+        .child(list)
+        .children(hosting_pill)
+    )
+  }
+}

@@ -11,7 +11,7 @@
 
 use std::ffi::{CStr, CString};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk::{self, Handle};
@@ -21,6 +21,65 @@ use super::render::SurfaceHandles;
 
 /// Serializes Vulkan instance and device creation (see the module docs).
 pub static INIT: Mutex<()> = Mutex::new(());
+
+/// Vulkan objects made once per process: libvulkan, FFmpeg's shared device
+/// (unless `CONTINUUM_HWDEC` picks a non-Vulkan decoder) and an instance of
+/// our own for when it can't be used. Streams only create surfaces and
+/// devices on these, never instances: the loader also crashed creating an
+/// instance while GPUI's wgpu created its own at startup, which our lock
+/// can't cover.
+struct Early {
+  entry: ash::Entry,
+  instance: ash::Instance,
+  shared: Option<Arc<HwDevice>>
+}
+
+static EARLY: OnceLock<Result<Early, String>> = OnceLock::new();
+
+/// Make the process's Vulkan objects. Call before anything else in the
+/// process uses Vulkan (before the UI starts).
+pub fn init_early() {
+  let _ = early();
+}
+
+fn early() -> Result<&'static Early> {
+  EARLY
+    .get_or_init(|| {
+      let _init = INIT.lock().unwrap();
+      let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("loading libvulkan: {e}"))?;
+      let instance = unsafe {
+        let app = vk::ApplicationInfo::default()
+          .application_name(c"Continuum")
+          .api_version(vk::API_VERSION_1_1);
+        let exts = [
+          ash::khr::surface::NAME.as_ptr(),
+          ash::khr::wayland_surface::NAME.as_ptr()
+        ];
+        entry
+          .create_instance(
+            &vk::InstanceCreateInfo::default()
+              .application_info(&app)
+              .enabled_extension_names(&exts),
+            None
+          )
+          .map_err(|e| format!("creating the Vulkan instance: {e}"))?
+      };
+      let want_shared = matches!(
+        std::env::var("CONTINUUM_HWDEC").as_deref(),
+        Ok("vulkan") | Err(_)
+      );
+      let shared = want_shared
+        .then(|| {
+          Gpu::create_shared(&entry)
+            .map_err(|e| log::info!("not sharing the GPU with the decoder: {e:#}"))
+            .ok()
+        })
+        .flatten();
+      Ok(Early { entry, instance, shared })
+    })
+    .as_ref()
+    .map_err(|e| anyhow!("{e}"))
+}
 
 /// A reference to FFmpeg's Vulkan device (`AVHWDeviceContext`).
 pub struct HwDevice(*mut AVBufferRef);
@@ -52,8 +111,6 @@ impl Drop for HwDevice {
 }
 
 pub struct Gpu {
-  /// Keeps libvulkan loaded.
-  _entry: ash::Entry,
   pub instance: ash::Instance,
   pub surface_fn: ash::khr::surface::Instance,
   pub surface: vk::SurfaceKHR,
@@ -82,19 +139,14 @@ impl Gpu {
   /// FFmpeg's device if it can present here (unless `CONTINUUM_HWDEC` picks
   /// a non-Vulkan decoder), else our own.
   pub fn open(handles: SurfaceHandles) -> Result<Self> {
-    let _init = INIT.lock().unwrap();
-    let entry = unsafe { ash::Entry::load() }.context("loading libvulkan")?;
-    let want_shared = match std::env::var("CONTINUUM_HWDEC").as_deref() {
-      Ok("vulkan") | Err(_) => true,
-      Ok(_) => false
-    };
-    if want_shared {
-      match Self::shared(&entry, handles) {
+    let early = early()?;
+    if let Some(hw) = &early.shared {
+      match Self::shared(&early.entry, hw, handles) {
         Ok(g) => return Ok(g),
         Err(e) => log::info!("not sharing the GPU with the decoder: {e:#}")
       }
     }
-    Self::own(entry, handles)
+    Self::own(&early.entry, &early.instance, handles)
   }
 
   /// Lock our queue against FFmpeg's submissions (shared device only).
@@ -139,7 +191,8 @@ impl Gpu {
     }
   }
 
-  fn shared(entry: &ash::Entry, handles: SurfaceHandles) -> Result<Self> {
+  /// FFmpeg's Vulkan device on the preferred GPU, with the WSI extensions.
+  fn create_shared(entry: &ash::Entry) -> Result<Arc<HwDevice>> {
     ffmpeg_next::init()?;
     let name = match std::env::var("CONTINUUM_VULKAN_DEVICE") {
       Ok(n) => n,
@@ -175,8 +228,21 @@ impl Gpu {
     if r < 0 {
       bail!("FFmpeg's Vulkan device: {}", ffmpeg_next::Error::from(r));
     }
-    let hw = Arc::new(HwDevice(buf));
+    Ok(Arc::new(HwDevice(buf)))
+  }
+
+  fn shared(entry: &ash::Entry, hw: &Arc<HwDevice>, handles: SurfaceHandles) -> Result<Self> {
     let ctx = hw.vk();
+    let name = unsafe {
+      let instance =
+        ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(ctx.inst as u64));
+      let props =
+        instance.get_physical_device_properties(vk::PhysicalDevice::from_raw(ctx.phys_dev as u64));
+      CStr::from_ptr(props.device_name.as_ptr())
+        .to_string_lossy()
+        .into_owned()
+    };
+
     unsafe {
       let raw_instance = vk::Instance::from_raw(ctx.inst as u64);
       let instance = ash::Instance::load(entry.static_fn(), raw_instance);
@@ -219,7 +285,6 @@ impl Gpu {
       );
       log::info!("presenting with {name}, shared with the decoder");
       Ok(Self {
-        _entry: entry.clone(),
         instance,
         surface_fn,
         surface,
@@ -232,25 +297,11 @@ impl Gpu {
     }
   }
 
-  fn own(entry: ash::Entry, handles: SurfaceHandles) -> Result<Self> {
+  fn own(entry: &ash::Entry, instance: &ash::Instance, handles: SurfaceHandles) -> Result<Self> {
     unsafe {
-      let app = vk::ApplicationInfo::default()
-        .application_name(c"Continuum")
-        .api_version(vk::API_VERSION_1_1);
-      let exts = [
-        ash::khr::surface::NAME.as_ptr(),
-        ash::khr::wayland_surface::NAME.as_ptr()
-      ];
-      let instance = entry
-        .create_instance(
-          &vk::InstanceCreateInfo::default()
-            .application_info(&app)
-            .enabled_extension_names(&exts),
-          None
-        )
-        .context("creating the Vulkan instance")?;
-      let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
-      let surface = ash::khr::wayland_surface::Instance::new(&entry, &instance)
+      let instance = instance.clone();
+      let surface_fn = ash::khr::surface::Instance::new(entry, &instance);
+      let surface = ash::khr::wayland_surface::Instance::new(entry, &instance)
         .create_wayland_surface(
           &vk::WaylandSurfaceCreateInfoKHR::default()
             .display(handles.display.cast())
@@ -301,7 +352,6 @@ impl Gpu {
       )?;
       let queue = device.get_device_queue(family, 0);
       Ok(Self {
-        _entry: entry,
         instance,
         surface_fn,
         surface,
@@ -316,12 +366,13 @@ impl Gpu {
 
   /// Destroy the surface, and the device and instance if they're ours.
   /// Everything made from them must be gone.
+  /// Destroy the surface, and the device if it's ours. The instances and
+  /// FFmpeg's device stay for the next stream (see [`init_early`]).
   pub fn destroy(self) {
     unsafe {
       self.surface_fn.destroy_surface(self.surface, None);
       if self.hw.is_none() {
         self.device.destroy_device(None);
-        self.instance.destroy_instance(None);
       }
     }
   }
