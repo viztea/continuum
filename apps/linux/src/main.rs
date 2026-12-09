@@ -59,6 +59,7 @@ fn main() {
   env_logger::Builder::from_env(
     env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn")
   )
+  .format_timestamp_millis()
   .init();
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.iter().any(|a| a == "--install-desktop-file") {

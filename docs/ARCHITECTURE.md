@@ -992,6 +992,15 @@ Other threads post messages (`ui::post`) to a foreground task.
   GPUI's wgpu was creating its own, which our lock can't cover. Verified
   with two streams in one run (connect, disconnect from the HUD, connect
   from Recent).
+- **They're made as the home window opens**, on a background thread:
+  GPUI makes its one Vulkan instance with its first window (another only
+  after losing its device), so nothing races it then, and a click on a
+  host no longer waits ~0.35 s for them. Measured in the nested KWin,
+  Enter on a host to the first picture presented: 549 ms before, 174–267
+  ms after (the rest is the window, the handshake and the host starting
+  its encoder). Tray-only (hosting) sessions still never make them; a
+  connection at startup makes them on the UI thread before any GPUI
+  window.
 - **Vulkan initialisation is serialised** (`gpu::INIT`). The renderer
   creating its instance while FFmpeg created its own device on the network
   thread crashed in the loader (a null call inside

@@ -139,6 +139,9 @@ pub fn run(
   };
   shared.publish_device(r.gpu.hw.clone());
   r.on_present = on_present;
+  // Logged once: with the app's "connecting to" line, how long a
+  // connection takes to show something.
+  let mut first_shown = false;
   loop {
     let (picture, tiles, reset, resize, smooth, tearing, layers) = {
       let mut p = shared.pending.lock().unwrap();
@@ -196,6 +199,10 @@ pub fn run(
     let capture = picture.as_ref().map(|p| p.1).unwrap_or(0);
     r.next_present = picture.as_ref().map(|p| (p.1, p.2));
     match r.draw(picture.map(|p| p.0), tiles, reset) {
+      Ok(true) if !first_shown => {
+        first_shown = true;
+        log::info!("first picture presented");
+      }
       Ok(true) if capture > 0 => {
         let now = now_us();
         if now > capture {
