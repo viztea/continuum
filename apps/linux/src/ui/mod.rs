@@ -437,9 +437,6 @@ fn stream_event(generation: u64, e: Event, cx: &mut App) {
       let c = cx.global_mut::<Core>();
       if c.reconnect.take().is_some() {
         ::log::info!("reconnected");
-        if let Some(s) = c.stream.lock().unwrap().as_ref() {
-          s.notice(None);
-        }
       }
       c.phase = Phase::Streaming;
       if let Some((name, address)) = c.target.clone() {

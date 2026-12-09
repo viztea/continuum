@@ -91,6 +91,10 @@ impl Stream {
       stats.clone(),
       events.clone()
     )?;
+    // Until the host admits us (a handshake can take seconds).
+    let _ = window
+      .tx
+      .send(WinCmd::Notice(Some(format!("Connecting to {title}…"))));
     let clipboard = clipboard::ClipboardSync::start();
     let net = Net::new(&shared, &window, &events, &stats, &clipboard, title);
     let client = match Client::connect(dial, &settings::config_dir(), net) {
@@ -277,6 +281,8 @@ impl Handler for Net {
   fn stream_config(&mut self, c: StreamConfig) {
     if !self.admitted {
       self.admitted = true;
+      // "Connecting…" or "Reconnecting…".
+      let _ = self.win.send(WinCmd::Notice(None));
       (self.events)(Event::Connected(self.fingerprint.clone()));
     }
     log::info!("stream {}x{}@{} {:?}", c.width, c.height, c.fps, c.codec);
