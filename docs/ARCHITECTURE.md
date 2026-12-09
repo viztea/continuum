@@ -374,6 +374,19 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
 - **Clean exit:** SIGTERM/SIGINT are handled on one thread. It restores VRR
   and windows moved to the virtual display, then calls `_exit`, avoiding
   CUDA/PipeWire atexit handlers that hung `systemctl stop` for 10 s.
+- **Panics:** a panic hook (installed first in `main`) logs the thread,
+  message and location, then exits the same way with code 101. A dead
+  `net` thread would otherwise leave a host that advertises but serves no
+  one. The supervisor (systemd, the Mac app) restarts it. `exit` runs once:
+  re-entered on the same thread (a hook panicked) it calls `_exit` at once,
+  and hooks still running after 5 s are abandoned.
+- **Encoder failures** (a VideoToolbox session invalidated by sleep or a GPU
+  switch, a transient NVENC error) don't end the host. The encoder is
+  dropped and the reopen path runs after 50 ms, doubling up to 2 s. That
+  path sends the stream config (the viewer drops its lossless tiles) and
+  forces a keyframe. A frame cut short by the failure spends its id, so the
+  viewer counts it lost. The video loop gives up only after 5 failures in a
+  row (opens and encodes alike) or 10 s without a successful encode.
 - Encoding is capped at `--fps` even when the compositor delivers at display
   refresh. The newest frame of a burst is always encoded once its slot comes due.
 - Encoder settings: no B-frames, `low_delay`/`ull` tuning, infinite GOP with

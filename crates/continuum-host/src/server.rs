@@ -957,6 +957,72 @@ impl Stats {
   }
 }
 
+/// Encoder failures in a row before the host gives up (and exits, for the
+/// supervisor to restart it), or the time since the first of them.
+const ENCODER_MAX_FAILURES: u32 = 5;
+const ENCODER_GIVE_UP_AFTER: Duration = Duration::from_secs(10);
+/// Wait before reopening the encoder: doubles per failure, up to the cap.
+const ENCODER_RETRY_FIRST: Duration = Duration::from_millis(50);
+const ENCODER_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Rides out encoder failures (a VideoToolbox session invalidated by sleep
+/// or a GPU switch, a transient NVENC error): the failed encoder is dropped
+/// and the reopen path runs after a growing delay, starting the stream again
+/// with a keyframe. Only persistent failure ends the video loop.
+#[derive(Default)]
+struct EncoderRecovery {
+  /// Failures since the last successful encode, and when the first was.
+  failures: u32,
+  since: Option<Instant>,
+  /// The encoder is to be reopened, not before this.
+  retry_at: Option<Instant>
+}
+
+impl EncoderRecovery {
+  /// An encode or open failed (the encoder is already dropped). `Err` once
+  /// failures persist.
+  fn failed(&mut self, now: Instant, e: anyhow::Error) -> Result<()> {
+    self.failures += 1;
+    let since = *self.since.get_or_insert(now);
+    if self.failures >= ENCODER_MAX_FAILURES || now.duration_since(since) > ENCODER_GIVE_UP_AFTER {
+      return Err(e.context(format!(
+        "encoder failed {} times in a row over {:.1} s",
+        self.failures,
+        now.duration_since(since).as_secs_f64()
+      )));
+    }
+    let delay = ENCODER_RETRY_FIRST
+      .saturating_mul(1 << (self.failures - 1).min(16))
+      .min(ENCODER_RETRY_MAX);
+    log::warn!(
+      "{e:#}; reopening the encoder in {} ms (failure {} of {ENCODER_MAX_FAILURES})",
+      delay.as_millis(),
+      self.failures
+    );
+    self.retry_at = Some(now + delay);
+    Ok(())
+  }
+
+  /// Waiting to reopen, and not yet due.
+  fn waiting(&self, now: Instant) -> bool {
+    self.retry_at.is_some_and(|t| now < t)
+  }
+
+  /// A new encoder is open: the retry is done (failures count on until a
+  /// frame encodes).
+  fn opened(&mut self) {
+    self.retry_at = None;
+  }
+
+  /// A frame encoded: the encoder works.
+  fn encoded(&mut self) {
+    if self.failures > 0 {
+      log::info!("encoder recovered after {} failures", self.failures);
+      *self = Self::default();
+    }
+  }
+}
+
 fn video_loop(
   cfg: &ServerConfig, enc_cfg: &EncoderConfig, socket: &UdpSocket, shared: &Shared, source: &Source
 ) -> Result<()> {
@@ -1049,6 +1115,7 @@ fn video_loop(
   let mut pass_start = Instant::now();
   let mut prefix: Vec<u8> = Vec::new();
   let mut joined: Vec<u8> = Vec::new();
+  let mut recovery = EncoderRecovery::default();
 
   loop {
     // Frame timing reports the viewer's true refresh (its size message
@@ -1074,6 +1141,13 @@ fn video_loop(
       next_due.saturating_duration_since(Instant::now())
     } else {
       Duration::from_millis(20)
+    };
+    // Reopening a failed encoder: come back when it's due.
+    let wait = match recovery.retry_at {
+      Some(t) => t
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(20)),
+      None => wait
     };
     // Sending tiles: come back soon for the next batch.
     let wait = if lossless.as_ref().is_some_and(|l| l.sending()) {
@@ -1116,6 +1190,8 @@ fn video_loop(
       }
     }
     let Some(addr) = shared.peer_addr() else {
+      // A failed encoder is reopened for the next viewer, afresh.
+      recovery = EncoderRecovery::default();
       continue;
     };
     let Some(frame) = &last else { continue };
@@ -1264,7 +1340,11 @@ fn video_loop(
       last_fresh_at.is_none_or(|t| now.duration_since(t) >= fresh_gap.mul_f32(1.5));
     let flush = (refresh_left > 0 || refine_left > 0 || tail_now) && now >= next_due;
     let fresh_ready = pending && now >= fresh_due && hold_until.is_none_or(|h| now >= h);
-    if !force_key && !recovered && !flush && !fresh_ready {
+    // A failed encoder is reopened (with a keyframe) once its retry is due,
+    // even if nothing else is.
+    if recovery.waiting(now) ||
+      (!force_key && !recovered && !flush && !fresh_ready && recovery.retry_at.is_none())
+    {
       continue;
     }
     if pending {
@@ -1294,7 +1374,14 @@ fn video_loop(
 
     if encoder.as_ref().is_none_or(|e| !e.matches(frame)) {
       drop(encoder.take()); // release the hardware session before opening a new one
-      let e = open_encoder(enc_cfg, frame)?;
+      let e = match open_encoder(enc_cfg, frame) {
+        Ok(e) => e,
+        Err(e) => {
+          recovery.failed(now, e.context("opening the encoder"))?;
+          continue;
+        }
+      };
+      recovery.opened();
       let sc = StreamConfig {
         codec: enc_cfg.codec,
         width: frame.width as u16,
@@ -1424,7 +1511,7 @@ fn video_loop(
     let mut frame_bytes = 0usize;
     let mut first_part_us = 0u64;
     let mut fec_err = None;
-    enc.encode(frame, force_key, hint.as_ref(), &mut |p: EncodedPart<
+    let result = enc.encode(frame, force_key, hint.as_ref(), &mut |p: EncodedPart<
       '_
     >| {
       encoded += p.data.len();
@@ -1494,10 +1581,25 @@ fn video_loop(
       } else {
         part = part.saturating_add(1);
       }
-    })?;
+    });
     if let Some(e) = fec_err {
       return Err(e.into());
     }
+    if let Err(e) = result {
+      // Drop the encoder: the reopen path above runs next (after a delay),
+      // sends the stream config (the viewer drops its lossless tiles) and
+      // forces a keyframe, which invalidates every tile here too.
+      encoder = None;
+      let e = e.context(format!("encoding frame {frame_id}"));
+      // Parts of this frame went out: its id is spent, and the viewer counts
+      // the frame lost rather than mixing those parts with the next one's.
+      if frame_bytes > 0 {
+        frame_id = frame_id.wrapping_add(1);
+      }
+      recovery.failed(now, e)?;
+      continue;
+    }
+    recovery.encoded();
     damage = Some(Vec::new());
     let qp = enc.last_qp();
     if trace_qp {
@@ -1613,5 +1715,168 @@ mod send_tests {
     let got = reader.join().unwrap();
     let want: Vec<(usize, u8)> = (0..150u8).map(|i| (1200, i)).collect();
     assert_eq!(got, want);
+  }
+}
+
+#[cfg(test)]
+mod encoder_recovery_tests {
+  use super::*;
+  use crate::capture::PixelLayout;
+
+  /// Fails the first encodes (as many as `fail` says, across reopens), then
+  /// works.
+  struct Flaky {
+    fail: Arc<AtomicU32>
+  }
+
+  impl VideoEncoder for Flaky {
+    fn matches(&self, _: &Frame) -> bool {
+      true
+    }
+
+    fn refresh_period(&self) -> Option<u32> {
+      None
+    }
+
+    fn encode(
+      &mut self, _: &Frame, force_keyframe: bool, _: Option<&QpHint<'_>>,
+      emit: &mut dyn FnMut(EncodedPart<'_>)
+    ) -> Result<()> {
+      if self.fail.load(Ordering::Relaxed) > 0 {
+        self.fail.fetch_sub(1, Ordering::Relaxed);
+        anyhow::bail!("session invalidated");
+      }
+      emit(EncodedPart {
+        data: &[0; 16],
+        keyframe: force_keyframe,
+        last: true
+      });
+      Ok(())
+    }
+  }
+
+  #[derive(Default)]
+  struct Run {
+    /// When each open was tried (ms since the start).
+    opens: Vec<u64>,
+    /// Keyframe flag of each frame that went out.
+    sent: Vec<bool>,
+    recovery: EncoderRecovery
+  }
+
+  /// The video loop's encoder handling on simulated time (1 ms ticks): wait
+  /// out a pending retry, open with a keyframe if there's no encoder,
+  /// encode; a failure drops the encoder.
+  fn run(encode_failures: u32, mut open_failures: u32, frames: usize) -> Result<Run> {
+    let fail = Arc::new(AtomicU32::new(encode_failures));
+    let frame = Frame {
+      width: 64,
+      height: 64,
+      stride: 256,
+      layout: PixelLayout::Bgrx,
+      capture_us: 0,
+      data: vec![0; 64 * 256],
+      gpu: None,
+      native: None,
+      damage: None
+    };
+    let start = Instant::now();
+    let mut r = Run::default();
+    let mut encoder: Option<Box<dyn VideoEncoder>> = None;
+    for ms in 1..60_000u64 {
+      if r.sent.len() == frames {
+        return Ok(r);
+      }
+      let now = start + Duration::from_millis(ms);
+      if r.recovery.waiting(now) {
+        continue;
+      }
+      let mut force_key = false;
+      if encoder.is_none() {
+        r.opens.push(ms);
+        if open_failures > 0 {
+          open_failures -= 1;
+          r.recovery.failed(now, anyhow::anyhow!("no session"))?;
+          continue;
+        }
+        encoder = Some(Box::new(Flaky { fail: fail.clone() }));
+        r.recovery.opened();
+        force_key = true;
+      }
+      let mut key = None;
+      let result = encoder
+        .as_mut()
+        .unwrap()
+        .encode(&frame, force_key, None, &mut |p| key = Some(p.keyframe));
+      if let Err(e) = result {
+        encoder = None;
+        r.recovery.failed(now, e)?;
+        continue;
+      }
+      r.recovery.encoded();
+      r.sent.push(key.unwrap());
+    }
+    panic!("stalled");
+  }
+
+  #[test]
+  fn encode_failures_reopen_with_a_keyframe_after_growing_delays() {
+    let r = run(3, 0, 5).unwrap();
+    // Opened at once, then reopened 50, 100 and 200 ms after each failure.
+    assert_eq!(r.opens, [1, 51, 151, 351]);
+    assert_eq!(r.sent, [true, false, false, false, false]);
+    assert_eq!(r.recovery.failures, 0);
+  }
+
+  #[test]
+  fn failed_opens_are_retried() {
+    let r = run(0, 3, 2).unwrap();
+    assert_eq!(r.opens, [1, 51, 151, 351]);
+    assert_eq!(r.sent, [true, false]);
+  }
+
+  #[test]
+  fn open_and_encode_failures_count_together() {
+    // 2 failed opens + 2 failed encodes: recovers.
+    let r = run(2, 2, 1).unwrap();
+    assert_eq!(r.sent, [true]);
+    // One more: the fifth failure in a row ends the loop.
+    let e = run(3, 2, 1).err().unwrap();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("failed 5 times"), "{msg}");
+    assert!(msg.contains("session invalidated"), "{msg}");
+  }
+
+  #[test]
+  fn persistent_failure_gives_up() {
+    assert!(run(u32::MAX, 0, 1).is_err());
+    assert!(run(0, u32::MAX, 1).is_err());
+  }
+
+  #[test]
+  fn a_success_resets_the_count() {
+    let t = Instant::now();
+    let mut r = EncoderRecovery::default();
+    for _ in 0..4 {
+      r.failed(t, anyhow::anyhow!("x")).unwrap();
+    }
+    r.encoded();
+    for _ in 0..4 {
+      r.failed(t, anyhow::anyhow!("x")).unwrap();
+    }
+    assert!(r.failed(t, anyhow::anyhow!("x")).is_err());
+  }
+
+  #[test]
+  fn gives_up_after_ten_seconds_without_an_encode() {
+    let t = Instant::now();
+    let mut r = EncoderRecovery::default();
+    r.failed(t, anyhow::anyhow!("x")).unwrap();
+    r.failed(t + Duration::from_secs(6), anyhow::anyhow!("x"))
+      .unwrap();
+    assert!(
+      r.failed(t + Duration::from_millis(10_500), anyhow::anyhow!("x"))
+        .is_err()
+    );
   }
 }

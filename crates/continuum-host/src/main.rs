@@ -404,6 +404,9 @@ fn install_service() -> Result<()> {
 }
 
 fn main() {
+  // A panicked thread (net, input, audio, clipboard) would leave a host
+  // that advertises but can't serve: exit, and let the supervisor restart.
+  shutdown::install_panic_hook();
   if let Err(e) = run() {
     eprintln!("Error: {e:?}");
     shutdown::exit(1);
