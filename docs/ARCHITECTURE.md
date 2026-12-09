@@ -737,11 +737,20 @@ its own when AirDrop is used).
   - A thread does the handshake, binds the seat's pointer, absolute
     pointer, keyboard, button and scroll capabilities, and tracks devices
     as they're resumed and paused.
-  - The input sink wraps each event in start-emulating / frame.
+  - Every event type goes through EIS: keys and buttons (evdev codes),
+    relative motion, absolute motion, smooth scroll (pixels) and wheel
+    notches (`scroll_discrete`, 120 per notch). Each event starts emulating
+    on its device if needed and ends with its own frame, timestamped with
+    CLOCK_MONOTONIC.
   - Absolute motion goes to physical displays in global logical coordinates
-    (stream position + size); points outside the device's regions fall
-    back.
+    (the EIS region origin for that output, else the stream position, plus
+    size).
   - The virtual display's pointer stays on KWin fake input.
+  - An event falls back to the D-Bus call below only if EIS can't take it:
+    the connection closed, no resumed device has the capability, or an
+    absolute point lies outside every region. Once `ConnectToEIS` succeeds
+    the portal routes input only through EIS, so those fallbacks can fail
+    (logged as "input injection failed").
   - On KWin 6.8, KWin provides an absolute device with one region per
     monitor, plus a relative pointer and a keyboard. Pointer motion was
     verified end to end.
