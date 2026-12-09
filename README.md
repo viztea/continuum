@@ -255,8 +255,10 @@ target/release/continuum --install-desktop-file
 ```
 
 - The main window lists hosts on your network and recent ones; click one to
-  connect, or use **Connect…** for a name or address. `continuum
-  192.168.1.20:9870` connects straight away.
+  connect (or choose with ↑ ↓ and press Enter), or use **Connect…**
+  (Ctrl+L) for a name or address. `continuum 192.168.1.20:9870` connects
+  straight away. F5 refreshes, Ctrl+, opens Settings, Ctrl+W closes a
+  window, Ctrl+Q quits.
 - Each stream opens in its own window. Move the pointer to its top edge
   for the controls (display, full screen, stats, pointer lock, mute,
   clipboard, disconnect). Shortcuts are Ctrl+Alt+Shift + the
@@ -428,13 +430,21 @@ cargo test --workspace
 cargo fmt --all
 ```
 
-The Linux app's input path has an end-to-end test that runs in a nested,
-virtual KWin, so it doesn't touch your desktop:
+The Linux app has end-to-end tests that run in nested, virtual KWins on
+their own session bus, so they don't touch your desktop or a host you run:
+input (typed into the app through KWin's EIS, checked in the host's log),
+hosting (pairing through a notification's button, the tray menu) and
+clipboard (both ways, between two KWins). The hosting test needs
+PyGObject.
 
 ```sh
 cargo build --release -p continuum-linux -p continuum-host
+cargo build --release -p continuum-host --examples
+cargo build --release -p continuum-viewer-ffi --example probe
 cargo build -p continuum-host --example eis_inject
 apps/linux/tests/input_e2e.sh
+apps/linux/tests/hosting_e2e.sh
+apps/linux/tests/clipboard_e2e.sh
 ```
 
 `cargo fmt` uses a 2-space indent; see `rustfmt.toml`.
@@ -463,6 +473,11 @@ Environment variables for testing:
 | `CONTINUUM_DEBUG_DUMP=<file>` | Linux app: append every access unit fed to the decoder (Annex-B) |
 | `CONTINUUM_DEBUG_DOWNLOAD=1` | Linux app: copy Vulkan-decoded frames instead of sampling them |
 | `CONTINUUM_VULKAN_DEVICE=<name>` | Linux app: the GPU to decode and present with |
+| `CONTINUUM_AUDIO_FRAMES=<n>` | Linux app: audio output frames per callback (default 240; 0 = the device's default) |
+| `CONTINUUM_TESTPATTERN_FPS=<n>` | Host test pattern: draw at this rate |
+| `CONTINUUM_TESTPATTERN_STILL=1` | Host test pattern: the bars stay still (lossless tiles get still areas) |
+| `CONTINUUM_TESTPATTERN_AUDIO=tone\|silence` | Host test pattern: send audio (a 440 Hz tone at −20 dBFS, or silence) |
+| `CONTINUUM_TESTPATTERN_CLIPBOARD=1` | Host test pattern (Linux): use this Wayland session's clipboard |
 
 The probe also drives the host for input and clipboard tests
 (`CONTINUUM_PROBE_WIGGLE`, `_CLICK`, `_TYPE`, `_SCROLL`, `_CLIPBOARD`,
