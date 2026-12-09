@@ -14,43 +14,93 @@ export struct HostRow {
     recent: bool,
 }
 
+// A small monitor, in the app icon's colours.
+component Monitor inherits Rectangle {
+    width: 34px;
+    height: 27px;
+    Rectangle {
+        y: 0;
+        height: 21px;
+        border-radius: 5px;
+        background: @linear-gradient(135deg, #5b8cff 0%, #b05bff 100%);
+        Rectangle {
+            x: 3px;
+            y: 3px;
+            width: parent.width - 6px;
+            height: parent.height - 6px;
+            border-radius: 3px;
+            background: #111522;
+        }
+    }
+    Rectangle {
+        x: (parent.width - 12px) / 2;
+        y: 22px;
+        width: 12px;
+        height: 4px;
+        border-radius: 2px;
+        background: #5b6ca0;
+    }
+}
+
 component HostItem inherits Rectangle {
     in property <HostRow> host;
     in property <bool> enabled: true;
     callback activated();
     callback forget();
 
-    height: host.header ? 30px : 56px;
-    border-radius: 8px;
-    background: !host.header && touch.has-hover && root.enabled ? Palette.alternate-background : transparent;
+    height: host.header ? 30px : 66px;
+    border-radius: 12px;
+    background: host.header ? transparent : touch.has-hover && root.enabled ? #ffffff24 : #ffffff0d;
+    border-width: host.header ? 0px : 1px;
+    border-color: touch.has-hover && root.enabled ? #ffffff30 : #ffffff12;
+    animate background, border-color { duration: 140ms; }
 
     if host.header: Text {
-        x: 12px;
-        y: parent.height - self.height - 4px;
+        x: 6px;
+        y: parent.height - self.height - 6px;
         text: host.name;
         font-size: 11px;
         font-weight: 600;
-        color: Palette.foreground.with-alpha(0.6);
+        letter-spacing: 0.6px;
+        color: #ffffff8c;
+    }
+    touch := TouchArea {
+        enabled: !host.header && root.enabled;
+        clicked => { root.activated(); }
     }
     if !host.header: HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 8px;
-        spacing: 8px;
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
         VerticalLayout {
             alignment: center;
-            spacing: 2px;
+            Monitor { }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
             horizontal-stretch: 1;
             Text {
                 text: host.name;
                 font-size: 14px;
                 font-weight: 600;
+                color: white;
                 overflow: elide;
             }
             Text {
                 text: host.detail;
                 font-size: 11px;
-                color: Palette.foreground.with-alpha(0.6);
+                color: #ffffff8c;
                 overflow: elide;
+            }
+        }
+        if !host.recent: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: #3ddc84;
             }
         }
         if host.recent: VerticalLayout {
@@ -61,13 +111,12 @@ component HostItem inherits Rectangle {
                 clicked => { root.forget(); }
             }
         }
-    }
-    touch := TouchArea {
-        enabled: !host.header && root.enabled;
-        // The Forget button sits on top; keep clear of it.
-        width: host.recent ? parent.width - 90px : parent.width;
-        x: 0;
-        clicked => { root.activated(); }
+        Text {
+            text: "›";
+            font-size: 22px;
+            color: touch.has-hover && root.enabled ? #ffffffcc : #ffffff4d;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -78,13 +127,18 @@ export component HomeWindow inherits Window {
     preferred-height: 600px;
     min-width: 440px;
     min-height: 360px;
+    background: #0c0e14;
 
     in property <[HostRow]> hosts;
     in property <string> error;
     // "Connecting to …" while a stream starts.
     in property <string> status;
-    // Hosting status line (empty when hosting is off).
+    // "2 hosts on this network" etc.
+    in property <string> subtitle;
+    // Hosting status line (empty when hosting is off), and its state:
+    // 0 waiting, 1 streaming, 2 starting, 3 stopped.
     in property <string> hosting;
+    in property <int> hosting-state;
     in-out property <bool> asking-address;
 
     callback connect-address(string);
@@ -96,104 +150,192 @@ export component HomeWindow inherits Window {
     callback dismiss-error();
 
     VerticalLayout {
-        padding: 14px;
-        spacing: 10px;
+        padding: 16px;
+        spacing: 12px;
 
         HorizontalLayout {
             spacing: 6px;
-            Text {
-                text: "Continuum";
-                font-size: 20px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                text: "Connect…";
-                primary: true;
-                clicked => {
-                    root.asking-address = !root.asking-address;
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                Text {
+                    text: "Continuum";
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: white;
+                }
+                Text {
+                    text: root.subtitle;
+                    font-size: 11px;
+                    color: #ffffff8c;
                 }
             }
-            Button {
-                text: "Refresh";
-                clicked => { root.refresh(); }
-            }
-            Button {
-                text: "Settings";
-                clicked => { root.open-settings(); }
-            }
-            Button {
-                text: "Quit";
-                clicked => { root.quit(); }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        text: "Connect…";
+                        primary: true;
+                        clicked => {
+                            root.asking-address = !root.asking-address;
+                        }
+                    }
+                    Button {
+                        text: "Refresh";
+                        clicked => { root.refresh(); }
+                    }
+                    Button {
+                        text: "Settings";
+                        clicked => { root.open-settings(); }
+                    }
+                    Button {
+                        text: "Quit";
+                        clicked => { root.quit(); }
+                    }
+                }
             }
         }
 
-        if root.asking-address: HorizontalLayout {
-            spacing: 6px;
-            address := LineEdit {
-                placeholder-text: "Name or address, e.g. desk-pc or 192.168.1.20:9870";
-                accepted(text) => {
-                    root.connect-address(text);
+        if root.asking-address: Rectangle {
+            border-radius: 12px;
+            background: #ffffff12;
+            border-width: 1px;
+            border-color: #ffffff1a;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 6px;
+                address := LineEdit {
+                    placeholder-text: "Name or address, e.g. desk-pc or 192.168.1.20:9870";
+                    accepted(text) => {
+                        root.connect-address(text);
+                    }
+                    init => { self.focus(); }
                 }
-                init => { self.focus(); }
-            }
-            Button {
-                text: "Connect";
-                enabled: address.text != "";
-                clicked => { root.connect-address(address.text); }
+                Button {
+                    text: "Connect";
+                    primary: true;
+                    enabled: address.text != "";
+                    clicked => { root.connect-address(address.text); }
+                }
             }
         }
 
         if root.error != "": Rectangle {
-            background: #c0392b30;
-            border-radius: 8px;
+            background: #d9434333;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #d9434366;
             HorizontalLayout {
-                padding: 8px;
-                spacing: 8px;
+                padding: 10px;
+                spacing: 10px;
                 Text {
                     text: root.error;
                     wrap: word-wrap;
+                    color: white;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
-                Button {
-                    text: "Dismiss";
-                    clicked => { root.dismiss-error(); }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Dismiss";
+                        clicked => { root.dismiss-error(); }
+                    }
                 }
             }
         }
 
-        if root.status != "": Text {
-            text: root.status;
-            color: Palette.foreground.with-alpha(0.7);
+        if root.status != "": Rectangle {
+            height: 34px;
+            border-radius: 12px;
+            background: #3d6bff26;
+            HorizontalLayout {
+                padding-left: 12px;
+                spacing: 10px;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    y: (parent.height - 8px) / 2;
+                    border-radius: 4px;
+                    background: #5b8cff;
+                    opacity: 0.4 + 0.6 * abs(sin(animation-tick() / 1s * 180deg));
+                }
+                Text {
+                    text: root.status;
+                    color: white;
+                    vertical-alignment: center;
+                }
+            }
         }
 
         if root.hosts.length == 0: Rectangle {
             vertical-stretch: 1;
-            Text {
-                text: "Looking for hosts on this network…\nUse Connect… to reach one by name or address.";
-                horizontal-alignment: center;
-                color: Palette.foreground.with-alpha(0.6);
-                wrap: word-wrap;
-                width: parent.width - 40px;
+            VerticalLayout {
+                alignment: center;
+                spacing: 14px;
+                HorizontalLayout {
+                    alignment: center;
+                    Monitor {
+                        opacity: 0.5 + 0.3 * sin(animation-tick() / 1s * 90deg);
+                    }
+                }
+                Text {
+                    text: "Looking for hosts on this network…";
+                    horizontal-alignment: center;
+                    color: #ffffffcc;
+                    font-size: 14px;
+                }
+                Text {
+                    text: "Hosts running Continuum appear here. Use Connect… to reach one by name or address.";
+                    horizontal-alignment: center;
+                    color: #ffffff80;
+                    wrap: word-wrap;
+                }
             }
         }
         if root.hosts.length > 0: ListView {
             vertical-stretch: 1;
-            for row in root.hosts: HostItem {
-                host: row;
-                enabled: root.status == "";
-                activated => { root.connect-host(row); }
-                forget => { root.forget(row.address); }
+            for row in root.hosts: VerticalLayout {
+                padding-bottom: 6px;
+                HostItem {
+                    host: row;
+                    enabled: root.status == "";
+                    activated => { root.connect-host(row); }
+                    forget => { root.forget(row.address); }
+                }
             }
         }
 
-        if root.hosting != "": Text {
-            text: root.hosting;
-            font-size: 11px;
-            color: Palette.foreground.with-alpha(0.6);
-            overflow: elide;
+        if root.hosting != "": HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                height: 28px;
+                border-radius: 14px;
+                background: #ffffff12;
+                border-width: 1px;
+                border-color: #ffffff14;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: (parent.height - 8px) / 2;
+                        border-radius: 4px;
+                        background: root.hosting-state == 1 ? #5b8cff : root.hosting-state == 2 ? #f5b342 : root.hosting-state == 3 ? #e5484d : #3ddc84;
+                    }
+                    Text {
+                        text: root.hosting;
+                        font-size: 11px;
+                        color: #ffffffcc;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
         }
     }
 }

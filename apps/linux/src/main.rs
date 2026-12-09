@@ -126,6 +126,14 @@ impl App {
         });
       }
     }
+    self.home.set_subtitle(
+      match found.len() {
+        0 => "Looking for hosts on this network".into(),
+        1 => "1 host on this network".into(),
+        n => format!("{n} hosts on this network")
+      }
+      .into()
+    );
     if self.hosts.iter().ne(rows.iter().cloned()) {
       self.hosts.set_vec(rows);
     }
@@ -184,7 +192,7 @@ impl App {
           *app.stream.lock().unwrap() = Some(s);
         }),
         Err(e) => {
-          let msg = format!("Couldn't connect to {name}: {e:#}");
+          let msg = stream::friendly(&name, &format!("{e:#}"));
           post(move |app| {
             if app.generation.get() == generation {
               app.end_stream(Some(msg));
@@ -273,21 +281,28 @@ impl App {
     self.host_serial.set(st.serial);
     let s = settings::get();
     self.refresh_settings_rows();
-    let hosting = if s.host.enabled {
-      match &st.state {
-        host_service::State::Failed(why) => format!("Hosting: stopped ({why})"),
-        host_service::State::Running | host_service::State::Service if !st.viewers.is_empty() => {
-          format!("Hosting: streaming to {} viewer(s)", st.viewers.len())
-        }
-        host_service::State::Running | host_service::State::Service => {
-          format!("Hosting: waiting for viewers at {}", HostService::address())
-        }
-        _ => "Hosting: starting…".into()
-      }
+    use host_service::State as H;
+    let n = st.viewers.len();
+    let (hosting, state) = if !s.host.enabled {
+      (String::new(), 0)
     } else {
-      String::new()
+      match &st.state {
+        H::Failed(why) => (format!("Hosting stopped: {why}"), 3),
+        H::Running | H::Service if n == 1 => ("Streaming this PC to 1 viewer".into(), 1),
+        H::Running | H::Service if n > 1 => (format!("Streaming this PC to {n} viewers"), 1),
+        H::Service => ("Hosting through the continuum-host service".into(), 0),
+        H::Running => (
+          format!(
+            "Hosting · waiting for viewers at {}",
+            HostService::address()
+          ),
+          0
+        ),
+        _ => ("Hosting · starting…".into(), 2)
+      }
     };
     self.home.set_hosting(hosting.into());
+    self.home.set_hosting_state(state);
     // Only called when the status changed (serial): the log may have too,
     // even at its 2000-line cap.
     if self.log.window().is_visible() {
@@ -691,9 +706,13 @@ fn run(background: bool, address: Option<String>) -> anyhow::Result<()> {
   let snapshot = slint::Timer::default();
   if let Some(dir) = std::env::var_os("CONTINUUM_DEBUG_SNAPSHOT") {
     let w = Rc::downgrade(&app);
+    let after = std::env::var("CONTINUUM_DEBUG_SNAPSHOT_AFTER")
+      .ok()
+      .and_then(|ms| ms.parse().ok())
+      .unwrap_or(1500);
     snapshot.start(
       slint::TimerMode::SingleShot,
-      std::time::Duration::from_millis(1500),
+      std::time::Duration::from_millis(after),
       move || {
         if let Some(app) = w.upgrade() {
           let dir = std::path::PathBuf::from(&dir);

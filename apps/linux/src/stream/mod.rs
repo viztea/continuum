@@ -89,7 +89,10 @@ impl Stream {
       tiles: s.lossless_tiles,
       last_keyframe_request: 0,
       failing_since: 0,
-      last_error_log: 0
+      last_error_log: 0,
+      name: title.to_string(),
+      admitted: false,
+      fingerprint: String::new()
     };
     let client = match Client::connect(dial, &settings::config_dir(), net) {
       Ok(c) => Arc::new(c),
@@ -163,7 +166,13 @@ struct Net {
   last_keyframe_request: u64,
   /// First decode failure of the current run (0 = decoding fine).
   failing_since: u64,
-  last_error_log: u64
+  last_error_log: u64,
+  /// The host's name, for messages.
+  name: String,
+  /// The host sent its stream configuration (it admitted us).
+  admitted: bool,
+  /// The host's key fingerprint, from the handshake.
+  fingerprint: String
 }
 
 impl Net {
@@ -179,15 +188,29 @@ impl Handler for Net {
   fn state(&mut self, state: State, message: &str) {
     match state {
       State::Connecting => {}
-      State::Connected => (self.events)(Event::Connected(message.to_string())),
+      // Connected once the host admits us (its stream configuration).
+      State::Connected => self.fingerprint = message.to_string(),
+      // A host closes at once on a viewer it hasn't paired: before any
+      // stream configuration.
+      State::Disconnected if !self.admitted && message.contains("closed") => {
+        (self.events)(Event::Ended(Some(format!(
+          "{} refused this PC: it isn't paired yet. On {0}, turn on Accept new viewers (Settings \
+           → Hosting, or its menu bar or tray item), then connect again.",
+          self.name
+        ))))
+      }
       State::Disconnected => (self.events)(Event::Ended(
         (message != "closed").then(|| format!("Disconnected: {message}"))
       )),
-      State::Failed => (self.events)(Event::Ended(Some(message.to_string())))
+      State::Failed => (self.events)(Event::Ended(Some(friendly(&self.name, message))))
     }
   }
 
   fn stream_config(&mut self, c: StreamConfig) {
+    if !self.admitted {
+      self.admitted = true;
+      (self.events)(Event::Connected(self.fingerprint.clone()));
+    }
     log::info!("stream {}x{}@{} {:?}", c.width, c.height, c.fps, c.codec);
     let (w, h) = (c.width as u32, c.height as u32);
     let _ = self.win.send(WinCmd::VideoSize(w, h));
@@ -302,6 +325,28 @@ impl Handler for Net {
         self.request_keyframe(now);
       }
     }
+  }
+}
+
+/// The viewer core's failures, in words for the home window.
+pub fn friendly(name: &str, message: &str) -> String {
+  if message.starts_with("no response from host") {
+    format!(
+      "{name} didn't answer. Check that hosting is on there, and that this PC can reach it (UDP \
+       port 9870)."
+    )
+  } else if message.starts_with("host stopped responding") {
+    format!("The connection to {name} was lost.")
+  } else if message.contains("did not resolve") || message.starts_with("resolving") {
+    format!("Couldn't find {name} on the network.")
+  } else if message.starts_with("host key for") {
+    format!(
+      "{name}'s key has changed since this PC last connected, so the connection was stopped. If \
+       {name} was reinstalled, remove its line from ~/.config/continuum/known_hosts. Details: \
+       {message}"
+    )
+  } else {
+    message.to_string()
   }
 }
 
