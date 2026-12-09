@@ -618,7 +618,12 @@ impl Encoder {
         if name == "libsvtav1" {
           // Low-delay prediction: real-time, and SVT-AV1 (4.x) refuses the
           // capped rate control in its default random-access structure.
-          opts.set("svtav1-params", "pred-struct=1");
+          // Closed-GOP key frames (`irefresh-type=2`): its default forward
+          // key frames force 4 hierarchical levels, which low-delay CBR
+          // can't do ("Unexpected temporal_layer - RPS for LD CBR"), and the
+          // encoder stalled after the first key frame. `rtc=1`: its
+          // real-time mode, 1.7 ms less from capture to delivery at 1080p144.
+          opts.set("svtav1-params", "pred-struct=1:irefresh-type=2:rtc=1");
         }
         if let Some(p) = refresh_period {
           match name {
