@@ -149,7 +149,11 @@ fn run(
   window.set_title(&title);
   window.set_app_id("dev.continuum.Continuum");
   window.set_min_size(Some((320, 200)));
-  if settings::get().start_fullscreen || std::env::var_os("CONTINUUM_FULLSCREEN").is_some() {
+  let fullscreen_env = std::env::var("CONTINUUM_FULLSCREEN").ok();
+  if fullscreen_env
+    .as_deref()
+    .map_or(settings::get().start_fullscreen, |v| v != "0")
+  {
     window.set_fullscreen(None);
   }
   window.commit();
@@ -229,6 +233,8 @@ fn run(
     show_stats: std::env::var_os("CONTINUUM_DEBUG_HUD").is_some(),
     reported_view: (false, false, false),
     client_since: None,
+    constrained: false,
+    fitted_for: None,
     reported_size: None,
     size_changed_at: None,
     exit: None
@@ -357,6 +363,10 @@ struct State {
   remote_visible: bool,
   show_stats: bool,
   client_since: Option<Instant>,
+  /// Full screen, maximized or tiled: the compositor sets the size.
+  constrained: bool,
+  /// The display the window was last fitted to.
+  fitted_for: Option<u32>,
   /// (full screen, stats, pointer locked) as last reported to the app.
   reported_view: (bool, bool, bool),
   /// Last size sent with `viewer_size`, and when the window last changed.
@@ -449,6 +459,7 @@ impl State {
         self.displays = list;
         self.active_display = active;
         self.update_title();
+        self.fit_to_display();
       }
       WinCmd::RequestKeyframe => {
         if let Some(c) = &self.client {
@@ -705,6 +716,47 @@ impl State {
     self.tearing = on;
     self.shared.update(|p| p.tearing = Some(on));
     log::info!("tearing presentation {}", if on { "on" } else { "off" });
+  }
+
+  /// Size the window to the streamed display's shape (a physical display;
+  /// a virtual one follows the window instead): as large as fits in 85% of
+  /// this output, but not past one host pixel per pixel. Once per display,
+  /// and never over full screen, maximized or tiled.
+  fn fit_to_display(&mut self) {
+    let Some(d) = self.displays.iter().find(|d| d.id == self.active_display) else {
+      return;
+    };
+    if d.is_virtual ||
+      d.width == 0 ||
+      d.height == 0 ||
+      self.constrained ||
+      !self.configured ||
+      self.fitted_for == Some(d.id)
+    {
+      return;
+    }
+    let Some((ow, oh)) = self
+      .output
+      .clone()
+      .or_else(|| self.outputs.outputs().next())
+      .and_then(|o| self.outputs.info(&o))
+      .and_then(|i| i.logical_size)
+    else {
+      return;
+    };
+    let scale = self.scale();
+    let (dw, dh) = (d.width as f64, d.height as f64);
+    let k = (ow as f64 * 0.85 / dw)
+      .min(oh as f64 * 0.85 / dh)
+      .min(1.0 / scale);
+    let size = ((dw * k).round() as u32, (dh * k).round() as u32);
+    let name = d.name.clone();
+    self.fitted_for = Some(d.id);
+    if size.0 >= 320 && size.1 >= 200 && size != self.logical {
+      log::info!("window fitted to {name}: {}x{}", size.0, size.1);
+      self.logical = size;
+      self.apply_size();
+    }
   }
 
   fn toggle_fullscreen(&mut self) {
@@ -1131,8 +1183,14 @@ impl CompositorHandler for State {
       "window on {:?}",
       self.outputs.info(output).and_then(|i| i.name)
     );
+    let first = self.output.is_none();
     self.output = Some(output.clone());
     self.size_changed_at = Some(Instant::now());
+    if first {
+      // Fitted before the output was known: fit again for this one.
+      self.fitted_for = None;
+      self.fit_to_display();
+    }
   }
 
   fn surface_leave(
@@ -1171,6 +1229,15 @@ impl WindowHandler for State {
       h.map_or(self.logical.1, |v| v.get())
     );
     self.fullscreen = configure.state.contains(WindowState::FULLSCREEN);
+    // Sized by the compositor or the user: don't fit over that.
+    self.constrained = self.fullscreen ||
+      configure.state.intersects(
+        WindowState::MAXIMIZED |
+          WindowState::TILED_LEFT |
+          WindowState::TILED_RIGHT |
+          WindowState::TILED_TOP |
+          WindowState::TILED_BOTTOM
+      );
     self.update_tearing();
     self.report_view();
     if !self.configured || size != self.logical {
@@ -1178,6 +1245,7 @@ impl WindowHandler for State {
       self.configured = true;
       self.apply_size();
     }
+    self.fit_to_display();
   }
 }
 
