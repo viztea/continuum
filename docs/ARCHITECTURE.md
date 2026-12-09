@@ -980,6 +980,11 @@ stays MPL-2.0.
   fingerprint and address (click to copy), Open Continuum, Hosting
   Settings…, Host Log, Stop Hosting, Quit. Closing the home window keeps
   the app running while hosting or streaming.
+- Every window has the app id `dev.continuum.Continuum` (Slint's through
+  `set_xdg_app_id`, the stream window's through xdg-shell), and
+  `continuum --install-desktop-file` (or Settings → About) writes the
+  matching launcher entry and icon under `~/.local/share`, so KDE shows the
+  app's name and icon for its windows.
 - One app per user (`flock` on `linux-app.lock`): a second one would start
   a second host on the same port.
 - Virtual display: Settings → Hosting runs `continuum-host

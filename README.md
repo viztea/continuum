@@ -247,6 +247,13 @@ cargo build --release -p continuum-linux -p continuum-host
 target/release/continuum
 ```
 
+To add it to the application launcher (with its icon), once per build
+location, or use Settings → About → Add:
+
+```sh
+target/release/continuum --install-desktop-file
+```
+
 - The main window lists hosts on your network and recent ones; click one to
   connect, or use **Connect…** for a name or address. `continuum
   192.168.1.20:9870` connects straight away.

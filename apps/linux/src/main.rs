@@ -10,6 +10,7 @@
 //! `continuum [host[:port]]` connects straight away; `--background` starts
 //! in the tray when hosting is on (for the autostart entry).
 
+mod desktop;
 mod discovery;
 mod host_service;
 mod lan;
@@ -402,6 +403,13 @@ impl App {
       self.host.forget(fp);
     } else if key == "host.log" {
       self.open_log();
+    } else if key == "desktop" {
+      if let Err(e) = desktop::install() {
+        self
+          .home
+          .set_error(format!("Adding Continuum to the launcher: {e:#}").into());
+      }
+      self.refresh_settings_rows();
     } else if key == "accept" {
       settings::update(|s| s.host.accept_new = true);
     } else if key == "host.desktop_file" {
@@ -498,6 +506,16 @@ fn main() {
   )
   .init();
   let args: Vec<String> = std::env::args().skip(1).collect();
+  if args.iter().any(|a| a == "--install-desktop-file") {
+    match desktop::install() {
+      Ok(p) => println!("installed {}", p.display()),
+      Err(e) => {
+        eprintln!("Error: {e:#}");
+        std::process::exit(1);
+      }
+    }
+    return;
+  }
   let background = args.iter().any(|a| a == "--background");
   let address = args.iter().find(|a| !a.starts_with('-')).cloned();
 
@@ -514,6 +532,10 @@ fn main() {
 }
 
 fn run(background: bool, address: Option<String>) -> anyhow::Result<()> {
+  // Before any window: KDE matches windows to the launcher entry by it.
+  // Needs the platform up first.
+  slint::BackendSelector::new().select()?;
+  slint::set_xdg_app_id(desktop::APP_ID)?;
   let home = HomeWindow::new()?;
   let settings_win = SettingsWindow::new()?;
   let log_win = LogWindow::new()?;

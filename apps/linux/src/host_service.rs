@@ -676,11 +676,17 @@ pub fn set_open_at_login(on: bool) {
   let Ok(exe) = std::env::current_exe() else {
     return;
   };
-  let entry = format!(
-    "[Desktop Entry]\nType=Application\nName=Continuum\nComment=Remote desktop: view and \
-     host\nExec={} --background\nIcon=video-display\nX-KDE-autostart-phase=2\n",
-    exe.display()
-  );
+  let entry = [
+    "[Desktop Entry]".to_string(),
+    "Type=Application".into(),
+    "Name=Continuum".into(),
+    "Comment=Remote desktop: view and host".into(),
+    format!("Exec={} --background", exe.display()),
+    "Icon=dev.continuum.Continuum".into(),
+    "X-KDE-autostart-phase=2".into(),
+    String::new()
+  ]
+  .join("\n");
   if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, entry)) {
     log::warn!("autostart entry: {e}");
   }

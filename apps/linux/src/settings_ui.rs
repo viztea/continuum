@@ -185,6 +185,23 @@ fn group_rows(group: &str, s: &Settings, host: &Status) -> Vec<Row> {
         "version about"
       ),
       note("A local-first, low-latency remote desktop. Licensed under the MPL 2.0."),
+      if crate::desktop::installed() {
+        value(
+          "",
+          "Application launcher",
+          "Added",
+          "",
+          "desktop launcher menu icon"
+        )
+      } else {
+        value(
+          "desktop",
+          "Application launcher",
+          "Not added for this build",
+          "Add",
+          "desktop launcher menu icon"
+        )
+      },
     ],
     _ => Vec::new()
   }
