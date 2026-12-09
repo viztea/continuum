@@ -8,16 +8,18 @@
 //! fraction of a millisecond, and waiting for it keeps the upload buffer
 //! simple.
 
-use std::ffi::{CStr, c_void};
+use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
-use ash::vk;
+use anyhow::{Result, anyhow, bail};
+use ash::vk::{self, Handle};
 use continuum_core::now_us;
 
 use super::decode::{Layout, Picture};
+use super::gpu::{Gpu, HwDevice, VkFrameRef};
 
 const TILE: u32 = continuum_core::wire::tiles::SIZE;
 
@@ -65,10 +67,30 @@ pub struct Shared {
   pub wake: Condvar,
   /// Capture → presented (µs) of recent frames; drained by the stats.
   pub latencies: Mutex<Vec<u64>>,
-  pub failed: AtomicBool
+  pub failed: AtomicBool,
+  /// The renderer's device, for the decoder: `None` until the renderer has
+  /// started, then `Some(None)` if it isn't shared.
+  device: Mutex<Option<Option<Arc<HwDevice>>>>,
+  device_set: Condvar
 }
 
 impl Shared {
+  fn publish_device(&self, d: Option<Arc<HwDevice>>) {
+    *self.device.lock().unwrap() = Some(d);
+    self.device_set.notify_all();
+  }
+
+  /// The renderer's Vulkan device if it shares one, waiting up to `timeout`
+  /// for the renderer to start.
+  pub fn device(&self, timeout: Duration) -> Option<Arc<HwDevice>> {
+    let g = self.device.lock().unwrap();
+    let (g, _) = self
+      .device_set
+      .wait_timeout_while(g, timeout, |d| d.is_none())
+      .unwrap();
+    g.clone().flatten()
+  }
+
   pub fn update(&self, f: impl FnOnce(&mut Pending)) {
     f(&mut self.pending.lock().unwrap());
     self.wake.notify_one();
@@ -81,10 +103,12 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
     Ok(r) => r,
     Err(e) => {
       log::error!("Vulkan: {e:#}");
+      shared.publish_device(None);
       shared.failed.store(true, Ordering::Relaxed);
       return;
     }
   };
+  shared.publish_device(r.gpu.hw.clone());
   loop {
     let (picture, tiles, reset, resize, smooth) = {
       let mut p = shared.pending.lock().unwrap();
@@ -165,17 +189,15 @@ struct Swapchain {
   framebuffers: Vec<vk::Framebuffer>,
   /// Signalled when rendering to image i finishes (waited by present).
   done: Vec<vk::Semaphore>,
-  extent: vk::Extent2D
+  images: Vec<vk::Image>,
+  extent: vk::Extent2D,
+  /// Images can be copied from (for `CONTINUUM_DEBUG_CAPTURE`).
+  readable: bool
 }
 
 struct Renderer {
-  _entry: ash::Entry,
-  instance: ash::Instance,
-  surface_fn: ash::khr::surface::Instance,
-  surface: vk::SurfaceKHR,
-  pdev: vk::PhysicalDevice,
+  gpu: Gpu,
   device: ash::Device,
-  queue: vk::Queue,
   swapchain_fn: ash::khr::swapchain::Device,
   mem: vk::PhysicalDeviceMemoryProperties,
   format: vk::SurfaceFormatKHR,
@@ -194,6 +216,14 @@ struct Renderer {
   /// Video planes for the current layout and size.
   planes: Vec<Image>,
   plane_layout: Option<(Layout, u32, u32)>,
+  /// The picture being shown, when it's sampled in FFmpeg's images.
+  gpu_frame: Option<Picture>,
+  /// Views of FFmpeg's images, by (image, aspect), for its frame pool
+  /// `views_key`.
+  views: HashMap<(vk::Image, vk::ImageAspectFlags), vk::ImageView>,
+  views_key: usize,
+  /// What's on screen: layout and size.
+  shown: Option<(Layout, u32, u32)>,
   /// Lossless tiles (BGRA, alpha 1 where set) at the stream's size.
   tiles: Option<Image>,
   tiles_used: bool,
@@ -208,7 +238,9 @@ struct Renderer {
   size: (u32, u32),
   smooth: bool,
   dirty: bool,
-  has_picture: bool
+  /// `CONTINUUM_DEBUG_CAPTURE=<file.ppm>`: save the presented image once
+  /// this many pictures have been shown.
+  capture: Option<(std::path::PathBuf, u32)>
 }
 
 // SAFETY: used only on the render thread after creation.
@@ -226,76 +258,15 @@ impl Renderer {
     // SAFETY: Vulkan calls with valid create infos; objects are destroyed in
     // `destroy`.
     unsafe {
-      let entry = ash::Entry::load().context("loading libvulkan")?;
-      let app = vk::ApplicationInfo::default()
-        .application_name(c"Continuum")
-        .api_version(vk::API_VERSION_1_1);
-      let exts = [
-        ash::khr::surface::NAME.as_ptr(),
-        ash::khr::wayland_surface::NAME.as_ptr()
-      ];
-      let instance = entry
-        .create_instance(
-          &vk::InstanceCreateInfo::default()
-            .application_info(&app)
-            .enabled_extension_names(&exts),
-          None
-        )
-        .context("creating the Vulkan instance")?;
-      let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
-      let wl = ash::khr::wayland_surface::Instance::new(&entry, &instance);
-      let surface = wl
-        .create_wayland_surface(
-          &vk::WaylandSurfaceCreateInfoKHR::default()
-            .display(handles.display.cast())
-            .surface(handles.surface.cast()),
-          None
-        )
-        .context("creating the Wayland surface")?;
+      let gpu = Gpu::open(handles)?;
+      let device = gpu.device.clone();
+      let family = gpu.family;
+      let swapchain_fn = ash::khr::swapchain::Device::new(&gpu.instance, &device);
+      let mem = gpu.instance.get_physical_device_memory_properties(gpu.pdev);
 
-      // A GPU that can present here; discrete first.
-      let mut best: Option<(u8, vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
-      for pdev in instance.enumerate_physical_devices()? {
-        let props = instance.get_physical_device_properties(pdev);
-        let families = instance.get_physical_device_queue_family_properties(pdev);
-        for (i, f) in families.iter().enumerate() {
-          if f.queue_flags.contains(vk::QueueFlags::GRAPHICS) &&
-            surface_fn
-              .get_physical_device_surface_support(pdev, i as u32, surface)
-              .unwrap_or(false)
-          {
-            let rank = match props.device_type {
-              vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-              vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-              _ => 2
-            };
-            if best.as_ref().is_none_or(|(r, ..)| rank < *r) {
-              best = Some((rank, pdev, i as u32, props));
-            }
-            break;
-          }
-        }
-      }
-      let (_, pdev, family, props) = best.ok_or_else(|| anyhow!("no GPU can present here"))?;
-      let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
-      log::info!("presenting with {name}");
-      let prio = [1.0];
-      let queues = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(family)
-        .queue_priorities(&prio)];
-      let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
-      let device = instance.create_device(
-        pdev,
-        &vk::DeviceCreateInfo::default()
-          .queue_create_infos(&queues)
-          .enabled_extension_names(&dev_exts),
-        None
-      )?;
-      let queue = device.get_device_queue(family, 0);
-      let swapchain_fn = ash::khr::swapchain::Device::new(&instance, &device);
-      let mem = instance.get_physical_device_memory_properties(pdev);
-
-      let formats = surface_fn.get_physical_device_surface_formats(pdev, surface)?;
+      let formats = gpu
+        .surface_fn
+        .get_physical_device_surface_formats(gpu.pdev, gpu.surface)?;
       let format = formats
         .iter()
         .find(|f| {
@@ -454,13 +425,8 @@ impl Renderer {
       let acquired = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
 
       let mut r = Self {
-        _entry: entry,
-        instance,
-        surface_fn,
-        surface,
-        pdev,
+        gpu,
         device,
-        queue,
         swapchain_fn,
         mem,
         format,
@@ -478,6 +444,10 @@ impl Renderer {
         swapchain: None,
         planes: Vec::new(),
         plane_layout: None,
+        gpu_frame: None,
+        views: HashMap::new(),
+        views_key: 0,
+        shown: None,
         tiles: None,
         tiles_used: false,
         blank: Image {
@@ -496,7 +466,7 @@ impl Renderer {
         size,
         smooth,
         dirty: true,
-        has_picture: false
+        capture: std::env::var_os("CONTINUUM_DEBUG_CAPTURE").map(|p| (p.into(), 240))
       };
       r.blank = r.create_image(1, 1, vk::Format::R8G8B8A8_UNORM, 4)?;
       r.ensure_staging(1 << 20)?;
@@ -685,19 +655,29 @@ impl Renderer {
       self.device.end_command_buffer(self.cmd)?;
       self.device.reset_fences(&[self.fence])?;
       let cmds = [self.cmd];
-      self.device.queue_submit(
-        self.queue,
-        &[vk::SubmitInfo::default().command_buffers(&cmds)],
-        self.fence
-      )?;
+      {
+        let _q = self.gpu.lock();
+        self.device.queue_submit(
+          self.gpu.queue,
+          &[vk::SubmitInfo::default().command_buffers(&cmds)],
+          self.fence
+        )?;
+      }
       self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
     }
     Ok(())
   }
 
+  /// Bind the uploaded planes (and tiles).
   fn write_descriptors(&self) {
+    let views: Vec<vk::ImageView> = self.planes.iter().map(|p| p.view).collect();
+    self.write_views(&views);
+  }
+
+  /// Bind up to three plane views (blank for the rest) and the tiles.
+  fn write_views(&self, planes: &[vk::ImageView]) {
     let views: Vec<vk::ImageView> = (0..3)
-      .map(|i| self.planes.get(i).map_or(self.blank.view, |p| p.view))
+      .map(|i| planes.get(i).copied().unwrap_or(self.blank.view))
       .chain([self.tiles.as_ref().map_or(self.blank.view, |t| t.view)])
       .collect();
     let infos: Vec<[vk::DescriptorImageInfo; 1]> = views
@@ -723,11 +703,20 @@ impl Renderer {
     unsafe { self.device.update_descriptor_sets(&writes, &[]) };
   }
 
+  /// Wait for everything on our queue. Not `vkDeviceWaitIdle`: FFmpeg
+  /// submits to the shared device from other threads.
+  fn idle(&self) -> Result<()> {
+    let _q = self.gpu.lock();
+    unsafe { self.device.queue_wait_idle(self.gpu.queue)? };
+    Ok(())
+  }
+
   fn present_mode(&self) -> vk::PresentModeKHR {
     let modes = unsafe {
       self
+        .gpu
         .surface_fn
-        .get_physical_device_surface_present_modes(self.pdev, self.surface)
+        .get_physical_device_surface_present_modes(self.gpu.pdev, self.gpu.surface)
         .unwrap_or_default()
     };
     let want: &[vk::PresentModeKHR] = if self.smooth {
@@ -748,10 +737,11 @@ impl Renderer {
 
   fn recreate_swapchain(&mut self) -> Result<()> {
     unsafe {
-      self.device.device_wait_idle()?;
+      self.idle()?;
       let caps = self
+        .gpu
         .surface_fn
-        .get_physical_device_surface_capabilities(self.pdev, self.surface)?;
+        .get_physical_device_surface_capabilities(self.gpu.pdev, self.gpu.surface)?;
       let extent = if caps.current_extent.width != u32::MAX {
         caps.current_extent
       } else {
@@ -771,16 +761,25 @@ impl Renderer {
         count = count.min(caps.max_image_count);
       }
       let mode = self.present_mode();
+      let readable = self.capture.is_some() &&
+        caps
+          .supported_usage_flags
+          .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+      let usage = if readable {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+      } else {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+      };
       let old = self.swapchain.take();
       let handle = self.swapchain_fn.create_swapchain(
         &vk::SwapchainCreateInfoKHR::default()
-          .surface(self.surface)
+          .surface(self.gpu.surface)
           .min_image_count(count)
           .image_format(self.format.format)
           .image_color_space(self.format.color_space)
           .image_extent(extent)
           .image_array_layers(1)
-          .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+          .image_usage(usage)
           .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
           .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
           .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -831,7 +830,15 @@ impl Renderer {
         mode,
         images.len()
       );
-      self.swapchain = Some(Swapchain { handle, views, framebuffers, done, extent });
+      self.swapchain = Some(Swapchain {
+        handle,
+        views,
+        framebuffers,
+        done,
+        images,
+        extent,
+        readable
+      });
       self.dirty = false;
     }
     Ok(())
@@ -936,14 +943,39 @@ impl Renderer {
       self.recreate_swapchain()?;
     }
 
-    // Stage the picture's planes and the tiles.
+    // A frame in FFmpeg's Vulkan images is sampled where it is, if its
+    // planes can be viewed; otherwise it's downloaded and uploaded.
+    let mut picture = picture;
+    let mut gpu_picture = None;
+    if let Some(p) = &picture &&
+      p.vulkan().is_some()
+    {
+      if self.can_sample(p) {
+        gpu_picture = picture.take();
+      } else {
+        picture = match p.download() {
+          Ok(d) => Some(d),
+          Err(e) => {
+            log::warn!("{e:#}");
+            None
+          }
+        };
+      }
+    }
+    let new_picture = picture.is_some() || gpu_picture.is_some();
+
+    // Stage an uploaded picture's planes and the tiles.
     let mut copies: Vec<(usize, vk::BufferImageCopy)> = Vec::new();
     let mut tile_clears: Vec<vk::BufferImageCopy> = Vec::new();
     let mut clear_all_tiles = false;
-    let mut new_picture = false;
+    let mut offset = 0usize;
     if let Some(pic) = &picture {
       match pic.layout() {
         Some(layout) => {
+          if self.gpu_frame.take().is_some() {
+            // Back from sampling FFmpeg's images.
+            self.write_descriptors();
+          }
           self.ensure_planes(layout, pic.width(), pic.height())?;
           self.params = color_params(pic.full_range(), pic.bt601());
           let mut need = 0;
@@ -954,7 +986,6 @@ impl Renderer {
           // Room for the tiles too, so staging them can't reallocate the
           // buffer under the planes.
           self.ensure_staging(need + tile_bytes(&tiles) + 512)?;
-          let mut offset = 0usize;
           for (i, p) in self.planes.iter().enumerate() {
             let (bytes, stride) = pic.plane(i, p.height);
             // SAFETY: staging is at least `need` bytes.
@@ -975,19 +1006,28 @@ impl Renderer {
             ));
             offset = (offset + bytes.len()).next_multiple_of(256);
           }
-          new_picture = true;
-          self.has_picture = true;
-          self.stage_tiles(tiles, offset, &mut tile_clears, &mut clear_all_tiles)?;
+          self.shown = Some((layout, pic.width(), pic.height()));
         }
-        None => {
-          log::warn!("can't show {} pictures", pic.format_name());
-          self.stage_tiles(tiles, 0, &mut tile_clears, &mut clear_all_tiles)?;
-        }
+        None => log::warn!("can't show {} pictures", pic.format_name())
       }
-    } else {
-      self.stage_tiles(tiles, 0, &mut tile_clears, &mut clear_all_tiles)?;
     }
     drop(picture);
+    if let Some(pic) = gpu_picture {
+      self.params = color_params(pic.full_range(), pic.bt601());
+      self.shown = pic.layout().map(|l| (l, pic.width(), pic.height()));
+      // The one shown before is done with (the fence was waited for).
+      self.gpu_frame = Some(pic);
+    }
+    self.stage_tiles(tiles, offset, &mut tile_clears, &mut clear_all_tiles)?;
+
+    // Sampling FFmpeg's images: bind their views, and (under the frame's
+    // lock, from recording to submission) transition them and chain onto
+    // their timeline semaphores.
+    let frame = self.gpu_frame.as_ref().and_then(|p| p.vulkan());
+    if let Some(f) = &frame {
+      let views = self.frame_views(f)?;
+      self.write_views(&views);
+    }
 
     let Some(sc) = &self.swapchain else {
       return Ok(false);
@@ -1011,7 +1051,25 @@ impl Renderer {
     let framebuffer = sc.framebuffers[index as usize];
     let done = sc.done[index as usize];
     let cmd = self.cmd;
-    unsafe {
+    let frame_lock = frame.as_ref().map(FrameLock::new);
+    // (image, semaphore, value it's ready at) of the frame's images.
+    let frame_images: Vec<(vk::Image, vk::Semaphore, u64)> = frame
+      .as_ref()
+      .map(|f| {
+        f.images()
+          .into_iter()
+          .enumerate()
+          .map(|(i, img)| unsafe {
+            (
+              img,
+              vk::Semaphore::from_raw((*f.frame).sem[i]),
+              (*f.frame).sem_value[i]
+            )
+          })
+          .collect()
+      })
+      .unwrap_or_default();
+    let readback = unsafe {
       self
         .device
         .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
@@ -1019,6 +1077,32 @@ impl Renderer {
         cmd,
         &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
       )?;
+      if let Some(f) = &frame {
+        let barriers: Vec<_> = frame_images
+          .iter()
+          .enumerate()
+          .map(|(i, (img, ..))| {
+            vk::ImageMemoryBarrier::default()
+              .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+              .dst_access_mask(vk::AccessFlags::SHADER_READ)
+              .old_layout(vk::ImageLayout::from_raw((*f.frame).layout[i]))
+              .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+              .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+              .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+              .image(*img)
+              .subresource_range(full_range())
+          })
+          .collect();
+        self.device.cmd_pipeline_barrier(
+          cmd,
+          vk::PipelineStageFlags::ALL_COMMANDS,
+          vk::PipelineStageFlags::FRAGMENT_SHADER,
+          vk::DependencyFlags::empty(),
+          &[],
+          &[],
+          &barriers
+        );
+      }
       for (i, copy) in &copies {
         let img = self.planes[*i].image;
         self.transition(
@@ -1087,9 +1171,7 @@ impl Renderer {
           .clear_values(&clear),
         vk::SubpassContents::INLINE
       );
-      if self.has_picture &&
-        let Some((_, vw, vh)) = self.plane_layout
-      {
+      if let Some((layout, vw, vh)) = self.shown {
         let fit = fit_rect((vw, vh), (extent.width, extent.height));
         self.device.cmd_set_viewport(
           cmd,
@@ -1123,7 +1205,7 @@ impl Renderer {
         for (i, v) in self.params.iter().enumerate() {
           push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
         }
-        let interleaved = matches!(self.plane_layout, Some((Layout::Nv12, ..))) as i32;
+        let interleaved = (layout == Layout::Nv12) as i32;
         let use_tiles = (self.tiles_used && self.tiles.is_some()) as i32;
         push[48..52].copy_from_slice(&interleaved.to_ne_bytes());
         push[52..56].copy_from_slice(&use_tiles.to_ne_bytes());
@@ -1133,27 +1215,68 @@ impl Renderer {
         self.device.cmd_draw(cmd, 3, 1, 0, 0);
       }
       self.device.cmd_end_render_pass(cmd);
+      let readback = match &mut self.capture {
+        Some((_, n)) if new_picture && self.shown.is_some() => {
+          *n = n.saturating_sub(1);
+          *n == 0
+        }
+        _ => false
+      };
+      let readback = if readback && self.swapchain.as_ref().is_some_and(|s| s.readable) {
+        let image = self.swapchain.as_ref().unwrap().images[index as usize];
+        Some(self.record_readback(cmd, image, extent)?)
+      } else {
+        None
+      };
       self.device.end_command_buffer(cmd)?;
       self.device.reset_fences(&[self.fence])?;
-      let wait = [self.acquired];
-      let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+
+      // Wait for the swapchain image and the frame's images; signal the
+      // present and the frame's next timeline values.
+      let mut wait = vec![self.acquired];
+      let mut wait_values = vec![0];
+      let mut stages = vec![vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+      let mut signal = vec![done];
+      let mut signal_values = vec![0];
+      for &(_, sem, value) in &frame_images {
+        wait.push(sem);
+        wait_values.push(value);
+        stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+        signal.push(sem);
+        signal_values.push(value + 1);
+      }
+      let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+        .wait_semaphore_values(&wait_values)
+        .signal_semaphore_values(&signal_values);
       let cmds = [cmd];
-      let signal = [done];
-      self.device.queue_submit(
-        self.queue,
-        &[vk::SubmitInfo::default()
-          .wait_semaphores(&wait)
-          .wait_dst_stage_mask(&stages)
-          .command_buffers(&cmds)
-          .signal_semaphores(&signal)],
-        self.fence
-      )?;
+      let mut submit = vk::SubmitInfo::default()
+        .wait_semaphores(&wait)
+        .wait_dst_stage_mask(&stages)
+        .command_buffers(&cmds)
+        .signal_semaphores(&signal);
+      if !frame_images.is_empty() {
+        submit = submit.push_next(&mut timeline);
+      }
       let swapchains = [self.swapchain.as_ref().unwrap().handle];
       let indices = [index];
+      let present_wait = [done];
+      let _q = self.gpu.lock();
+      self
+        .device
+        .queue_submit(self.gpu.queue, &[submit], self.fence)?;
+      if let Some(f) = &frame {
+        // What FFmpeg sees next: our layout and the value we signal.
+        for i in 0..frame_images.len() {
+          (*f.frame).layout[i] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw();
+          (*f.frame).access[i] = vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw();
+          (*f.frame).sem_value[i] += 1;
+        }
+      }
+      drop(frame_lock);
       match self.swapchain_fn.queue_present(
-        self.queue,
+        self.gpu.queue,
         &vk::PresentInfoKHR::default()
-          .wait_semaphores(&signal)
+          .wait_semaphores(&present_wait)
           .swapchains(&swapchains)
           .image_indices(&indices)
       ) {
@@ -1161,8 +1284,213 @@ impl Renderer {
         Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.dirty = true,
         Err(e) => bail!("presenting: {e}")
       }
+      readback
+    };
+    if let Some((buffer, memory)) = readback {
+      self.save_capture(buffer, memory, extent)?;
     }
     Ok(new_picture)
+  }
+
+  /// Copy the swapchain image into a host-visible buffer (debug capture).
+  fn record_readback(
+    &self, cmd: vk::CommandBuffer, image: vk::Image, extent: vk::Extent2D
+  ) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+    unsafe {
+      let size = extent.width as u64 * extent.height as u64 * 4;
+      let buffer = self.device.create_buffer(
+        &vk::BufferCreateInfo::default()
+          .size(size)
+          .usage(vk::BufferUsageFlags::TRANSFER_DST),
+        None
+      )?;
+      let req = self.device.get_buffer_memory_requirements(buffer);
+      let memory = self.device.allocate_memory(
+        &vk::MemoryAllocateInfo::default()
+          .allocation_size(req.size)
+          .memory_type_index(self.memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+          )?),
+        None
+      )?;
+      self.device.bind_buffer_memory(buffer, memory, 0)?;
+      let barrier = |from, to, src, dst| {
+        [vk::ImageMemoryBarrier::default()
+          .src_access_mask(src)
+          .dst_access_mask(dst)
+          .old_layout(from)
+          .new_layout(to)
+          .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+          .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+          .image(image)
+          .subresource_range(full_range())]
+      };
+      self.device.cmd_pipeline_barrier(
+        cmd,
+        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::DependencyFlags::empty(),
+        &[],
+        &[],
+        &barrier(
+          vk::ImageLayout::PRESENT_SRC_KHR,
+          vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+          vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+          vk::AccessFlags::TRANSFER_READ
+        )
+      );
+      self.device.cmd_copy_image_to_buffer(
+        cmd,
+        image,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        buffer,
+        &[vk::BufferImageCopy::default()
+          .image_subresource(layers())
+          .image_extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1
+          })]
+      );
+      self.device.cmd_pipeline_barrier(
+        cmd,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        vk::DependencyFlags::empty(),
+        &[],
+        &[],
+        &barrier(
+          vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+          vk::ImageLayout::PRESENT_SRC_KHR,
+          vk::AccessFlags::TRANSFER_READ,
+          vk::AccessFlags::empty()
+        )
+      );
+      Ok((buffer, memory))
+    }
+  }
+
+  /// Write the read-back image as a PPM, then stop capturing.
+  fn save_capture(
+    &mut self, buffer: vk::Buffer, memory: vk::DeviceMemory, extent: vk::Extent2D
+  ) -> Result<()> {
+    let Some((path, _)) = self.capture.take() else {
+      return Ok(());
+    };
+    unsafe {
+      self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+      let len = extent.width as usize * extent.height as usize * 4;
+      let ptr = self
+        .device
+        .map_memory(memory, 0, len as u64, vk::MemoryMapFlags::empty())?;
+      let px = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+      let bgra = self.format.format == vk::Format::B8G8R8A8_UNORM;
+      let mut out = format!("P6\n{} {}\n255\n", extent.width, extent.height).into_bytes();
+      for p in px.chunks_exact(4) {
+        if bgra {
+          out.extend_from_slice(&[p[2], p[1], p[0]]);
+        } else {
+          out.extend_from_slice(&p[..3]);
+        }
+      }
+      self.device.unmap_memory(memory);
+      self.device.destroy_buffer(buffer, None);
+      self.device.free_memory(memory, None);
+      std::fs::write(&path, out)?;
+    }
+    log::info!("captured the stream window to {}", path.display());
+    Ok(())
+  }
+
+  /// Can the planes of this frame in FFmpeg's images be viewed: one image
+  /// per plane, or one multi-planar image whose planes can take their own
+  /// formats.
+  fn can_sample(&self, p: &Picture) -> bool {
+    let Some(f) = p.vulkan() else { return false };
+    if std::env::var_os("CONTINUUM_DEBUG_DOWNLOAD").is_some() {
+      return false;
+    }
+    let ok = p.layout().is_some() && (f.images().len() > 1 || f.mutable_format());
+    if !ok {
+      log::info!(
+        "decoded frames can't be sampled directly ({} image(s), {:?}, flags {:#x}); copying them",
+        f.images().len(),
+        f.format(0),
+        f.frames_ctx().img_flags
+      );
+    }
+    ok
+  }
+
+  /// Views of a frame's planes, cached per image.
+  fn frame_views(&mut self, f: &VkFrameRef) -> Result<Vec<vk::ImageView>> {
+    if f.key() != self.views_key {
+      // A new frame pool: the old one's images are gone.
+      log::debug!("frame pool changed; dropping {} view(s)", self.views.len());
+      for (_, v) in self.views.drain() {
+        unsafe { self.device.destroy_image_view(v, None) };
+      }
+      self.views_key = f.key();
+    }
+    let images = f.images();
+    let planes: Vec<(vk::Image, vk::ImageAspectFlags, vk::Format)> = if images.len() > 1 {
+      images
+        .iter()
+        .enumerate()
+        .map(|(i, &img)| (img, vk::ImageAspectFlags::COLOR, f.format(i)))
+        .collect()
+    } else {
+      // One multi-planar image: NV12 (2 planes) or three planes.
+      let two = matches!(
+        f.format(0),
+        vk::Format::G8_B8R8_2PLANE_420_UNORM |
+          vk::Format::G8_B8R8_2PLANE_422_UNORM |
+          vk::Format::G8_B8R8_2PLANE_444_UNORM
+      );
+      let img = images[0];
+      if two {
+        vec![
+          (img, vk::ImageAspectFlags::PLANE_0, vk::Format::R8_UNORM),
+          (img, vk::ImageAspectFlags::PLANE_1, vk::Format::R8G8_UNORM),
+        ]
+      } else {
+        vec![
+          (img, vk::ImageAspectFlags::PLANE_0, vk::Format::R8_UNORM),
+          (img, vk::ImageAspectFlags::PLANE_1, vk::Format::R8_UNORM),
+          (img, vk::ImageAspectFlags::PLANE_2, vk::Format::R8_UNORM),
+        ]
+      }
+    };
+    let mut out = Vec::new();
+    for (img, aspect, format) in planes {
+      if let Some(&v) = self.views.get(&(img, aspect)) {
+        out.push(v);
+        continue;
+      }
+      // Sampling only: the image may have usages these formats lack.
+      let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+      let v = unsafe {
+        self.device.create_image_view(
+          &vk::ImageViewCreateInfo::default()
+            .push_next(&mut usage)
+            .image(img)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+              aspect_mask: aspect,
+              base_mip_level: 0,
+              level_count: 1,
+              base_array_layer: 0,
+              layer_count: 1
+            }),
+          None
+        )?
+      };
+      self.views.insert((img, aspect), v);
+      out.push(v);
+    }
+    Ok(out)
   }
 
   /// Copy tile pixels (alpha forced to 1) and cleared tiles (zeros) into
@@ -1238,7 +1566,11 @@ impl Renderer {
 
   fn destroy(mut self) {
     unsafe {
-      let _ = self.device.device_wait_idle();
+      let _ = self.idle();
+      self.gpu_frame = None;
+      for (_, v) in self.views.drain() {
+        self.device.destroy_image_view(v, None);
+      }
       if let Some(s) = self.swapchain.take() {
         self.destroy_swapchain(s);
       }
@@ -1262,10 +1594,25 @@ impl Renderer {
         .device
         .destroy_descriptor_set_layout(self.set_layout, None);
       self.device.destroy_render_pass(self.render_pass, None);
-      self.device.destroy_device(None);
-      self.surface_fn.destroy_surface(self.surface, None);
-      self.instance.destroy_instance(None);
     }
+    self.gpu.destroy();
+  }
+}
+
+/// FFmpeg's lock on a frame's properties, held from reading them to
+/// submitting the commands that use them.
+struct FrameLock<'a>(&'a VkFrameRef);
+
+impl<'a> FrameLock<'a> {
+  fn new(f: &'a VkFrameRef) -> Self {
+    f.lock();
+    Self(f)
+  }
+}
+
+impl Drop for FrameLock<'_> {
+  fn drop(&mut self) {
+    self.0.unlock();
   }
 }
 

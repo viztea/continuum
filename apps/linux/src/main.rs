@@ -379,6 +379,24 @@ fn copy(text: String) {
   });
 }
 
+fn save_snapshot(win: &slint::Window, path: &std::path::Path) {
+  let r = win
+    .take_snapshot()
+    .map_err(anyhow::Error::from)
+    .and_then(|img| {
+      let file = std::fs::File::create(path)?;
+      let mut enc = png::Encoder::new(file, img.width(), img.height());
+      enc.set_color(png::ColorType::Rgba);
+      enc.set_depth(png::BitDepth::Eight);
+      enc.write_header()?.write_image_data(img.as_bytes())?;
+      Ok(())
+    });
+  match r {
+    Ok(()) => log::info!("saved {}", path.display()),
+    Err(e) => log::warn!("snapshot {}: {e:#}", path.display())
+  }
+}
+
 /// SIGINT/SIGTERM quit like the Quit button (the host is stopped, the
 /// stream closed). Blocked here, so every thread inherits the mask, and
 /// waited for on one thread. Child processes start with a clean mask.
@@ -583,6 +601,31 @@ fn run(background: bool, address: Option<String>) -> anyhow::Result<()> {
   }
   if let Some(a) = address {
     app.connect(&a, None);
+  }
+  // CONTINUUM_DEBUG_SNAPSHOT=<dir>: save the open windows as PNGs after a
+  // moment (for checking the UI without a screenshot of the desktop).
+  let snapshot = slint::Timer::default();
+  if let Some(dir) = std::env::var_os("CONTINUUM_DEBUG_SNAPSHOT") {
+    let w = Rc::downgrade(&app);
+    snapshot.start(
+      slint::TimerMode::SingleShot,
+      std::time::Duration::from_millis(1500),
+      move || {
+        if let Some(app) = w.upgrade() {
+          let dir = std::path::PathBuf::from(&dir);
+          let windows = [
+            ("home", app.home.window()),
+            ("settings", app.settings.window()),
+            ("log", app.log.window())
+          ];
+          for (name, win) in windows {
+            if win.is_visible() {
+              save_snapshot(win, &dir.join(format!("{name}.png")));
+            }
+          }
+        }
+      }
+    );
   }
 
   slint::run_event_loop_until_quit()?;

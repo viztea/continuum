@@ -1,17 +1,20 @@
-//! H.264/HEVC decode through FFmpeg, in hardware where it can: NVDEC (CUDA)
-//! on NVIDIA, VAAPI on AMD/Intel, software otherwise (Vulkan Video on
-//! request; see [`candidates`]). Synchronous and real time: one packet in, one
-//! picture out (the host never sends B-frames).
+//! H.264/HEVC decode through FFmpeg, in hardware where it can: Vulkan Video
+//! on the renderer's device, then NVDEC (CUDA) on NVIDIA or VAAPI on
+//! AMD/Intel, software otherwise (see [`candidates`]). Synchronous and real
+//! time: one packet in, one picture out (the host never sends B-frames).
 //!
-//! Decoded pictures are copied to system memory (`av_hwframe_transfer_data`)
-//! and uploaded by the renderer. A zero-copy path (FFmpeg decoding into the
-//! renderer's own Vulkan device) is the next step; see ARCHITECTURE.md.
+//! With Vulkan Video on the renderer's own device (see `gpu`), pictures stay
+//! in Vulkan images the renderer samples. Other decoders' pictures are
+//! copied to system memory (`av_hwframe_transfer_data`) and uploaded.
 
 use std::ptr;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use continuum_core::wire::Codec;
 use ffmpeg_next::ffi::*;
+
+use super::gpu::{HwDevice, VkFrameRef};
 
 /// A decoded picture in system memory.
 pub struct Picture {
@@ -48,8 +51,42 @@ impl Picture {
     unsafe { (*self.frame).height as u32 }
   }
 
+  /// The frame's Vulkan images, when it was decoded on the renderer's
+  /// device.
+  pub fn vulkan(&self) -> Option<VkFrameRef> {
+    unsafe {
+      let f = &*self.frame;
+      (f.format == AVPixelFormat::AV_PIX_FMT_VULKAN as i32 && !f.hw_frames_ctx.is_null()).then(
+        || VkFrameRef {
+          frame: f.data[0].cast(),
+          frames: (*f.hw_frames_ctx).data.cast()
+        }
+      )
+    }
+  }
+
+  /// Copy a GPU frame to system memory.
+  pub fn download(&self) -> Result<Picture> {
+    unsafe {
+      let mut out = av_frame_alloc();
+      let r = av_hwframe_transfer_data(out, self.frame, 0);
+      if r < 0 {
+        av_frame_free(&mut out);
+        bail!(
+          "copying the frame from the GPU: {}",
+          ffmpeg_next::Error::from(r)
+        );
+      }
+      av_frame_copy_props(out, self.frame);
+      Ok(Picture { frame: out })
+    }
+  }
+
   pub fn layout(&self) -> Option<Layout> {
-    let f = unsafe { (*self.frame).format };
+    let mut f = unsafe { (*self.frame).format };
+    if let Some(v) = self.vulkan() {
+      f = unsafe { (*v.frames).sw_format as i32 };
+    }
     use AVPixelFormat::*;
     if f == AV_PIX_FMT_NV12 as i32 {
       Some(Layout::Nv12)
@@ -132,22 +169,23 @@ impl Hw {
 }
 
 /// Which decoders to try, best first. `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none`
-/// picks one. Vulkan Video is opt-in for now: creating FFmpeg's own Vulkan
-/// device in this process crashes inside the Vulkan loader (null call in
-/// vkEnumerateInstanceExtensionProperties), so it can't be a fallback.
-fn candidates() -> Vec<Hw> {
+/// picks one. Vulkan Video only runs on the renderer's device (`shared`),
+/// where its frames are drawn without a copy.
+fn candidates(shared: bool) -> Vec<Hw> {
+  let vulkan = shared.then_some(Hw::Vulkan);
   match std::env::var("CONTINUUM_HWDEC").as_deref() {
     Ok("cuda") | Ok("nvdec") => return vec![Hw::Cuda, Hw::Software],
     Ok("vaapi") => return vec![Hw::Vaapi, Hw::Software],
-    Ok("vulkan") => return vec![Hw::Vulkan, Hw::Software],
+    Ok("vulkan") => return vulkan.into_iter().chain([Hw::Software]).collect(),
     Ok("none") | Ok("software") => return vec![Hw::Software],
     _ => {}
   }
-  if std::path::Path::new("/proc/driver/nvidia/version").exists() {
-    vec![Hw::Cuda, Hw::Vaapi, Hw::Software]
+  let copying = if std::path::Path::new("/proc/driver/nvidia/version").exists() {
+    [Hw::Cuda, Hw::Vaapi, Hw::Software]
   } else {
-    vec![Hw::Vaapi, Hw::Software]
-  }
+    [Hw::Vaapi, Hw::Cuda, Hw::Software]
+  };
+  vulkan.into_iter().chain(copying).collect()
 }
 
 pub struct Decoder {
@@ -158,7 +196,10 @@ pub struct Decoder {
   hw: Hw,
   /// Has seen a keyframe (P-frames before it can't decode).
   primed: bool,
-  annexb: Vec<u8>
+  annexb: Vec<u8>,
+  /// The renderer's Vulkan device, shared for zero-copy decoding (kept
+  /// alive with the decoder).
+  _shared: Option<Arc<HwDevice>>
 }
 
 // SAFETY: used from one thread at a time.
@@ -182,7 +223,8 @@ unsafe extern "C" fn get_format(
 }
 
 impl Decoder {
-  pub fn new(codec: Codec) -> Result<Self> {
+  /// `shared`: the renderer's Vulkan device, if it shares one.
+  pub fn new(codec: Codec, shared: Option<Arc<HwDevice>>) -> Result<Self> {
     ffmpeg_next::init()?;
     let id = match codec {
       Codec::H264 => AVCodecID::AV_CODEC_ID_H264,
@@ -195,8 +237,8 @@ impl Decoder {
       if dec.is_null() {
         bail!("FFmpeg has no {codec:?} decoder");
       }
-      for hw in candidates() {
-        match Self::open(dec, hw) {
+      for hw in candidates(shared.is_some()) {
+        match Self::open(dec, hw, shared.as_deref()) {
           Ok(ctx) => {
             log::info!("decoding {codec:?} with {}", hw.name());
             return Ok(Self {
@@ -206,7 +248,8 @@ impl Decoder {
               codec,
               hw,
               primed: false,
-              annexb: Vec::with_capacity(1 << 20)
+              annexb: Vec::with_capacity(1 << 20),
+              _shared: shared.clone()
             });
           }
           Err(e) => log::info!("{} decoder: {e}", hw.name())
@@ -216,7 +259,9 @@ impl Decoder {
     }
   }
 
-  unsafe fn open(dec: *const AVCodec, hw: Hw) -> Result<*mut AVCodecContext> {
+  unsafe fn open(
+    dec: *const AVCodec, hw: Hw, shared: Option<&HwDevice>
+  ) -> Result<*mut AVCodecContext> {
     unsafe {
       let mut ctx = avcodec_alloc_context3(dec);
       if ctx.is_null() {
@@ -241,12 +286,24 @@ impl Decoder {
           avcodec_free_context(&mut ctx);
           bail!("not supported by this decoder");
         };
-        let mut device = ptr::null_mut();
-        let r = av_hwdevice_ctx_create(&mut device, ty, ptr::null(), ptr::null_mut(), 0);
-        if r < 0 {
-          avcodec_free_context(&mut ctx);
-          bail!("no device ({})", ffmpeg_next::Error::from(r));
-        }
+        let device = if hw == Hw::Vulkan {
+          // Never a device of its own: see `gpu::INIT`.
+          match shared {
+            Some(d) => d.new_ref(),
+            None => {
+              avcodec_free_context(&mut ctx);
+              bail!("no shared Vulkan device");
+            }
+          }
+        } else {
+          let mut device = ptr::null_mut();
+          let r = av_hwdevice_ctx_create(&mut device, ty, ptr::null(), ptr::null_mut(), 0);
+          if r < 0 {
+            avcodec_free_context(&mut ctx);
+            bail!("no device ({})", ffmpeg_next::Error::from(r));
+          }
+          device
+        };
         (*ctx).hw_device_ctx = device;
         (*ctx).opaque = pix as i32 as usize as *mut _;
         (*ctx).get_format = Some(get_format);
@@ -287,6 +344,16 @@ impl Decoder {
     if !self.primed {
       bail!("waiting for a keyframe");
     }
+    if let Some(path) = std::env::var_os("CONTINUUM_DEBUG_DUMP") {
+      use std::io::Write;
+      if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+      {
+        let _ = f.write_all(annexb);
+      }
+    }
     self.annexb.clear();
     self.annexb.extend_from_slice(annexb);
     self
@@ -315,8 +382,11 @@ impl Decoder {
       if r < 0 {
         bail!("decode: {}", ffmpeg_next::Error::from(r));
       }
-      if (*self.frame).hw_frames_ctx.is_null() {
-        // Software frame: hand it over as is.
+      if (*self.frame).hw_frames_ctx.is_null() ||
+        (*self.frame).format == AVPixelFormat::AV_PIX_FMT_VULKAN as i32
+      {
+        // Software frame, or a Vulkan one the renderer samples directly:
+        // hand it over as is.
         let out = av_frame_alloc();
         av_frame_move_ref(out, self.frame);
         return Ok(Some(Picture { frame: out }));

@@ -39,6 +39,7 @@ component HostItem inherits Rectangle {
         VerticalLayout {
             alignment: center;
             spacing: 2px;
+            horizontal-stretch: 1;
             Text {
                 text: host.name;
                 font-size: 14px;
@@ -54,6 +55,7 @@ component HostItem inherits Rectangle {
         }
         if host.recent: VerticalLayout {
             alignment: center;
+            horizontal-stretch: 0;
             Button {
                 text: "Forget";
                 clicked => { root.forget(); }
@@ -72,9 +74,9 @@ component HostItem inherits Rectangle {
 export component HomeWindow inherits Window {
     title: "Continuum";
     icon: @image-url("icon.svg");
-    preferred-width: 440px;
+    preferred-width: 480px;
     preferred-height: 600px;
-    min-width: 360px;
+    min-width: 440px;
     min-height: 360px;
 
     in property <[HostRow]> hosts;

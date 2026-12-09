@@ -829,8 +829,8 @@ and hosts this PC, like the Mac app. Target desktop: KDE Plasma on Wayland.
 | Discovery | `mdns-sd` | The host's own responder; `_continuum._udp` with the `fp` TXT key |
 | Audio | `cpal` (ALSA, so PipeWire's ALSA plugin on Plasma) | The output callback pulls from the core's jitter buffer |
 | Clipboard | `arboard` with `wayland-data-control` | Works without focus; polled, fingerprints stop echoes |
-| Decode | FFmpeg, NVDEC (CUDA) on NVIDIA, VAAPI on AMD/Intel, software last | `CONTINUUM_HWDEC=cuda\|vaapi\|vulkan\|none` overrides; Vulkan Video only on request (below) |
-| Presentation | Vulkan (`ash`) on the window's `wl_surface`, MAILBOX, else IMMEDIATE, else FIFO | FIFO when Smooth presentation is on |
+| Decode | FFmpeg: Vulkan Video on the presenting device (zero-copy), then NVDEC (CUDA) or VAAPI with a copy, software last | `CONTINUUM_HWDEC=cuda\|vaapi\|vulkan\|none` overrides |
+| Presentation | Vulkan (`ash`) on the window's `wl_surface`, MAILBOX, else IMMEDIATE, else FIFO, on a device shared with FFmpeg | FIFO when Smooth presentation is on |
 | Stream window | `smithay-client-toolkit` on its own Wayland connection and thread | relative-pointer, pointer-constraints, keyboard-shortcuts-inhibit, cursor-shape, fractional-scale + viewporter |
 | Home, Settings, log | Slint (winit backend, FemtoVG renderer) | See below |
 | Tray | `ksni` (StatusNotifierItem) | Plasma's tray speaks SNI natively |
@@ -871,20 +871,51 @@ stays MPL-2.0.
 - Annex-B in (`AccessUnit::to_annexb`), with `AV_CODEC_FLAG_LOW_DELAY`, one
   thread for hardware and slice threads only for software, so every packet
   gives its picture back at once.
-- First version: the picture is copied to system memory
+- **Zero-copy (`stream/gpu.rs`):** FFmpeg creates the Vulkan device
+  (`av_hwdevice_ctx_create` on the discrete GPU, with
+  `VK_KHR_surface`/`VK_KHR_wayland_surface` and `VK_KHR_swapchain` added
+  through its `instance_extensions`/`device_extensions` options), and the
+  renderer adopts its instance, device and a graphics queue that can present
+  to the window. The decoder gets the same device, so Vulkan Video decodes
+  into images the renderer samples where they are:
+  - Plane views (R8 + R8G8 for NV12) on FFmpeg's multi-planar images, which
+    it creates mutable-format; one image per plane works too. If neither,
+    the frame is downloaded instead.
+  - Each submission that samples a frame waits on its timeline semaphore at
+    `sem_value` and signals `sem_value + 1`, transitions it from the layout
+    FFmpeg recorded, and writes the new layout and value back, all under
+    FFmpeg's frame lock, from reading those fields to submission.
+  - Queue access goes through FFmpeg's `lock_queue` (its queues are created
+    internally synchronized, so the queue comes from `vkGetDeviceQueue2`
+    with those flags), and the renderer never calls `vkDeviceWaitIdle`
+    (FFmpeg submits from the decoding thread): `vkQueueWaitIdle` on its own
+    queue instead.
+  - The decoder waits up to 1.5 s for the renderer to say whether it shares
+    a device; the renderer starts with the window, before the first frame.
+- Otherwise (`CONTINUUM_HWDEC=cuda|vaapi|none`, or the device can't be
+  shared or can't decode the codec) the picture is copied to system memory
   (`av_hwframe_transfer_data`) and uploaded through a staging buffer, with
   `bufferRowLength` taken from FFmpeg's line size, so there's no repacking.
   NV12, I420 and I444 (HEVC 4:4:4) are drawn; the matrix (BT.709/601) and
   range come from the frame.
-- Vulkan Video (`CONTINUUM_HWDEC=vulkan`) crashes: FFmpeg creating its own
-  Vulkan device in this process calls a null pointer inside the loader
-  (`vkEnumerateInstanceExtensionProperties`), with or without implicit
-  layers, while `ffmpeg -init_hw_device vulkan` on its own works. Not
-  investigated yet; it isn't in the automatic list. Handing FFmpeg the
-  renderer's own device (the zero-copy plan below) avoids that path.
+- **Vulkan initialisation is serialised** (`gpu::INIT`). The renderer
+  creating its instance while FFmpeg created its own device on the network
+  thread crashed in the loader (a null call inside
+  `vkEnumerateInstanceExtensionProperties`): 3 of 3 runs, and 0 of 3 with
+  the decoder delayed by 2 s.
+- Validation (`VK_LAYER_KHRONOS_validation`) reports nothing from the
+  renderer. FFmpeg's Vulkan H.264 decoder reports DPB slot errors on the
+  host's NVENC intra-refresh stream (the same picture in two reference
+  slots), and a few video VUIDs show up for `ffmpeg -hwaccel vulkan` on a
+  plain libx264 clip too. The decoded pictures match: captures of the
+  zero-copy, NVDEC and software paths show the same clean test pattern.
 - Errors: like the Mac app, a self-healing (intra refresh) stream keeps
   decoding for 500 ms after a failure before asking for a keyframe;
   otherwise it asks at once, at most every 100 ms.
+- A decoder that can't keep up makes the client skip frames, references
+  included, and an intra-refresh stream then stays smeared instead of
+  healing; seen with debug builds' hardware paths. Release builds don't
+  skip (`skipped 0` in the stats).
 
 ### Presentation
 
@@ -954,26 +985,31 @@ stays MPL-2.0.
 
 Loopback on the development PC (RTX 3060 presenting, Radeon 610M iGPU for
 VAAPI; KDE Plasma 6.8 Wayland), release builds, test pattern host at
-1920×1080@144, H.264 (NVENC, 40 Mbps), viewer window 1280×800, MAILBOX.
+1920×1080@144 (NVENC: H.264 with intra refresh at 40 Mbps, or HEVC),
+viewer window 1280×800, MAILBOX, 144 fps, nothing lost or skipped.
 "capture→present" is host capture to `vkQueuePresentKHR` returning, not
-to light on the screen.
+to light on the screen; "received" is host capture to the frame being
+complete here, mostly the host's encode.
 
-| Decoder | fps | Decode (incl. copy to RAM) | Capture→frame received | Capture→present (p95) |
+| Decoder | Codec | Decode | Received | Capture→present (p95) |
 |---|---|---|---|---|
-| NVDEC | 144 | 1.9 ms | 3.6 ms | 5.9 ms (6.5) |
-| VAAPI (610M) | 145 | 2.2 ms | 3.8 ms | 6.3 ms (7.3) |
-| Software (I420) | 144 | 1.0 ms | 3.7 ms | 5.1 ms (5.8) |
+| Vulkan, zero-copy | H.264 | on the GPU | 4.6 ms | 4.9 ms (5.5) |
+| NVDEC + copy | H.264 | 3.2 ms | 5.2 ms | 8.9 ms (9.7) |
+| VAAPI (610M) + copy | H.264 | 3.3 ms | 5.0 ms | 8.9 ms (9.7) |
+| Software | H.264 | 1.0 ms | 5.3 ms | 6.6 ms (7.4) |
+| Vulkan, zero-copy | HEVC | on the GPU | 4.3 ms | 4.6 ms (5.1) |
+| NVDEC + copy | HEVC | 1.8 ms | 4.2 ms | 6.6 ms (7.6) |
+| VAAPI (610M) + copy | HEVC | 1.9 ms | 3.9 ms | 6.2 ms (7.0) |
+| Software | HEVC | 2.3 ms | 4.5 ms | 7.2 ms (7.8) |
 
-Capture→frame received is mostly the host's encode (3.6 ms average here).
-Software decode is fastest at 1080p H.264 because it skips the GPU→RAM
-copy. Higher resolutions and HEVC aren't measured yet.
+Zero-copy presents 0.3–0.5 ms after the frame is complete, decode
+included. The copy paths' numbers varied between runs (NVDEC H.264 was
+5.9 ms in an earlier run), the zero-copy ones much less.
 
 ### Next
 
-- **Zero-copy decode:** let FFmpeg decode into our Vulkan device
-  (`AVVulkanDeviceContext` built from the renderer's instance and device,
-  then sample the `AVVkFrame` images), or import VAAPI surfaces as DMA-BUFs.
-  That removes the copy to system memory and the upload.
+- Zero-copy for the other decoders: VAAPI surfaces imported as DMA-BUFs,
+  for GPUs whose Vulkan driver has no video decode.
 - **Direct scanout:** in full screen, put the decoded frame on a
   `linux-dmabuf` subsurface so KWin can scan it out without compositing.
 - **Frame timing:** `wp_presentation` feedback for presented times, and

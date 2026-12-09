@@ -260,11 +260,14 @@ target/release/continuum
   **Accept new viewers**, then connect.
 - If you installed the host as a systemd service (`--install-service`), it
   stays the host: the app shows its viewers and doesn't start another one.
-- `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
+- Decoding is zero-copy where the GPU's Vulkan driver decodes video
+  (NVIDIA, and AMD/Intel with Mesa): frames stay on the GPU from decode to
+  screen. Otherwise NVDEC or VAAPI with a copy, or software.
+  `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
   `CONTINUUM_LOG_STATS=1` logs stats every second.
 
-Not yet: zero-copy decode (frames are copied through system memory), a
-stream HUD and display picker (use Ctrl+Alt+Shift+1–9), frame timing, AV1.
+Not yet: a stream HUD and display picker (use Ctrl+Alt+Shift+1–9), frame
+timing, AV1.
 
 ## Using the viewer
 
@@ -425,6 +428,11 @@ Environment variables for testing:
 | `CONTINUUM_TEST_DROP=every_ms:for_ms` | Viewer: drop all video for `for_ms` once per `every_ms` |
 | `CONTINUUM_TRACE_PRESENT=1` | Viewer: log the present timeline every 30th frame |
 | `CONTINUUM_FULLSCREEN=1` | Viewer: start in full screen |
+| `CONTINUUM_DEBUG_CAPTURE=<file.ppm>` | Linux app: save the stream window's presented image after 240 pictures |
+| `CONTINUUM_DEBUG_SNAPSHOT=<dir>` | Linux app: save the open windows as PNGs after 1.5 s |
+| `CONTINUUM_DEBUG_DUMP=<file>` | Linux app: append every access unit fed to the decoder (Annex-B) |
+| `CONTINUUM_DEBUG_DOWNLOAD=1` | Linux app: copy Vulkan-decoded frames instead of sampling them |
+| `CONTINUUM_VULKAN_DEVICE=<name>` | Linux app: the GPU to decode and present with |
 
 The probe also drives the host for input and clipboard tests
 (`CONTINUUM_PROBE_WIGGLE`, `_CLICK`, `_TYPE`, `_SCROLL`, `_CLIPBOARD`,

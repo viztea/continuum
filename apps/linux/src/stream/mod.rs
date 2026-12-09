@@ -9,6 +9,7 @@
 mod audio;
 mod clipboard;
 mod decode;
+mod gpu;
 mod render;
 mod window;
 
@@ -221,7 +222,10 @@ impl Handler for Net {
 
   fn frame(&mut self, f: &Frame<'_>) {
     if self.decoder.as_ref().is_none_or(|d| d.codec() != f.codec) {
-      match Decoder::new(f.codec) {
+      // On the renderer's device when it shares one (it starts with the
+      // window, normally before the first frame).
+      let device = self.shared.device(std::time::Duration::from_millis(1500));
+      match Decoder::new(f.codec, device) {
         Ok(d) => {
           self.stats.set_decoder(d.hw().name());
           self.decoder = Some(d);
@@ -357,15 +361,21 @@ impl Stats {
     } else {
       String::new()
     };
+    // Vulkan Video decodes on the GPU after the call returns: its time is
+    // in capture→present, not here.
+    let decode = if inner.decoder == "Vulkan" {
+      format!("decode queued in {decode_ms:.1} ms (Vulkan, zero-copy)")
+    } else {
+      format!("decode {decode_ms:.1} ms ({})", inner.decoder)
+    };
     inner.line = format!(
-      "{:.0} fps · {:.1} Mbps{target} · rtt {:.1} ms · net {:.1} ms · decode {:.1} ms ({}) · \
-       capture→present {present} · lost {lost:.0}/s · decode errors {errors} · replaced {skipped}",
+      "{:.0} fps · {:.1} Mbps{target} · rtt {:.1} ms · net {:.1} ms · {decode} · capture→present \
+       {present} · lost {lost:.0}/s · skipped {} · decode errors {errors} · replaced {skipped}",
       s.fps,
       s.mbps,
       s.rtt_us as f64 / 1000.0,
       s.network_latency_us as f64 / 1000.0,
-      decode_ms,
-      inner.decoder
+      s.frames_skipped
     );
     if self.log {
       log::info!("stats: {}", inner.line);
