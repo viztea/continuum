@@ -1061,7 +1061,13 @@ passes.
   viewer with a shortcut to accept new ones, Accept New Viewers, this PC's
   fingerprint and address (click to copy), Open Continuum, Hosting
   Settings…, Host Log, Stop Hosting, Quit. Closing the home window keeps
-  the app running while hosting or streaming.
+  the app running while hosting or streaming. Checked without a panel: a
+  stand-in StatusNotifierWatcher on a test session bus records the
+  registration, and `gdbus call … com.canonical.dbusmenu.GetLayout` dumps
+  the menu (both sections, radio and check states, while the app streamed
+  from its own test host). That found the item registering again while
+  quitting (a status update after quit removed it); quitting now stops
+  tray updates.
 - Desktop notifications (org.freedesktop.Notifications, through
   notify-rust, already in the tree for GPUI) when a viewer starts
   streaming this PC, and when an unpaired one is turned away, with an

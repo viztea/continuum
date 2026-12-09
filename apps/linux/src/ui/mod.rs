@@ -96,6 +96,8 @@ pub struct Core {
   /// notifications; None until the first host status.
   seen_viewers: Option<Vec<String>>,
   seen_refusal: Option<std::time::Instant>,
+  /// Quitting: nothing may bring the tray item back meanwhile.
+  quitting: bool,
   tray: Option<ksni::blocking::Handle<AppTray>>,
   /// The open stream, for the tray's Stream menu.
   stream_view: StreamSection,
@@ -193,6 +195,7 @@ pub fn start(cx: &mut App, background: bool, address: Option<String>) {
     reconnect: None,
     seen_viewers: None,
     seen_refusal: None,
+    quitting: false,
     tray: None,
     stream_view: StreamSection::default(),
     host_serial: u64::MAX,
@@ -254,6 +257,9 @@ fn handle(msg: Msg, cx: &mut App) {
 /// Disconnect, stop the host, remove the tray item, and quit.
 pub fn quit(cx: &mut App) {
   let c = cx.global_mut::<Core>();
+  if std::mem::replace(&mut c.quitting, true) {
+    return;
+  }
   if let Some(s) = c.stream.lock().unwrap().take() {
     s.close();
   }
@@ -694,6 +700,11 @@ pub fn refresh_host(force: bool, cx: &mut App) {
 fn update_tray(cx: &mut App) {
   let s = settings::get();
   let c = cx.global_mut::<Core>();
+  // A status update while quitting (the host stopping) would spawn the
+  // item again after quit removed it.
+  if c.quitting {
+    return;
+  }
   let host = s.host.enabled.then(|| HostSection {
     status: c.host.status(),
     accept_new: s.host.accept_new,
