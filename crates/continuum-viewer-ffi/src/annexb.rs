@@ -54,14 +54,22 @@ fn classify(codec: Codec, nal: &[u8]) -> NalKind {
 pub struct AccessUnit {
   /// Raw parameter set NAL units in bitstream order (VPS, SPS, PPS / SPS, PPS).
   pub params: Vec<Vec<u8>>,
-  /// Length-prefixed (4-byte BE) NAL units.
-  pub sample: Vec<u8>
+  /// Length-prefixed (4-byte BE) NAL units; for AV1, the frame's OBUs as
+  /// they came (no start codes, nothing to split out).
+  pub sample: Vec<u8>,
+  /// AV1: `sample` is the raw OBU stream.
+  pub obu: bool
 }
 
 impl AccessUnit {
   pub fn convert(codec: Codec, annexb: &[u8], out: &mut AccessUnit) {
     out.params.clear();
     out.sample.clear();
+    out.obu = codec == Codec::Av1;
+    if out.obu {
+      out.sample.extend_from_slice(annexb);
+      return;
+    }
     for nal in nal_units(annexb) {
       match classify(codec, nal) {
         NalKind::ParameterSet => out.params.push(nal.to_vec()),
@@ -76,8 +84,12 @@ impl AccessUnit {
     }
   }
 
-  /// Back to Annex-B (for dumping to a file).
+  /// Back to Annex-B (for dumping to a file, or a decoder that wants it);
+  /// AV1 as is.
   pub fn to_annexb(&self) -> Vec<u8> {
+    if self.obu {
+      return self.sample.clone();
+    }
     let mut v = Vec::new();
     for p in &self.params {
       v.extend_from_slice(&[0, 0, 0, 1]);
@@ -123,6 +135,17 @@ mod tests {
     AccessUnit::convert(Codec::Hevc, &back, &mut again);
     assert_eq!(again.params, out.params);
     assert_eq!(again.sample, out.sample);
+  }
+
+  #[test]
+  fn av1_passes_through() {
+    // A temporal delimiter OBU then a frame OBU; 0 0 1 inside must not
+    // be taken for a start code.
+    let obus = [0x12, 0x00, 0x32, 0x04, 0x00, 0x00, 0x01, 0xff];
+    let mut out = AccessUnit::default();
+    AccessUnit::convert(Codec::Av1, &obus, &mut out);
+    assert!(out.params.is_empty());
+    assert_eq!(out.to_annexb(), obus);
   }
 
   #[test]

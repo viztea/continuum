@@ -1092,7 +1092,14 @@ included. The copy paths' numbers varied between runs (NVDEC H.264 was
   for GPUs whose Vulkan driver has no video decode.
 - **Direct scanout:** in full screen, put the decoded frame on a
   `linux-dmabuf` subsurface so KWin can scan it out without compositing.
-- AV1 streams.
+- AV1 end to end. The viewer side is there: AV1 frames pass through the
+  core unchanged (OBUs, no start codes to split; `AccessUnit::obu`), and
+  hardware decoding uses FFmpeg's own AV1 decoder (libdav1d, the default,
+  can't). Not verified end to end: the development PC's GPU has no AV1
+  encoder, and the host's software fallback (`libsvtav1`) now starts
+  (SVT-AV1 4.x refused its capped rate control without the low-delay
+  prediction structure, `pred-struct=1`) but stalls after the first
+  keyframe.
 
 ## Trust model
 

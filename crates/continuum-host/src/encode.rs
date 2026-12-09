@@ -615,6 +615,11 @@ impl Encoder {
         );
         opts.set("tune", "zerolatency");
         opts.set("forced-idr", "1");
+        if name == "libsvtav1" {
+          // Low-delay prediction: real-time, and SVT-AV1 (4.x) refuses the
+          // capped rate control in its default random-access structure.
+          opts.set("svtav1-params", "pred-struct=1");
+        }
         if let Some(p) = refresh_period {
           match name {
             "libx264" => opts.set("intra-refresh", "1"),

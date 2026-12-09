@@ -237,7 +237,15 @@ impl Decoder {
       if dec.is_null() {
         bail!("FFmpeg has no {codec:?} decoder");
       }
+      // AV1: libdav1d (the default decoder) can't use hardware; FFmpeg's
+      // own decoder can.
+      let native_av1 = avcodec_find_decoder_by_name(c"av1".as_ptr());
       for hw in candidates(shared.is_some()) {
+        let dec = if codec == Codec::Av1 && hw != Hw::Software && !native_av1.is_null() {
+          native_av1
+        } else {
+          dec
+        };
         match Self::open(dec, hw, shared.as_deref()) {
           Ok(ctx) => {
             log::info!("decoding {codec:?} with {}", hw.name());
