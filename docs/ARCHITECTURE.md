@@ -251,7 +251,10 @@ overlay (`TargetBitrate`, sent on change and every 2 s).
     changed them. A lost frame drops every tile (and the host invalidates
     all on recovery or keyframes). A frame with unknown damage is compared
     with the last copied frame on the host, so only tiles that really
-    differ are re-sent.
+    differ are re-sent; before the first pass, with the first such frame
+    (counting every frame as changing everything meant that while anything
+    moved, no tile was ever still long enough for a first pass: the test
+    pattern never got one).
   - **Cost:** a whole 2560×1440 desktop with a photo wallpaper was 2.7 MB
     (0.6 s at 20 Mbps × 2); the 252 tiles under a scrolled 1280×720 text
     window, 160–190 KB (40 ms). Text and UI compress much better than
@@ -931,7 +934,14 @@ Other threads post messages (`ui::post`) to a foreground task.
   rectangle; black bars are the clear colour.
 - Lossless tiles: a BGRA image at the stream's size, alpha 1 where a tile
   is set. Dropped tiles are cleared by copying a zeroed 64×64 block; "drop
-  all" clears the image. The shader mixes it over the video.
+  all" clears the image. The shader mixes it over the video, sampling only
+  within the tile under the pixel (clamped to its texel centres): scaled,
+  the linear filter blended in the neighbouring tile, black and
+  transparent if empty, and drew a dark line along held tiles' edges (the
+  Mac app had it too). Checked full screen at 1.17× with
+  `CONTINUUM_TESTPATTERN_STILL=1` (still bars beside the frame counter and
+  the bouncing block): dark rows on tile edges every 64 stream pixels
+  before, none after.
 - Fractional scaling: the swapchain is sized in real pixels and mapped onto
   the logical window size with a viewport (`wp_viewporter`), from
   `wp_fractional_scale_v1`. Without them, the integer buffer scale.

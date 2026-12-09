@@ -121,7 +121,21 @@ impl Lossless {
   /// them: any change since would have invalidated them). Falls back to
   /// "everything" if it can't compare.
   pub fn diff(&mut self, frame: &Frame, now: Instant) -> Option<Invalidate> {
-    if self.pixels.is_empty() || !self.fits(frame.width, frame.height) {
+    if !self.fits(frame.width, frame.height) {
+      return self.changed(None, now);
+    }
+    if self.pixels.is_empty() {
+      // No pass yet: this frame is what the next ones are compared with.
+      // Counting every frame as changing everything instead meant that
+      // with anything always moving, no tile was ever still long enough
+      // for a first pass.
+      match read_pixels(frame, &mut self.pixels) {
+        Ok(stride) => self.stride = stride,
+        Err(e) => {
+          log::debug!("tile diff: {e:#}");
+          self.pixels.clear();
+        }
+      }
       return self.changed(None, now);
     }
     let mut cur = std::mem::take(&mut self.scratch);
@@ -364,6 +378,23 @@ mod tests {
     f.data[(3 * 128 + 100) * 4] ^= 1; // a pixel in tile 1
     assert_eq!(l.diff(&f, t1), Some(Invalidate::Tiles(vec![(1, 0)])));
     assert_eq!(l.diff(&f, t1), None, "compared with the new picture now");
+  }
+
+  #[test]
+  fn unknown_damage_before_the_first_pass() {
+    // Tile 1 changes every frame and damage is unknown: tile 0 still goes.
+    let mut l = Lossless::new(128, 64);
+    let t0 = Instant::now() + Duration::from_secs(1);
+    let q = Duration::from_millis(100);
+    let mut f = frame(128, 64);
+    for i in 0..5u32 {
+      f.data[(3 * 128 + 100) * 4] ^= 1;
+      l.diff(&f, t0 + q / 2 * i);
+    }
+    let now = t0 + q * 2;
+    assert!(l.ready(now, q));
+    l.begin(&f, 1, now, q).unwrap();
+    assert_eq!(l.queue, [0]);
   }
 
   #[test]

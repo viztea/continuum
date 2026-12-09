@@ -53,6 +53,9 @@ pub fn start(width: u32, height: u32, fps: u32) -> Source {
 fn run(slot: FrameSlot, sizes: &[(u32, u32)], fps: u32) {
   let interval = Duration::from_secs_f64(1.0 / fps as f64);
   let start = Instant::now();
+  // CONTINUUM_TESTPATTERN_STILL: the bars stay put (only the block and the
+  // counter move), so lossless tiles have still areas to cover.
+  let still = std::env::var_os("CONTINUUM_TESTPATTERN_STILL").is_some();
   let mut n: u64 = 0;
   while !slot.is_closed() {
     let deadline = start + interval * n as u32;
@@ -65,7 +68,7 @@ fn run(slot: FrameSlot, sizes: &[(u32, u32)], fps: u32) {
     let stride = w as usize * 4;
     let mut data = slot.buffer();
     data.resize(stride * h as usize, 0);
-    draw(&mut data, w as usize, h as usize, stride, n, display);
+    draw(&mut data, w as usize, h as usize, stride, n, display, still);
     slot.publish(
       display,
       Frame {
@@ -84,8 +87,8 @@ fn run(slot: FrameSlot, sizes: &[(u32, u32)], fps: u32) {
   }
 }
 
-fn draw(buf: &mut [u8], w: usize, h: usize, stride: usize, n: u64, display: u32) {
-  let shift = (n * 4) as usize;
+fn draw(buf: &mut [u8], w: usize, h: usize, stride: usize, n: u64, display: u32, still: bool) {
+  let shift = if still { 0 } else { (n * 4) as usize };
   // Bars: one row template, copied down. Display 1 uses a different palette.
   let (top, rest) = buf.split_at_mut(stride);
   for x in 0..w {
