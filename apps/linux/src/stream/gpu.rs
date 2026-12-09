@@ -26,8 +26,9 @@ pub static INIT: Mutex<()> = Mutex::new(());
 /// (unless `CONTINUUM_HWDEC` picks a non-Vulkan decoder) and an instance of
 /// our own for when it can't be used. Streams only create surfaces and
 /// devices on these, never instances: the loader also crashed creating an
-/// instance while GPUI's wgpu created its own at startup, which our lock
-/// can't cover.
+/// instance on a stream's render thread while GPUI's wgpu created its own
+/// on the UI thread, which our lock can't cover. They're made on the UI
+/// thread, at the first connection.
 struct Early {
   entry: ash::Entry,
   instance: ash::Instance,
@@ -36,8 +37,8 @@ struct Early {
 
 static EARLY: OnceLock<Result<Early, String>> = OnceLock::new();
 
-/// Make the process's Vulkan objects. Call before anything else in the
-/// process uses Vulkan (before the UI starts).
+/// Make the process's Vulkan objects, on the thread that makes the UI's
+/// (GPUI's wgpu), so the two never create instances at the same time.
 pub fn init_early() {
   let _ = early();
 }
@@ -70,7 +71,7 @@ fn early() -> Result<&'static Early> {
       );
       let shared = want_shared
         .then(|| {
-          Gpu::create_shared(&entry)
+          Gpu::create_shared(&instance)
             .map_err(|e| log::info!("not sharing the GPU with the decoder: {e:#}"))
             .ok()
         })
@@ -163,14 +164,9 @@ impl Gpu {
   }
 
   /// The discrete GPU's name, else the first one's (for FFmpeg's device
-  /// selection). A throwaway instance, created under [`INIT`].
-  fn preferred_device(entry: &ash::Entry) -> Result<String> {
+  /// selection).
+  fn preferred_device(instance: &ash::Instance) -> Result<String> {
     unsafe {
-      let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
-      let instance = entry.create_instance(
-        &vk::InstanceCreateInfo::default().application_info(&app),
-        None
-      )?;
       let mut best: Option<(u8, String)> = None;
       for pdev in instance.enumerate_physical_devices().unwrap_or_default() {
         let props = instance.get_physical_device_properties(pdev);
@@ -186,17 +182,16 @@ impl Gpu {
           best = Some((rank, name));
         }
       }
-      instance.destroy_instance(None);
       best.map(|b| b.1).ok_or_else(|| anyhow!("no GPU"))
     }
   }
 
   /// FFmpeg's Vulkan device on the preferred GPU, with the WSI extensions.
-  fn create_shared(entry: &ash::Entry) -> Result<Arc<HwDevice>> {
+  fn create_shared(instance: &ash::Instance) -> Result<Arc<HwDevice>> {
     ffmpeg_next::init()?;
     let name = match std::env::var("CONTINUUM_VULKAN_DEVICE") {
       Ok(n) => n,
-      Err(_) => Self::preferred_device(entry)?
+      Err(_) => Self::preferred_device(instance)?
     };
     let mut opts = ptr::null_mut();
     unsafe {

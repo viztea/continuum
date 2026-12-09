@@ -39,6 +39,23 @@ impl HomeView {
           }
         }),
       ];
+      // The connecting indicator pulses: 15 frames a second is plenty.
+      cx.spawn(async move |this, cx| {
+        loop {
+          cx.background_executor()
+            .timer(std::time::Duration::from_millis(66))
+            .await;
+          let alive = this.update(cx, |_, cx| {
+            if core(cx).phase == super::Phase::Connecting {
+              cx.notify();
+            }
+          });
+          if alive.is_err() {
+            break;
+          }
+        }
+      })
+      .detach();
       Self {
         input,
         asking: false,
@@ -141,7 +158,7 @@ fn host_card(ix: usize, row: &HostRow, enabled: bool) -> AnyElement {
 }
 
 impl Render for HomeView {
-  fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+  fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let m = core(cx).model.read(cx);
     let (hosts, subtitle, error, status, hosting, hosting_state) = (
       m.hosts.clone(),
@@ -152,10 +169,6 @@ impl Render for HomeView {
       m.hosting_state
     );
     let idle = status.is_empty();
-    // The connecting indicator pulses: draw every frame while it shows.
-    if !idle {
-      window.request_animation_frame();
-    }
 
     let header = h_flex()
       .gap_2()

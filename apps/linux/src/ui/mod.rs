@@ -386,6 +386,14 @@ pub fn connect(address: &str, name: Option<&str>, cx: &mut App) {
   };
   let discovered = c.discovered.clone();
   update_tray(cx);
+  // The process's Vulkan objects, once: here on the UI thread, where GPUI
+  // makes its own, so no two instances are ever created at once (see
+  // `stream::gpu`).
+  let t = std::time::Instant::now();
+  stream::init_vulkan();
+  if t.elapsed().as_millis() > 5 {
+    ::log::info!("Vulkan ready in {} ms", t.elapsed().as_millis());
+  }
 
   std::thread::spawn(move || {
     let dial = if settings::get().prefer_lan {

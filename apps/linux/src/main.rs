@@ -79,8 +79,6 @@ fn main() {
   };
 
   quit_on_signals();
-  // Before GPUI's renderer makes its own Vulkan instance.
-  stream::init_vulkan();
   gpui_kit::application()
     .with_assets(gpui_kit::assets::Assets)
     .run(move |cx| ui::start(cx, background, address));
