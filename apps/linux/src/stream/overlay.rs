@@ -1,7 +1,8 @@
-//! The stats overlay (Ctrl+Alt+Shift+S): lines of text in a system
-//! monospace font (found with fontconfig), rasterized with fontdue into a
-//! premultiplied RGBA image and blended over the top-left of the video by
-//! its own pipeline.
+//! Overlays drawn over the video: the stats panel (Ctrl+Alt+Shift+S) and
+//! the HUD bar (top edge, Ctrl+Alt+Shift+M). They're rasterized on the CPU
+//! (fontdue, with fonts fontconfig names) into premultiplied RGBA images,
+//! and blended over the video by their own pipeline. The window thread
+//! draws them, so the HUD's hit areas are exactly what's on screen.
 
 use anyhow::{Result, anyhow};
 use ash::vk;
@@ -10,11 +11,15 @@ pub struct Text {
   font: fontdue::Font
 }
 
+/// Straight (not premultiplied) colour, 0..1.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Color(pub f32, pub f32, pub f32, pub f32);
+
 impl Text {
-  /// The font `fc-match monospace` names.
-  pub fn load() -> Result<Self> {
+  /// The font `fc-match <pattern>` names ("monospace", "sans-serif").
+  pub fn load(pattern: &str) -> Result<Self> {
     let out = std::process::Command::new("fc-match")
-      .args(["-f", "%{file}", "monospace"])
+      .args(["-f", "%{file}", pattern])
       .output()?;
     let path = String::from_utf8(out.stdout)?;
     let bytes = std::fs::read(path.trim())?;
@@ -23,73 +28,39 @@ impl Text {
     Ok(Self { font })
   }
 
-  /// `text` (lines) at 12 px × `scale` on a translucent dark panel with
-  /// rounded corners: (width, height, premultiplied RGBA).
-  pub fn render(&self, text: &str, scale: f32) -> (u32, u32, Vec<u8>) {
-    let text = self.ascii_fallbacks(text);
-    let text = text.as_str();
-    let px = 12.0 * scale;
-    let pad = (8.0 * scale).round() as i32;
+  pub fn width(&self, s: &str, px: f32) -> f32 {
+    s.chars()
+      .map(|c| self.font.metrics(c, px).advance_width)
+      .sum()
+  }
+
+  /// (ascent, line height) at `px`.
+  fn line(&self, px: f32) -> (f32, f32) {
     let lm = self
       .font
       .horizontal_line_metrics(px)
       .expect("a horizontal font");
-    let line_h = lm.new_line_size.ceil() as i32;
-    let lines: Vec<&str> = text.lines().collect();
-    let width = lines
-      .iter()
-      .map(|l| {
-        l.chars()
-          .map(|c| self.font.metrics(c, px).advance_width)
-          .sum::<f32>()
-      })
-      .fold(0.0f32, f32::max)
-      .ceil() as i32 +
-      2 * pad;
-    let height = line_h * lines.len() as i32 + 2 * pad;
-    let (w, h) = (width.max(1) as usize, height.max(1) as usize);
-    let mut px_buf = vec![0u8; w * h * 4];
-    // Panel: black at 60%, corners rounded.
-    let radius = 6.0 * scale;
-    let bg = 153u8;
-    for y in 0..h {
-      for x in 0..w {
-        let inside = corner_coverage(x as f32 + 0.5, y as f32 + 0.5, w as f32, h as f32, radius);
-        px_buf[(y * w + x) * 4 + 3] = (bg as f32 * inside) as u8;
-      }
-    }
-    for (i, line) in lines.iter().enumerate() {
-      let baseline = pad as f32 + i as f32 * line_h as f32 + lm.ascent;
-      let mut pen = pad as f32;
-      for c in line.chars() {
-        let (m, cov) = self.font.rasterize(c, px);
-        let x0 = (pen + m.xmin as f32).round() as i32;
-        let y0 = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
-        for gy in 0..m.height as i32 {
-          for gx in 0..m.width as i32 {
-            let (x, y) = (x0 + gx, y0 + gy);
-            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
-              continue;
-            }
-            let a = cov[(gy * m.width as i32 + gx) as usize] as f32 / 255.0;
-            let o = (y as usize * w + x as usize) * 4;
-            // White text over the premultiplied panel.
-            for ch in 0..3 {
-              px_buf[o + ch] = (255.0 * a + px_buf[o + ch] as f32 * (1.0 - a)) as u8;
-            }
-            px_buf[o + 3] = (255.0 * a + px_buf[o + 3] as f32 * (1.0 - a)) as u8;
-          }
-        }
-        pen += m.advance_width;
-      }
-    }
-    (w as u32, h as u32, px_buf)
+    (lm.ascent, lm.new_line_size.ceil())
   }
-}
 
-impl Text {
-  /// ASCII for the few symbols the stats use when the font lacks them
-  /// (Noto Sans Mono has no arrows).
+  /// Draw `s` with its baseline at `baseline`, starting at `x`.
+  fn draw(&self, c: &mut Canvas, x: f32, baseline: f32, s: &str, px: f32, color: Color) {
+    let mut pen = x;
+    for ch in s.chars() {
+      let (m, cov) = self.font.rasterize(ch, px);
+      let x0 = (pen + m.xmin as f32).round() as i32;
+      let y0 = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
+      for gy in 0..m.height {
+        for gx in 0..m.width {
+          let a = cov[gy * m.width + gx] as f32 / 255.0;
+          c.blend(x0 + gx as i32, y0 + gy as i32, color, a);
+        }
+      }
+      pen += m.advance_width;
+    }
+  }
+
+  /// ASCII for the few symbols the stats use when the font lacks them.
   fn ascii_fallbacks(&self, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -97,6 +68,8 @@ impl Text {
         out.push(c);
       } else {
         out.push_str(match c {
+          '▸' if self.font.lookup_glyph_index('›') != 0 => "›",
+          '▸' => ">",
           '→' => "->",
           '–' | '—' => "-",
           '…' => "...",
@@ -108,6 +81,154 @@ impl Text {
   }
 }
 
+/// A premultiplied RGBA image being drawn.
+pub struct Canvas {
+  pub w: usize,
+  pub h: usize,
+  pub rgba: Vec<u8>
+}
+
+impl Canvas {
+  pub fn new(w: usize, h: usize) -> Self {
+    let (w, h) = (w.max(1), h.max(1));
+    Self { w, h, rgba: vec![0; w * h * 4] }
+  }
+
+  /// `color` at `coverage` over what's there (premultiplied "over").
+  fn blend(&mut self, x: i32, y: i32, color: Color, coverage: f32) {
+    if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || coverage <= 0.0 {
+      return;
+    }
+    let a = color.3 * coverage;
+    let o = (y as usize * self.w + x as usize) * 4;
+    let src = [color.0 * a, color.1 * a, color.2 * a, a];
+    for (i, s) in src.iter().enumerate() {
+      let d = self.rgba[o + i] as f32 / 255.0;
+      self.rgba[o + i] = ((s + d * (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+  }
+
+  /// An antialiased rectangle with corners of radius `r`.
+  fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    for py in y.floor() as i32..(y + h).ceil() as i32 {
+      for px in x.floor() as i32..(x + w).ceil() as i32 {
+        let (fx, fy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
+        let cov = corner_coverage(fx, fy, w, h, r) *
+          (fx + 0.5).clamp(0.0, 1.0) *
+          (w - fx + 0.5).clamp(0.0, 1.0) *
+          (fy + 0.5).clamp(0.0, 1.0) *
+          (h - fy + 0.5).clamp(0.0, 1.0);
+        self.blend(px, py, color, cov);
+      }
+    }
+  }
+}
+
+const WHITE: Color = Color(1.0, 1.0, 1.0, 1.0);
+const PANEL: Color = Color(0.06, 0.07, 0.09, 0.72);
+
+/// The stats: `text` (lines) at 12 px × `scale` on a translucent panel.
+pub fn stats(font: &Text, text: &str, scale: f32) -> Canvas {
+  let text = font.ascii_fallbacks(text);
+  let px = 12.0 * scale;
+  let pad = (8.0 * scale).round();
+  let (ascent, line_h) = font.line(px);
+  let lines: Vec<&str> = text.lines().collect();
+  let width = lines
+    .iter()
+    .map(|l| font.width(l, px))
+    .fold(0.0f32, f32::max)
+    .ceil() +
+    2.0 * pad;
+  let height = line_h * lines.len() as f32 + 2.0 * pad;
+  let mut c = Canvas::new(width as usize, height as usize);
+  c.round_rect(0.0, 0.0, width, height, 6.0 * scale, PANEL);
+  for (i, line) in lines.iter().enumerate() {
+    font.draw(
+      &mut c,
+      pad,
+      pad + i as f32 * line_h + ascent,
+      line,
+      px,
+      WHITE
+    );
+  }
+  c
+}
+
+/// One HUD button.
+#[derive(Clone, PartialEq)]
+pub struct HudButton {
+  pub label: String,
+  /// Shown as active (accent).
+  pub on: bool,
+  /// Destructive (red).
+  pub danger: bool
+}
+
+/// The HUD bar: `title` then the buttons, `hover` highlighted. Returns the
+/// image and each button's (x, y, w, h) in its pixels.
+pub fn hud(
+  font: &Text, title: &str, buttons: &[HudButton], hover: Option<usize>, scale: f32
+) -> (Canvas, Vec<(f32, f32, f32, f32)>) {
+  let s = scale;
+  let title = font.ascii_fallbacks(title);
+  let title = title.as_str();
+  let buttons: Vec<HudButton> = buttons
+    .iter()
+    .map(|b| HudButton { label: font.ascii_fallbacks(&b.label), ..b.clone() })
+    .collect();
+  let buttons = buttons.as_slice();
+  let (title_px, px) = (13.0 * s, 12.0 * s);
+  let (pad, gap, pill_h, pill_pad) = (10.0 * s, 6.0 * s, 26.0 * s, 11.0 * s);
+  let height = 42.0 * s;
+  let title_w = font.width(title, title_px).ceil();
+  let widths: Vec<f32> = buttons
+    .iter()
+    .map(|b| font.width(&b.label, px).ceil() + 2.0 * pill_pad)
+    .collect();
+  let width = pad +
+    title_w +
+    2.0 * gap +
+    widths.iter().sum::<f32>() +
+    gap * buttons.len().saturating_sub(1) as f32 +
+    pad;
+  let mut c = Canvas::new(width.ceil() as usize, height.ceil() as usize);
+  c.round_rect(0.0, 0.0, width, height, 12.0 * s, PANEL);
+  let (title_ascent, title_line) = font.line(title_px);
+  let title_base = (height - title_line) / 2.0 + title_ascent;
+  font.draw(
+    &mut c,
+    pad,
+    title_base,
+    title,
+    title_px,
+    Color(1.0, 1.0, 1.0, 0.92)
+  );
+  let (ascent, line) = font.line(px);
+  let mut x = pad + title_w + 2.0 * gap;
+  let y = (height - pill_h) / 2.0;
+  let mut rects = Vec::new();
+  for (i, (b, w)) in buttons.iter().zip(&widths).enumerate() {
+    let hovered = hover == Some(i);
+    let fill = match (b.danger, b.on, hovered) {
+      (true, _, true) => Color(0.86, 0.24, 0.24, 0.95),
+      (true, _, false) => Color(0.86, 0.24, 0.24, 0.55),
+      (false, true, true) => Color(0.36, 0.56, 1.0, 1.0),
+      (false, true, false) => Color(0.30, 0.50, 0.98, 0.9),
+      (false, false, true) => Color(1.0, 1.0, 1.0, 0.22),
+      (false, false, false) => Color(1.0, 1.0, 1.0, 0.10)
+    };
+    c.round_rect(x, y, *w, pill_h, pill_h / 2.0, fill);
+    let base = y + (pill_h - line) / 2.0 + ascent;
+    font.draw(&mut c, x + pill_pad, base, &b.label, px, WHITE);
+    rects.push((x, y, *w, pill_h));
+    x += w + gap;
+  }
+  (c, rects)
+}
+
 /// 1 inside a `w`×`h` rectangle with corners of radius `r`, 0 outside,
 /// antialiased over a pixel.
 fn corner_coverage(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
@@ -117,14 +238,17 @@ fn corner_coverage(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
   (r - d + 0.5).clamp(0.0, 1.0)
 }
 
-/// The overlay's pipeline (premultiplied alpha blending) and descriptor
-/// set.
+/// Overlay layers: stats, HUD.
+pub const LAYERS: usize = 2;
+
+/// The overlays' pipeline (premultiplied alpha blending) and a descriptor
+/// set per layer.
 pub struct Pipeline {
   pub set_layout: vk::DescriptorSetLayout,
   pub layout: vk::PipelineLayout,
   pub pipeline: vk::Pipeline,
   pub pool: vk::DescriptorPool,
-  pub set: vk::DescriptorSet
+  pub sets: Vec<vk::DescriptorSet>
 }
 
 impl Pipeline {
@@ -207,29 +331,32 @@ impl Pipeline {
       device.destroy_shader_module(fs, None);
       let sizes = [vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .descriptor_count(1)];
+        .descriptor_count(LAYERS as u32)];
       let pool = device.create_descriptor_pool(
         &vk::DescriptorPoolCreateInfo::default()
-          .max_sets(1)
+          .max_sets(LAYERS as u32)
           .pool_sizes(&sizes),
         None
       )?;
-      let set = device.allocate_descriptor_sets(
+      let layouts = [set_layout; LAYERS];
+      let sets = device.allocate_descriptor_sets(
         &vk::DescriptorSetAllocateInfo::default()
           .descriptor_pool(pool)
-          .set_layouts(&set_layouts)
-      )?[0];
-      Ok(Self { set_layout, layout, pipeline, pool, set })
+          .set_layouts(&layouts)
+      )?;
+      Ok(Self { set_layout, layout, pipeline, pool, sets })
     }
   }
 
-  pub fn bind_image(&self, device: &ash::Device, sampler: vk::Sampler, view: vk::ImageView) {
+  pub fn bind_image(
+    &self, device: &ash::Device, layer: usize, sampler: vk::Sampler, view: vk::ImageView
+  ) {
     let info = [vk::DescriptorImageInfo::default()
       .sampler(sampler)
       .image_view(view)
       .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
     let write = [vk::WriteDescriptorSet::default()
-      .dst_set(self.set)
+      .dst_set(self.sets[layer])
       .dst_binding(0)
       .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
       .image_info(&info)];

@@ -75,7 +75,8 @@ use smithay_client_toolkit::{
   delegate_shm, delegate_xdg_shell, delegate_xdg_window, registry_handlers
 };
 
-use super::render::{self, SurfaceHandles, fit_rect};
+use super::overlay::{self, HudButton};
+use super::render::{self, LayerImage, SurfaceHandles, fit_rect};
 use super::{Display, Event, Events, Stats};
 use crate::settings;
 
@@ -207,6 +208,12 @@ fn run(
     seat_handle: None,
     mods: Modifiers::default(),
     swallowed: Vec::new(),
+    buttons_down: Vec::new(),
+    mono: None,
+    sans: None,
+    hud: Hud::default(),
+    over_hud: false,
+    pointer_pos: (0.0, 0.0),
     enter_serial: 0,
     pointer_inside: false,
     remote_cursor: None,
@@ -314,6 +321,16 @@ struct State {
   mods: Modifiers,
   /// Keys pressed as local shortcuts: their releases stay local too.
   swallowed: Vec<u32>,
+  /// Buttons whose press went to the host (only their releases do).
+  buttons_down: Vec<u32>,
+  /// Fonts for the overlays: monospace (stats), the UI font (HUD); loaded
+  /// on first use, `None` inside if they can't be.
+  mono: Option<Option<overlay::Text>>,
+  sans: Option<Option<overlay::Text>>,
+  hud: Hud,
+  /// The pointer is over the HUD: input stays local.
+  over_hud: bool,
+  pointer_pos: (f64, f64),
   enter_serial: u32,
   pointer_inside: bool,
   remote_cursor: Option<RemoteCursor>,
@@ -365,12 +382,21 @@ impl State {
       self.shared.update(|p| p.size = Some(size));
     }
     self.update_cursor();
+    // Overlays are laid out in pixels: redo them at the new size.
+    self.update_hud(true);
+    if self.show_stats {
+      self.show_overlay();
+    }
   }
 
   fn command(&mut self, cmd: WinCmd) {
     match cmd {
       WinCmd::Client(c) => {
         self.client = Some(c);
+        // CONTINUUM_DEBUG_HUD: controls up from the start (with stats).
+        if std::env::var_os("CONTINUUM_DEBUG_HUD").is_some() {
+          self.show_hud(true);
+        }
         self.reported_size = None;
         self.size_changed_at = Some(Instant::now() - Duration::from_secs(1));
       }
@@ -438,6 +464,12 @@ impl State {
         self.reported_size = Some((w, h, hz));
       }
       self.size_changed_at = None;
+    }
+    if self.hud.hide_at.is_some_and(|t| Instant::now() >= t) {
+      self.hide_hud();
+    } else if self.hud.visible {
+      // State the HUD shows may have changed elsewhere (tray, settings).
+      self.update_hud(false);
     }
     if self.show_stats || self.stats.log {
       self.stats.tick(self.client.as_deref(), &self.shared);
@@ -546,6 +578,12 @@ impl State {
       return;
     }
     let serial = self.enter_serial;
+    if self.over_hud && self.locked.is_none() {
+      if let Some(dev) = &self.shape_device {
+        dev.set_shape(serial, Shape::Default);
+      }
+      return;
+    }
     if self.locked.is_some() || (self.remote_cursor.is_some() && !self.remote_visible) {
       pointer.set_cursor(serial, None, 0, 0);
       return;
@@ -593,21 +631,34 @@ impl State {
     if self.show_stats {
       self.show_overlay();
     } else {
-      self.shared.update(|p| p.overlay = Some(None));
+      self.shared.update(|p| p.layers.push((STATS_LAYER, None)));
     }
     self.report_view();
   }
 
   /// The stats overlay, at this window's scale.
-  fn show_overlay(&self) {
+  fn show_overlay(&mut self) {
+    if !Self::font(&mut self.mono, "monospace") {
+      return;
+    }
     let mut text = self.stats.text();
     if text.is_empty() {
       text = "Measuring…".into();
     }
-    let scale = self.scale() as f32;
+    let scale = self.scale();
+    let font = self.mono.as_ref().unwrap().as_ref().unwrap();
+    let c = overlay::stats(font, &text, scale as f32);
+    let margin = (12.0 * scale).round() as i32;
+    let image = LayerImage {
+      w: c.w as u32,
+      h: c.h as u32,
+      rgba: c.rgba,
+      x: margin,
+      y: margin
+    };
     self
       .shared
-      .update(|p| p.overlay = Some(Some((text, scale))));
+      .update(|p| p.layers.push((STATS_LAYER, Some(image))));
   }
 
   /// Tell the app (for the tray's Stream menu) when full screen, stats or
@@ -627,6 +678,9 @@ impl State {
   fn set_pointer_lock(&mut self, on: bool) {
     if on == self.locked.is_some() {
       return;
+    }
+    if on {
+      self.hide_hud();
     }
     if let Some(l) = self.locked.take() {
       l.destroy();
@@ -665,9 +719,9 @@ impl State {
 
   // MARK: shortcuts
 
-  /// Ctrl+Alt+Shift + key: F full screen, 1–9 display, S stats, L pointer
-  /// lock, A mute host audio, C clipboard sync, 0 reset host zoom, D
-  /// disconnect, Q quit. True if handled.
+  /// Ctrl+Alt+Shift + key: F full screen, 1–9 display, S stats, M controls
+  /// (the HUD), L pointer lock, A mute host audio, C clipboard sync, 0 reset
+  /// host zoom, D disconnect, Q quit. True if handled.
   fn hotkey(&mut self, code: u32) -> bool {
     if !(self.mods.ctrl && self.mods.alt && self.mods.shift) {
       return false;
@@ -685,6 +739,13 @@ impl State {
       33 => self.toggle_fullscreen(),
       31 => self.toggle_stats(),
       38 => self.set_pointer_lock(self.locked.is_none()),
+      50 => {
+        if self.hud.visible {
+          self.hide_hud();
+        } else {
+          self.show_hud(true);
+        }
+      }
       30 => settings::update(|s| s.audio_muted = !s.audio_muted),
       46 => settings::update(|s| s.clipboard_sync = !s.clipboard_sync),
       11 => {
@@ -697,6 +758,253 @@ impl State {
       _ => return false
     }
     true
+  }
+}
+
+/// The HUD bar at the top of the stream window (the Mac app's controls):
+/// shown when the pointer touches the top edge or with Ctrl+Alt+Shift+M.
+#[derive(Default)]
+struct Hud {
+  visible: bool,
+  /// Shown from the keyboard: stays until toggled off.
+  pinned: bool,
+  hover: Option<usize>,
+  /// What's drawn (to redraw only on change).
+  drawn: Option<(Vec<HudButton>, Option<usize>, String, (u32, u32))>,
+  /// The bar and its buttons, in logical window coordinates.
+  rect: (f64, f64, f64, f64),
+  buttons: Vec<((f64, f64, f64, f64), HudAction)>,
+  /// Hide once this passes (the pointer moved away).
+  hide_at: Option<Instant>
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HudAction {
+  NextDisplay,
+  Fullscreen,
+  Stats,
+  PointerLock,
+  Mute,
+  Clipboard,
+  Disconnect
+}
+
+const HUD_LAYER: usize = 1;
+const STATS_LAYER: usize = 0;
+
+fn contains(r: (f64, f64, f64, f64), p: (f64, f64)) -> bool {
+  p.0 >= r.0 && p.1 >= r.1 && p.0 < r.0 + r.2 && p.1 < r.1 + r.3
+}
+
+impl State {
+  fn font(slot: &mut Option<Option<overlay::Text>>, pattern: &str) -> bool {
+    if slot.is_none() {
+      *slot = Some(
+        overlay::Text::load(pattern)
+          .map_err(|e| log::warn!("overlay font ({pattern}): {e:#}"))
+          .ok()
+      );
+    }
+    slot.as_ref().is_some_and(Option::is_some)
+  }
+
+  /// The HUD's buttons for the current state.
+  fn hud_items(&self) -> Vec<(HudButton, HudAction)> {
+    let s = settings::get();
+    let b = |label: &str, on: bool| HudButton { label: label.into(), on, danger: false };
+    let mut items = Vec::new();
+    if self.displays.len() > 1 {
+      let name = self
+        .displays
+        .iter()
+        .find(|d| d.id == self.active_display)
+        .map_or("Display", |d| d.name.as_str());
+      items.push((b(&format!("{name} ▸"), false), HudAction::NextDisplay));
+    }
+    items.push((
+      b(
+        if self.fullscreen {
+          "Exit Full Screen"
+        } else {
+          "Full Screen"
+        },
+        false
+      ),
+      HudAction::Fullscreen
+    ));
+    items.push((b("Stats", self.show_stats), HudAction::Stats));
+    items.push((b("Lock Pointer", false), HudAction::PointerLock));
+    items.push((
+      b(if s.audio_muted { "Unmute" } else { "Mute" }, s.audio_muted),
+      HudAction::Mute
+    ));
+    items.push((b("Clipboard", s.clipboard_sync), HudAction::Clipboard));
+    items.push((
+      HudButton {
+        label: "Disconnect".into(),
+        on: false,
+        danger: true
+      },
+      HudAction::Disconnect
+    ));
+    items
+  }
+
+  /// Draw the HUD if it changed (or `force`), or hide it.
+  fn update_hud(&mut self, force: bool) {
+    if !self.hud.visible || self.locked.is_some() {
+      if self.hud.drawn.take().is_some() {
+        self.shared.update(|p| p.layers.push((HUD_LAYER, None)));
+      }
+      self.hud.buttons.clear();
+      self.hud.rect = (0.0, 0.0, 0.0, 0.0);
+      return;
+    }
+    if !Self::font(&mut self.sans, "sans-serif") {
+      return;
+    }
+    let items = self.hud_items();
+    let buttons: Vec<HudButton> = items.iter().map(|i| i.0.clone()).collect();
+    let physical = self.physical();
+    let key = (
+      buttons.clone(),
+      self.hud.hover,
+      self.title.clone(),
+      physical
+    );
+    if !force && self.hud.drawn.as_ref() == Some(&key) {
+      return;
+    }
+    let scale = self.scale();
+    let font = self.sans.as_ref().unwrap().as_ref().unwrap();
+    let (canvas, rects) = overlay::hud(font, &self.title, &buttons, self.hud.hover, scale as f32);
+    // Centred at the top, 8 points down.
+    let x = ((physical.0 as f64 - canvas.w as f64) / 2.0)
+      .max(0.0)
+      .round();
+    let y = (8.0 * scale).round();
+    self.hud.rect = (
+      x / scale,
+      y / scale,
+      canvas.w as f64 / scale,
+      canvas.h as f64 / scale
+    );
+    self.hud.buttons = rects
+      .iter()
+      .zip(&items)
+      .map(|(r, i)| {
+        (
+          (
+            (x + r.0 as f64) / scale,
+            (y + r.1 as f64) / scale,
+            r.2 as f64 / scale,
+            r.3 as f64 / scale
+          ),
+          i.1
+        )
+      })
+      .collect();
+    let image = LayerImage {
+      w: canvas.w as u32,
+      h: canvas.h as u32,
+      rgba: canvas.rgba,
+      x: x as i32,
+      y: y as i32
+    };
+    self
+      .shared
+      .update(|p| p.layers.push((HUD_LAYER, Some(image))));
+    self.hud.drawn = Some(key);
+  }
+
+  fn show_hud(&mut self, pinned: bool) {
+    if self.locked.is_some() {
+      return;
+    }
+    self.hud.visible = true;
+    self.hud.pinned |= pinned;
+    self.hud.hide_at = None;
+    self.update_hud(false);
+  }
+
+  fn hide_hud(&mut self) {
+    self.hud.visible = false;
+    self.hud.pinned = false;
+    self.hud.hover = None;
+    self.hud.hide_at = None;
+    self.update_hud(false);
+    self.set_over_hud(false);
+  }
+
+  fn set_over_hud(&mut self, over: bool) {
+    if over != self.over_hud {
+      self.over_hud = over;
+      self.update_cursor();
+    }
+  }
+
+  /// Pointer moved (logical position): show the HUD at the top edge,
+  /// track hover, schedule hiding once the pointer has moved away. True
+  /// if the pointer is over the HUD (the event stays local).
+  fn hud_motion(&mut self, pos: (f64, f64)) -> bool {
+    self.pointer_pos = pos;
+    if self.locked.is_some() {
+      return false;
+    }
+    if pos.1 <= 2.0 && !self.hud.visible {
+      self.show_hud(false);
+    }
+    if !self.hud.visible {
+      return false;
+    }
+    let over = contains(self.hud.rect, pos);
+    let hover = self.hud.buttons.iter().position(|(r, _)| contains(*r, pos));
+    if hover != self.hud.hover {
+      self.hud.hover = hover;
+      self.update_hud(false);
+    }
+    let below = pos.1 > self.hud.rect.1 + self.hud.rect.3 + 24.0;
+    if self.hud.pinned || over || !below {
+      self.hud.hide_at = None;
+    } else if self.hud.hide_at.is_none() {
+      self.hud.hide_at = Some(Instant::now() + Duration::from_millis(600));
+    }
+    self.set_over_hud(over);
+    over
+  }
+
+  fn hud_click(&mut self) {
+    let Some(action) = self
+      .hud
+      .hover
+      .and_then(|i| self.hud.buttons.get(i))
+      .map(|b| b.1)
+    else {
+      return;
+    };
+    match action {
+      HudAction::NextDisplay => {
+        if let Some(i) = self
+          .displays
+          .iter()
+          .position(|d| d.id == self.active_display) &&
+          let Some(c) = &self.client
+        {
+          let next = &self.displays[(i + 1) % self.displays.len()];
+          c.select_display(next.id);
+        }
+      }
+      HudAction::Fullscreen => self.toggle_fullscreen(),
+      HudAction::Stats => self.toggle_stats(),
+      HudAction::PointerLock => {
+        self.hide_hud();
+        self.set_pointer_lock(true);
+      }
+      HudAction::Mute => settings::update(|s| s.audio_muted = !s.audio_muted),
+      HudAction::Clipboard => settings::update(|s| s.clipboard_sync = !s.clipboard_sync),
+      HudAction::Disconnect => (self.events)(Event::Disconnect)
+    }
+    self.update_hud(false);
   }
 }
 
@@ -901,29 +1209,48 @@ impl PointerHandler for State {
           self.enter_serial = serial;
           self.pointer_inside = true;
           self.update_cursor();
-          if self.locked.is_none() {
+          if !self.hud_motion(e.position) && self.locked.is_none() {
             self.motion(e.position);
           }
         }
-        PointerEventKind::Leave { .. } => self.pointer_inside = false,
+        PointerEventKind::Leave { .. } => {
+          self.pointer_inside = false;
+          self.set_over_hud(false);
+          if self.hud.visible && !self.hud.pinned {
+            self.hud.hide_at = Some(Instant::now() + Duration::from_millis(600));
+          }
+        }
         PointerEventKind::Motion { .. } => {
-          if self.locked.is_none() {
+          if !self.hud_motion(e.position) && self.locked.is_none() {
             self.motion(e.position);
           }
         }
         PointerEventKind::Press { button, .. } => {
-          if let Some(button) = evdev_to_button(button) {
+          if self.over_hud {
+            if button == 0x110 {
+              self.hud_click();
+            }
+            continue;
+          }
+          if let Some(b) = evdev_to_button(button) {
             if self.locked.is_none() {
               self.motion(e.position);
             }
-            self.send(InputEvent::Button { button, down: true });
+            self.buttons_down.push(button);
+            self.send(InputEvent::Button { button: b, down: true });
           }
         }
         PointerEventKind::Release { button, .. } => {
-          if let Some(button) = evdev_to_button(button) {
-            self.send(InputEvent::Button { button, down: false });
+          // Pressed over the HUD: the host never saw it.
+          let Some(i) = self.buttons_down.iter().position(|&b| b == button) else {
+            continue;
+          };
+          self.buttons_down.swap_remove(i);
+          if let Some(b) = evdev_to_button(button) {
+            self.send(InputEvent::Button { button: b, down: false });
           }
         }
+        PointerEventKind::Axis { .. } if self.over_hud => {}
         PointerEventKind::Axis { horizontal, vertical, .. } => {
           let s = settings::get();
           let sign = if s.reverse_scroll { -1.0 } else { 1.0 };

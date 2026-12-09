@@ -257,8 +257,10 @@ target/release/continuum --install-desktop-file
 - The main window lists hosts on your network and recent ones; click one to
   connect, or use **Connect…** for a name or address. `continuum
   192.168.1.20:9870` connects straight away.
-- Each stream opens in its own window. Shortcuts are Ctrl+Alt+Shift + the
-  Mac's keys (F full screen, 1–9 display, S stats overlay, L pointer
+- Each stream opens in its own window. Move the pointer to its top edge
+  for the controls (display, full screen, stats, pointer lock, mute,
+  clipboard, disconnect). Shortcuts are Ctrl+Alt+Shift + the
+  Mac's keys (F full screen, 1–9 display, S stats overlay, M controls, L pointer
   lock, A mute, C clipboard sync, 0 reset zoom, D disconnect, Q quit).
 - While streaming, the tray item has a Stream menu: the host's displays,
   full screen, stats, pointer lock, mute, clipboard sync, reset zoom and
@@ -276,8 +278,7 @@ target/release/continuum --install-desktop-file
   `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
   `CONTINUUM_LOG_STATS=1` logs stats every second.
 
-Not yet: an in-window HUD (the tray's Stream menu covers its controls),
-frame timing, AV1.
+Not yet: frame timing, AV1.
 
 ## Using the viewer
 

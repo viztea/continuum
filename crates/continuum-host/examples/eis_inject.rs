@@ -4,9 +4,10 @@
 //! with its own session bus (see `apps/linux/tests/input_e2e.sh`); never
 //! point it at a desktop you're using.
 //!
-//! Moves the pointer to (x, y), clicks, types "ab" (a with Shift held for
-//! b), presses Enter, scrolls one wheel notch down and a little smoothly,
-//! then presses Ctrl+Alt+Shift+S (a local viewer shortcut).
+//! With steps (`move X Y`, `click X Y`, ...), does just those, a second
+//! apart. Otherwise moves the pointer to (x, y), clicks, types "ab" (a with
+//! Shift held for b), presses Enter, scrolls one wheel notch down and a little
+//! smoothly, then presses Ctrl+Alt+Shift+S (a local viewer shortcut).
 //!
 //! ```sh
 //! cargo run -p continuum-host --example eis_inject -- 640 400
@@ -23,10 +24,21 @@ fn main() -> anyhow::Result<()> {
   use reis::ei;
   use reis::event::{DeviceCapability, EiEvent};
 
-  let args: Vec<f32> = std::env::args()
-    .skip(1)
-    .filter_map(|a| a.parse().ok())
+  // Steps `move X Y` / `click X Y`, a second apart (for driving UI),
+  // instead of the default sequence.
+  let words: Vec<String> = std::env::args().skip(1).collect();
+  let steps: Vec<(bool, f32, f32)> = words
+    .chunks_exact(3)
+    .filter_map(|w| {
+      let click = match w[0].as_str() {
+        "click" => true,
+        "move" => false,
+        _ => return None
+      };
+      Some((click, w[1].parse().ok()?, w[2].parse().ok()?))
+    })
     .collect();
+  let args: Vec<f32> = words.iter().filter_map(|a| a.parse().ok()).collect();
   let (x, y) = (
     *args.first().unwrap_or(&640.0),
     *args.get(1).unwrap_or(&400.0)
@@ -141,6 +153,32 @@ fn main() -> anyhow::Result<()> {
     }
   };
 
+  if !steps.is_empty() {
+    for &(click, px, py) in &steps {
+      println!("{} at {px},{py}", if click { "click" } else { "move" });
+      emit(&abs, &|d| {
+        d.interface::<ei::PointerAbsolute>()
+          .unwrap()
+          .motion_absolute(px, py)
+      })?;
+      if click {
+        for down in [true, false] {
+          emit(&buttons, &|d| {
+            d.interface::<ei::Button>().unwrap().button(
+              0x110,
+              if down {
+                ei::button::ButtonState::Press
+              } else {
+                ei::button::ButtonState::Released
+              }
+            )
+          })?;
+        }
+      }
+      std::thread::sleep(Duration::from_millis(900));
+    }
+    return Ok(());
+  }
   println!("move to {x},{y}");
   emit(&abs, &|d| {
     d.interface::<ei::PointerAbsolute>()

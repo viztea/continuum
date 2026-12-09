@@ -927,10 +927,21 @@ stays MPL-2.0.
 - Fractional scaling: the swapchain is sized in real pixels and mapped onto
   the logical window size with a viewport (`wp_viewporter`), from
   `wp_fractional_scale_v1`. Without them, the integer buffer scale.
-- Stats (Ctrl+Alt+Shift+S, the tray): a panel of text over the video's
-  top-left, like the Mac's overlay. The font is whatever `fc-match
-  monospace` names, rasterized with fontdue into a premultiplied RGBA image
-  once a second, and drawn by a second pipeline with blending.
+- Overlays: the stats panel (Ctrl+Alt+Shift+S) at the top-left and the HUD
+  bar at the top centre. The window thread rasterizes them with fontdue
+  (fonts from `fc-match monospace` and `sans-serif`) into premultiplied
+  RGBA images and hands them to the render thread as layers, which a
+  second, blending pipeline draws over the video. Drawing them where the
+  input is handled keeps the HUD's hit areas exactly what's on screen.
+- The HUD (the Mac app's controls): the pointer touching the top edge
+  shows it, Ctrl+Alt+Shift+M pins it. The host's name, then buttons: the
+  display (cycles through them), full screen, stats, lock pointer,
+  mute, clipboard sync, disconnect, with hover and on-states. It hides
+  600 ms after the pointer moves 24 points below it. Over it, the pointer
+  is the local arrow and nothing goes to the host: no motion, presses,
+  scrolls, or the releases of presses it took. Verified in the nested KWin
+  (below): revealed from the edge, clicked Stats and the display button,
+  and the host saw only the reveal motion.
 - The host's cursor is our cursor surface (`wl_pointer.set_cursor` with an
   shm buffer, ARGB8888, which is exactly the premultiplied BGRA the host
   sends), scaled like the video with a viewport. With no shape from the
@@ -1044,7 +1055,6 @@ included. The copy paths' numbers varied between runs (NVDEC H.264 was
   `linux-dmabuf` subsurface so KWin can scan it out without compositing.
 - **Frame timing:** `wp_presentation` feedback for presented times, and
   the "Align frames to this display" setting.
-- An in-window HUD with the Stream menu's controls (the tray has them now).
 - AV1 streams.
 
 ## Trust model

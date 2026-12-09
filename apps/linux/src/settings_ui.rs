@@ -23,10 +23,11 @@ pub const BITRATES: [u32; 5] = [10, 20, 40, 80, 150];
 pub const FRAME_RATES: [u32; 4] = [30, 60, 120, 144];
 pub const ABR: [&str; 3] = ["sensitive", "relaxed", "off"];
 
-const SHORTCUTS: [(&str, &str); 9] = [
+const SHORTCUTS: [(&str, &str); 10] = [
   ("F", "Full screen"),
   ("1–9", "Switch display"),
   ("S", "Show stats"),
+  ("M", "Show controls"),
   ("L", "Pointer lock (relative mouse, for games)"),
   ("A", "Mute host audio"),
   ("C", "Clipboard sync on/off"),

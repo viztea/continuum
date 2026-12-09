@@ -12,7 +12,6 @@ set -eu
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 out=$(mktemp -d)
 export out root
-echo "logs in $out"
 
 dbus-run-session -- sh -c '
   kwin_wayland --virtual --socket continuum-e2e --width 1280 --height 800 \
@@ -76,7 +75,8 @@ grep -v '^input ReleaseAll$' "$out/expected.txt" > "$out/expected.cmp"
 grep -v '^input ReleaseAll$' "$out/events.txt" > "$out/events.cmp"
 if diff -u "$out/expected.cmp" "$out/events.cmp"; then
   echo "PASS: every injected event reached the host as expected"
+  rm -r -- "$out"
 else
-  echo "FAIL: see the diff above and $out"
+  echo "FAIL: see the diff above and the logs in $out"
   exit 1
 fi

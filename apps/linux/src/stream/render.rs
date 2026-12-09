@@ -47,6 +47,15 @@ pub enum TileOp {
 }
 
 /// What the render thread draws next. Producers fill it and notify.
+/// An overlay layer's pixels (premultiplied RGBA) and where they go.
+pub struct LayerImage {
+  pub w: u32,
+  pub h: u32,
+  pub rgba: Vec<u8>,
+  pub x: i32,
+  pub y: i32
+}
+
 #[derive(Default)]
 pub struct Pending {
   pub picture: Option<(Picture, u64, u64)>,
@@ -59,8 +68,8 @@ pub struct Pending {
   pub size: Option<(u32, u32)>,
   pub redraw: bool,
   pub smooth: Option<bool>,
-  /// The stats overlay: text and scale, or `Some(None)` to hide it.
-  pub overlay: Option<Option<(String, f32)>>,
+  /// Overlay layers to show (an image at a position in pixels) or hide.
+  pub layers: Vec<(usize, Option<LayerImage>)>,
   pub stop: bool
 }
 
@@ -113,7 +122,7 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
   };
   shared.publish_device(r.gpu.hw.clone());
   loop {
-    let (picture, tiles, reset, resize, smooth, overlay) = {
+    let (picture, tiles, reset, resize, smooth, layers) = {
       let mut p = shared.pending.lock().unwrap();
       while !(p.stop ||
         p.picture.is_some() ||
@@ -121,7 +130,7 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
         p.size.is_some() ||
         p.redraw ||
         p.smooth.is_some() ||
-        p.overlay.is_some() ||
+        !p.layers.is_empty() ||
         p.stream_size.is_some())
       {
         p = shared
@@ -140,11 +149,11 @@ pub fn run(shared: Arc<Shared>, handles: SurfaceHandles, size: (u32, u32), smoot
         p.stream_size.take(),
         p.size.take(),
         p.smooth.take(),
-        p.overlay.take()
+        std::mem::take(&mut p.layers)
       )
     };
-    if let Some(o) = overlay {
-      r.set_overlay(o);
+    for (i, image) in layers {
+      r.set_layer(i, image);
     }
     if let Some(s) = smooth &&
       s != r.smooth
@@ -247,12 +256,7 @@ struct Renderer {
   smooth: bool,
   dirty: bool,
   overlay: overlay::Pipeline,
-  /// The overlay's font (loaded on first use; `Err` if it can't be).
-  overlay_text: Option<Result<overlay::Text, ()>>,
-  overlay_image: Option<Image>,
-  /// Pixels to upload before the next draw.
-  overlay_pending: Option<(u32, u32, Vec<u8>)>,
-  overlay_visible: bool,
+  layers: Vec<Layer>,
   /// `CONTINUUM_DEBUG_CAPTURE=<file.ppm>`: save the presented image once
   /// this many pictures have been shown.
   capture: Option<(std::path::PathBuf, u32)>
@@ -483,10 +487,7 @@ impl Renderer {
         smooth,
         dirty: true,
         overlay: overlay::Pipeline::new(&device_for_overlay, render_pass)?,
-        overlay_text: None,
-        overlay_image: None,
-        overlay_pending: None,
-        overlay_visible: false,
+        layers: (0..overlay::LAYERS).map(|_| Layer::default()).collect(),
         capture: std::env::var_os("CONTINUUM_DEBUG_CAPTURE").map(|p| {
           let after = std::env::var("CONTINUUM_DEBUG_CAPTURE_AFTER")
             .ok()
@@ -966,8 +967,10 @@ impl Renderer {
     if let Some(size) = reset {
       self.reset_tiles(size)?;
     }
-    if let Some((w, h, px)) = self.overlay_pending.take() {
-      self.upload_overlay(w, h, &px)?;
+    for i in 0..self.layers.len() {
+      if let Some((w, h, px)) = self.layers[i].pending.take() {
+        self.upload_layer(i, w, h, &px)?;
+      }
     }
     if self.dirty || self.swapchain.is_none() {
       self.recreate_swapchain()?;
@@ -1244,17 +1247,16 @@ impl Renderer {
           .cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
         self.device.cmd_draw(cmd, 3, 1, 0, 0);
       }
-      if self.overlay_visible &&
-        let Some(img) = &self.overlay_image
-      {
-        // Top-left, a little in from the edge, at its own pixel size.
-        let margin = 12.0 * (extent.width as f32 / 1280.0).clamp(1.0, 2.0);
+      for (i, layer) in self.layers.iter().enumerate() {
+        let Some(img) = layer.image.as_ref().filter(|_| layer.visible) else {
+          continue;
+        };
         self.device.cmd_set_viewport(
           cmd,
           0,
           &[vk::Viewport {
-            x: margin,
-            y: margin,
+            x: layer.x as f32,
+            y: layer.y as f32,
             width: img.width as f32,
             height: img.height as f32,
             min_depth: 0.0,
@@ -1274,7 +1276,7 @@ impl Renderer {
           vk::PipelineBindPoint::GRAPHICS,
           self.overlay.layout,
           0,
-          &[self.overlay.set],
+          &[self.overlay.sets[i]],
           &[]
         );
         self.device.cmd_draw(cmd, 3, 1, 0, 0);
@@ -1468,41 +1470,42 @@ impl Renderer {
     Ok(())
   }
 
-  /// Show (rasterize) or hide the stats overlay.
-  fn set_overlay(&mut self, o: Option<(String, f32)>) {
-    let Some((text, scale)) = o else {
-      self.overlay_visible = false;
+  /// Show (with new pixels) or hide an overlay layer.
+  fn set_layer(&mut self, i: usize, image: Option<LayerImage>) {
+    let Some(layer) = self.layers.get_mut(i) else {
       return;
     };
-    let font = self.overlay_text.get_or_insert_with(|| {
-      overlay::Text::load().map_err(|e| log::warn!("stats overlay font: {e:#}"))
-    });
-    if let Ok(font) = font {
-      self.overlay_pending = Some(font.render(&text, scale));
-      self.overlay_visible = true;
+    match image {
+      Some(img) => {
+        layer.pending = Some((img.w, img.h, img.rgba));
+        layer.x = img.x;
+        layer.y = img.y;
+        layer.visible = true;
+      }
+      None => layer.visible = false
     }
   }
 
-  fn upload_overlay(&mut self, w: u32, h: u32, px: &[u8]) -> Result<()> {
-    if self
-      .overlay_image
+  fn upload_layer(&mut self, i: usize, w: u32, h: u32, px: &[u8]) -> Result<()> {
+    if self.layers[i]
+      .image
       .as_ref()
-      .is_none_or(|i| (i.width, i.height) != (w, h))
+      .is_none_or(|img| (img.width, img.height) != (w, h))
     {
-      if let Some(old) = self.overlay_image.take() {
+      if let Some(old) = self.layers[i].image.take() {
         self.destroy_image(&old);
       }
       let img = self.create_image(w, h, vk::Format::R8G8B8A8_UNORM, 4)?;
       self
         .overlay
-        .bind_image(&self.device, self.sampler, img.view);
-      self.overlay_image = Some(img);
+        .bind_image(&self.device, i, self.sampler, img.view);
+      self.layers[i].image = Some(img);
     }
     self.ensure_staging(px.len())?;
     // SAFETY: staging holds at least px.len() bytes, and no GPU work uses
     // it (one_shot waits for the fence first).
     unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), self.staging_ptr, px.len()) };
-    let image = self.overlay_image.as_ref().unwrap().image;
+    let image = self.layers[i].image.as_ref().unwrap().image;
     self.one_shot(|r, cmd| unsafe {
       r.transition(
         cmd,
@@ -1705,8 +1708,10 @@ impl Renderer {
       if let Some(t) = self.tiles.take() {
         self.destroy_image(&t);
       }
-      if let Some(o) = self.overlay_image.take() {
-        self.destroy_image(&o);
+      for i in 0..self.layers.len() {
+        if let Some(img) = self.layers[i].image.take() {
+          self.destroy_image(&img);
+        }
       }
       self.overlay.destroy(&self.device);
       self.destroy_image(&self.blank);
@@ -1726,6 +1731,17 @@ impl Renderer {
     }
     self.gpu.destroy();
   }
+}
+
+/// An overlay layer on the GPU.
+#[derive(Default)]
+struct Layer {
+  image: Option<Image>,
+  x: i32,
+  y: i32,
+  visible: bool,
+  /// Pixels to upload before the next draw.
+  pending: Option<(u32, u32, Vec<u8>)>
 }
 
 /// FFmpeg's lock on a frame's properties, held from reading them to
