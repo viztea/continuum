@@ -1180,20 +1180,29 @@ Zero-copy presents 0.3–0.5 ms after the frame is complete, decode
 included. The copy paths' numbers varied between runs (NVDEC H.264 was
 5.9 ms in an earlier run), the zero-copy ones much less.
 
+### AV1
+
+AV1 frames pass through the core unchanged (OBUs, no start codes to
+split; `AccessUnit::obu`), and hardware decoding uses FFmpeg's own AV1
+decoder (libdav1d, the default, can't). The development PC's GPU has no
+AV1 encoder, so the host falls back to `libsvtav1`, with
+`pred-struct=1:irefresh-type=2:rtc=1`: low-delay prediction (SVT-AV1 4.x
+refuses capped rate control without it), closed-GOP key frames (its
+default forward key frames force 4 hierarchical levels, which low-delay
+CBR can't do: "Unexpected temporal_layer - RPS for LD CBR HL2", and the
+encoder stalled after the first key frame), and its real-time mode (1.7
+ms less capture→delivered). Test pattern at 1080p144: 144 fps at the
+probe, 5.2 ms capture→delivered; in the app full screen, decoded with
+Vulkan zero-copy at the nested display's rate, no losses or decode
+errors, 10.1 ms capture→present (p95 14.3), most of it the software
+encode.
+
 ### Next
 
 - Zero-copy for the other decoders: VAAPI surfaces imported as DMA-BUFs,
   for GPUs whose Vulkan driver has no video decode.
 - **Direct scanout:** in full screen, put the decoded frame on a
   `linux-dmabuf` subsurface so KWin can scan it out without compositing.
-- AV1 end to end. The viewer side is there: AV1 frames pass through the
-  core unchanged (OBUs, no start codes to split; `AccessUnit::obu`), and
-  hardware decoding uses FFmpeg's own AV1 decoder (libdav1d, the default,
-  can't). Not verified end to end: the development PC's GPU has no AV1
-  encoder, and the host's software fallback (`libsvtav1`) now starts
-  (SVT-AV1 4.x refused its capped rate control without the low-delay
-  prediction structure, `pred-struct=1`) but stalls after the first
-  keyframe.
 
 ## Trust model
 
