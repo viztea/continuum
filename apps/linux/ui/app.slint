@@ -360,9 +360,12 @@ export struct SettingRow {
     max: float,
     button: string,
     warn: bool,
+    // Rows of kinds 1-5 sit in cards; these round its ends.
+    first: bool,
+    last: bool,
 }
 
-component SettingItem inherits VerticalLayout {
+component SettingItem inherits Rectangle {
     in-out property <SettingRow> setting;
     callback toggled(string, bool);
     callback chosen(string, int);
@@ -370,8 +373,27 @@ component SettingItem inherits VerticalLayout {
     callback slid(string, float);
     callback action(string, string);
 
-    padding-top: setting.kind == 0 ? 14px : 4px;
-    padding-bottom: 4px;
+    property <bool> in-card: setting.kind >= 1 && setting.kind <= 5;
+    background: in-card ? #ffffff0d : transparent;
+    border-top-left-radius: in-card && setting.first ? 10px : 0px;
+    border-top-right-radius: self.border-top-left-radius;
+    border-bottom-left-radius: in-card && setting.last ? 10px : 0px;
+    border-bottom-right-radius: self.border-bottom-left-radius;
+
+    // Between rows of a card.
+    if in-card && !setting.last: Rectangle {
+        x: 14px;
+        y: parent.height - 1px;
+        width: parent.width - 28px;
+        height: 1px;
+        background: #ffffff12;
+    }
+
+    VerticalLayout {
+    padding-left: in-card ? 14px : 4px;
+    padding-right: in-card ? 14px : 4px;
+    padding-top: setting.kind == 0 ? 20px : setting.kind == 6 ? 6px : 9px;
+    padding-bottom: setting.kind == 0 ? 7px : setting.kind == 6 ? 4px : 9px;
 
     if setting.kind == 0: Text {
         text: setting.title;
@@ -449,6 +471,7 @@ component SettingItem inherits VerticalLayout {
             }
         }
     }
+    }
 }
 
 export component SettingsWindow inherits Window {
@@ -507,8 +530,8 @@ export component SettingsWindow inherits Window {
             horizontal-stretch: 1;
             VerticalLayout {
                 padding: 18px;
-                padding-top: 6px;
-                spacing: 2px;
+                padding-top: 10px;
+                spacing: 0px;
                 alignment: start;
                 for row in root.rows: SettingItem {
                     setting <=> row;

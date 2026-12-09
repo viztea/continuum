@@ -450,8 +450,23 @@ fn hostname() -> String {
     .to_string()
 }
 
+/// Mark where each card (a run of kinds 1-5) starts and ends.
+fn mark_cards(mut rows: Vec<SettingRow>) -> Vec<SettingRow> {
+  let in_card = |r: &SettingRow| (1..=5).contains(&r.kind);
+  for i in 0..rows.len() {
+    let card = in_card(&rows[i]);
+    rows[i].first = card && (i == 0 || !in_card(&rows[i - 1]));
+    rows[i].last = card && (i + 1 == rows.len() || !in_card(&rows[i + 1]));
+  }
+  rows
+}
+
 /// Rows for a group, or search results across all groups.
 pub fn rows(group: usize, search: &str, s: &Settings, host: &Status) -> Vec<SettingRow> {
+  mark_cards(rows_unmarked(group, search, s, host))
+}
+
+fn rows_unmarked(group: usize, search: &str, s: &Settings, host: &Status) -> Vec<SettingRow> {
   let q = search.trim().to_lowercase();
   if q.is_empty() {
     return group_rows(GROUPS[group.min(GROUPS.len() - 1)], s, host)
