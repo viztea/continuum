@@ -363,6 +363,20 @@ fn main() -> anyhow::Result<()> {
       s.frames_lost,
       s.frames_recovered
     );
+    if let Some(h) = client.host_stats() {
+      eprintln!(
+        "host {}: {:.1} fps | encode {:.2} ms (max {:.2}) | wait {:.2} ms | send max {:.2} ms | \
+         FEC {:.1}% | {} keyframes",
+        h.encoder,
+        h.fps_x10 as f64 / 10.0,
+        h.encode_avg_us as f64 / 1e3,
+        h.encode_max_us as f64 / 1e3,
+        h.wait_avg_us as f64 / 1e3,
+        h.send_max_us as f64 / 1e3,
+        h.fec_permille as f64 / 10.0,
+        h.keyframes
+      );
+    }
   }
   drop(client);
   Ok(())

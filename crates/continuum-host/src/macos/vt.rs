@@ -473,6 +473,10 @@ impl Drop for VtEncoder {
 }
 
 impl VideoEncoder for VtEncoder {
+  fn name(&self, codec: Codec) -> String {
+    format!("VideoToolbox {}", codec.label())
+  }
+
   fn matches(&self, frame: &Frame) -> bool {
     frame.native.is_some() &&
       frame.width == self.width &&

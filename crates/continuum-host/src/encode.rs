@@ -167,6 +167,11 @@ pub struct EncodedPart<'a> {
 pub trait VideoEncoder: Send {
   /// Can this encoder take `frame` (same size/format/pool)?
   fn matches(&self, frame: &Frame) -> bool;
+  /// What the viewer's stats call it ("NVENC HEVC", "h264_vaapi"), given
+  /// the stream's codec.
+  fn name(&self, codec: Codec) -> String {
+    codec.label().to_string()
+  }
   /// Set when the stream heals by intra refresh.
   fn refresh_period(&self) -> Option<u32>;
   /// The stream recovers by reference-frame invalidation.
@@ -237,6 +242,10 @@ pub fn open_encoder(cfg: &EncoderConfig, frame: &Frame) -> Result<Box<dyn VideoE
 impl VideoEncoder for Encoder {
   fn matches(&self, frame: &Frame) -> bool {
     Encoder::matches(self, frame)
+  }
+
+  fn name(&self, _: Codec) -> String {
+    self.name.clone()
   }
 
   fn refresh_period(&self) -> Option<u32> {
@@ -435,7 +444,6 @@ fn rgb_pixel(layout: PixelLayout) -> Pixel {
 }
 
 pub struct Encoder {
-  #[allow(dead_code)]
   pub name: String,
   pub width: u32,
   pub height: u32,

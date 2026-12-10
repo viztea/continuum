@@ -63,6 +63,7 @@ mod ctl {
   pub const TILE: u8 = 18;
   pub const LOSSLESS_TILES: u8 = 19;
   pub const DISPLAY_TIMING: u8 = 20;
+  pub const HOST_STATS: u8 = 21;
 }
 
 mod inp {
@@ -143,6 +144,15 @@ impl Codec {
       3 => Self::Av1,
       _ => return None
     })
+  }
+
+  /// "H.264", "HEVC", "AV1".
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::H264 => "H.264",
+      Self::Hevc => "HEVC",
+      Self::Av1 => "AV1"
+    }
   }
 }
 
@@ -380,8 +390,35 @@ pub enum Control {
   /// Viewer → host, a few times a second while frame timing is on: when
   /// the viewer's display refreshes, so the host can send each refresh the
   /// newest frame that still makes it (see `DisplayTiming`).
-  DisplayTiming(DisplayTiming)
+  DisplayTiming(DisplayTiming),
+  /// Host → viewer, about once a second (unreliable): the host's side of
+  /// the pipeline, for the viewer's stats.
+  HostStats(HostStats)
 }
+
+/// The host's side of the pipeline over its last report window (about a
+/// second). New fields go at the end: decoders skip what they don't know.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostStats {
+  /// The encoder, e.g. "NVENC HEVC" or "h264_vaapi" (at most
+  /// `MAX_ENCODER_NAME` bytes on the wire).
+  pub encoder: String,
+  /// Frames encoded per second, ×10 (0 while the screen is still).
+  pub fps_x10: u16,
+  /// Encode time per frame: average and maximum (µs).
+  pub encode_avg_us: u32,
+  pub encode_max_us: u32,
+  /// New frames: capture → encode start, average (µs).
+  pub wait_avg_us: u32,
+  /// A frame's encode done → its last datagram out, maximum (µs).
+  pub send_max_us: u32,
+  /// FEC parity as a share of the data, ‰.
+  pub fec_permille: u16,
+  /// Keyframes sent in the window.
+  pub keyframes: u16
+}
+
+pub const MAX_ENCODER_NAME: usize = 48;
 
 /// The viewer's display refresh, in the host's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -719,6 +756,23 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u64(t.vsync_us);
       out.u32(t.ready_us);
     }
+    Control::HostStats(h) => {
+      out.u8(ctl::HOST_STATS);
+      // Truncate on a char boundary.
+      let mut end = h.encoder.len().min(MAX_ENCODER_NAME);
+      while !h.encoder.is_char_boundary(end) {
+        end -= 1;
+      }
+      out.u8(end as u8);
+      out.extend_from_slice(&h.encoder.as_bytes()[..end]);
+      out.u16(h.fps_x10);
+      out.u32(h.encode_avg_us);
+      out.u32(h.encode_max_us);
+      out.u32(h.wait_avg_us);
+      out.u32(h.send_max_us);
+      out.u16(h.fec_permille);
+      out.u16(h.keyframes);
+    }
   }
 }
 
@@ -842,6 +896,25 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
         return Err(WireError::Invalid);
       }
       Control::DisplayTiming(DisplayTiming { period_us, vsync_us: r.u64()?, ready_us: r.u32()? })
+    }
+    ctl::HOST_STATS => {
+      let len = r.u8()? as usize;
+      let encoder = std::str::from_utf8(r.take(len)?)
+        .map_err(|_| WireError::Invalid)?
+        .to_owned();
+      let h = HostStats {
+        encoder,
+        fps_x10: r.u16()?,
+        encode_avg_us: r.u32()?,
+        encode_max_us: r.u32()?,
+        wait_avg_us: r.u32()?,
+        send_max_us: r.u32()?,
+        fec_permille: r.u16()?,
+        keyframes: r.u16()?
+      };
+      // Fields a newer host added.
+      r.rest();
+      Control::HostStats(h)
     }
     t => return Err(WireError::UnknownType(t))
   })
@@ -977,6 +1050,35 @@ mod tests {
         ready_us: 9_000
       })
     });
+    let stats = HostStats {
+      encoder: "NVENC HEVC".into(),
+      fps_x10: 1438,
+      encode_avg_us: 2_480,
+      encode_max_us: 4_100,
+      wait_avg_us: 30,
+      send_max_us: 210,
+      fec_permille: 100,
+      keyframes: 1
+    };
+    roundtrip(Message::Control {
+      reliable_seq: None,
+      control: Control::HostStats(stats.clone())
+    });
+    // A newer host's extra fields are skipped.
+    let mut buf = Vec::new();
+    Message::Control {
+      reliable_seq: None,
+      control: Control::HostStats(stats.clone())
+    }
+    .encode(&mut buf);
+    buf.extend_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(
+      Message::decode(&buf),
+      Ok(Message::Control {
+        reliable_seq: None,
+        control: Control::HostStats(stats)
+      })
+    );
     for inv in [
       tiles::Invalidate::All,
       tiles::Invalidate::Tiles(vec![(1, 2), (40, 22)])

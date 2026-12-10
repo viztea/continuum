@@ -114,6 +114,18 @@ typedef struct {
   uint32_t target_kbps;        // host's adaptive video bitrate target (0: unknown)
 } CnStats;
 
+// The host's side of the pipeline, as it reports it about once a second.
+typedef struct {
+  char encoder[49];       // NUL-terminated, e.g. "NVENC HEVC" or "h264_vaapi"
+  float fps;              // frames encoded per second (0: the screen is still)
+  uint32_t encode_avg_us; // encode time per frame
+  uint32_t encode_max_us;
+  uint32_t wait_avg_us;   // new frames: capture → encode start
+  uint32_t send_max_us;   // encode done → last datagram out
+  float fec_percent;      // FEC parity as a share of the data
+  uint32_t keyframes;     // in the report's window
+} CnHostStats;
+
 // `addr` is "host:port". `config_dir` may be NULL (default: ~/Library/Application
 // Support/continuum on macOS). Returns NULL if the address can't be resolved.
 CnClient *cn_client_connect(const char *addr, const char *config_dir, CnCallbacks callbacks);
@@ -156,6 +168,9 @@ void cn_report_decode_time(const CnClient *client, uint64_t micros);
 void cn_report_display_timing(const CnClient *client, uint32_t period_us, uint64_t next_vsync_us,
                               uint32_t ready_us);
 void cn_get_stats(const CnClient *client, CnStats *out);
+// The host's latest report; false from a host that doesn't send them, or
+// when none came in the last 3 s.
+bool cn_get_host_stats(const CnClient *client, CnHostStats *out);
 uint64_t cn_now_us(void);
 
 #ifdef __cplusplus

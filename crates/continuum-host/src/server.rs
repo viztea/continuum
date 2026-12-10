@@ -21,7 +21,7 @@ use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
   AudioPacket, CURSOR_CHUNK, Control, CursorShapeChunk, CursorState, DisplayList, DisplayTiming,
-  StreamConfig, frame_flags, kind, shard_bytes_for, tiles
+  HostStats, StreamConfig, frame_flags, kind, shard_bytes_for, tiles
 };
 use continuum_core::{net, now_us};
 
@@ -114,6 +114,8 @@ struct Peer {
   clipboard_serial: u32,
   /// When the bitrate target was last sent (0: send now).
   target_sent_us: u64,
+  /// When the host's stats were last sent.
+  stats_sent_us: u64,
   /// (time, `Shared::sent_bytes`) at the previous feedback report.
   sent_mark: Option<(u64, u64)>,
   /// The viewer draws lossless tiles.
@@ -135,6 +137,7 @@ impl Peer {
       clipboard_in: ClipboardAssembler::default(),
       clipboard_serial: 0,
       target_sent_us: 0,
+      stats_sent_us: 0,
       sent_mark: None,
       lossless: false
     }
@@ -201,6 +204,9 @@ struct Shared {
   abr: Mutex<Option<RateController>>,
   target_bps: AtomicU64,
   fec_ratio: AtomicU32,
+  /// The latest report of the host's side for the viewer's stats, and
+  /// when it was made (see `StatsReport`).
+  host_stats: Mutex<Option<(HostStats, Instant)>>,
   /// Encoded video bytes sent so far (adaptive bitrate's actual rate).
   sent_bytes: AtomicU64,
   /// Configured bitrate: the adaptive bitrate's ceiling.
@@ -630,6 +636,29 @@ fn net_loop(
         }
         peer.target_sent_us = now;
       }
+      // The host's side, for the viewer's stats: the last report, or an
+      // idle one once frames have stopped (a still screen encodes nothing).
+      if now.saturating_sub(peer.stats_sent_us) >= 1_000_000 {
+        let report = shared.host_stats.lock().unwrap().clone();
+        if let Some((mut stats, at)) = report {
+          if at.elapsed() > Duration::from_secs(2) {
+            stats = HostStats {
+              encoder: stats.encoder,
+              fec_permille: stats.fec_permille,
+              ..HostStats::default()
+            };
+          }
+          let mut dg = Vec::new();
+          if peer
+            .session
+            .send_control(Control::HostStats(stats), false, now, &mut dg)
+            .is_ok()
+          {
+            out.push(dg);
+          }
+        }
+        peer.stats_sent_us = now;
+      }
       if let Some(feed) = &displays.cursor {
         peer.sync_cursor(feed, now, &mut out);
       }
@@ -936,6 +965,8 @@ struct Batch {
 struct SendStats {
   /// Longest last part of a frame queued → its last datagram out.
   max_send_us: u64,
+  /// The same over the current viewer report (`StatsReport`).
+  report_max_send_us: u64,
   /// Pushes that waited for room (backpressure), and the longest wait.
   full: u32,
   max_full_us: u64
@@ -1052,7 +1083,17 @@ impl SendQueue {
 
   /// Stats since the last call.
   fn take_stats(&self) -> SendStats {
-    std::mem::take(&mut self.inner.state.lock().unwrap().stats)
+    let mut g = self.inner.state.lock().unwrap();
+    // The report window keeps its own maximum.
+    let report = g.stats.report_max_send_us;
+    let stats = std::mem::take(&mut g.stats);
+    g.stats.report_max_send_us = report;
+    stats
+  }
+
+  /// The longest send since the last call (for `StatsReport`).
+  fn take_report_max_send_us(&self) -> u64 {
+    std::mem::take(&mut self.inner.state.lock().unwrap().stats.report_max_send_us)
   }
 }
 
@@ -1107,6 +1148,7 @@ fn send_loop(socket: &UdpSocket, inner: &SendInner, pace_bps: u64) {
       g.frames -= 1;
       let us = b.queued.elapsed().as_micros() as u64;
       g.stats.max_send_us = g.stats.max_send_us.max(us);
+      g.stats.report_max_send_us = g.stats.report_max_send_us.max(us);
     }
     g.done.push(b.dgs);
     inner.room.notify_all();
@@ -1130,7 +1172,52 @@ struct Stats {
   wait: (u64, u64, u64, u32),
   /// New frames skipped by frame timing (a newer one made the same refresh).
   held: u32,
+  since: Option<Instant>,
+  /// The viewer's report, over its own one-second window.
+  report: StatsReport
+}
+
+/// The host's side over about a second, sent to the viewer for its stats
+/// (`Control::HostStats`).
+#[derive(Default)]
+struct StatsReport {
+  /// The encoder's name (set when one opens).
+  encoder: String,
+  frames: u32,
+  keyframes: u32,
+  encode_us: u64,
+  max_encode_us: u64,
+  wait_us: u64,
+  waits: u32,
   since: Option<Instant>
+}
+
+impl StatsReport {
+  /// The finished window's report, once it's a second long.
+  fn take(&mut self, out: &SendQueue, fec: f32) -> Option<HostStats> {
+    let secs = self.since?.elapsed().as_secs_f64();
+    if secs < 1.0 {
+      return None;
+    }
+    let n = self.frames.max(1) as u64;
+    let stats = HostStats {
+      encoder: self.encoder.clone(),
+      fps_x10: (self.frames as f64 / secs * 10.0)
+        .round()
+        .min(u16::MAX as f64) as u16,
+      encode_avg_us: (self.encode_us / n) as u32,
+      encode_max_us: self.max_encode_us.min(u32::MAX as u64) as u32,
+      wait_avg_us: (self.wait_us / self.waits.max(1) as u64) as u32,
+      send_max_us: out.take_report_max_send_us().min(u32::MAX as u64) as u32,
+      fec_permille: (fec * 1000.0).round().clamp(0.0, u16::MAX as f32) as u16,
+      keyframes: self.keyframes.min(u16::MAX as u32) as u16
+    };
+    *self = StatsReport {
+      encoder: std::mem::take(&mut self.encoder),
+      ..StatsReport::default()
+    };
+    Some(stats)
+  }
 }
 
 impl Stats {
@@ -1139,6 +1226,8 @@ impl Stats {
     self.wait.1 += us * us;
     self.wait.2 = self.wait.2.max(us);
     self.wait.3 += 1;
+    self.report.wait_us += us;
+    self.report.waits += 1;
   }
 
   fn record(
@@ -1150,6 +1239,22 @@ impl Stats {
     self.keyframes += key as u32;
     self.encode_us += encode_us;
     self.max_encode_us = self.max_encode_us.max(encode_us);
+    let r = &mut self.report;
+    // A window that began before a pause would report the pause's rate.
+    if r
+      .since
+      .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
+    {
+      *r = StatsReport {
+        encoder: std::mem::take(&mut r.encoder),
+        ..StatsReport::default()
+      };
+    }
+    r.since.get_or_insert_with(Instant::now);
+    r.frames += 1;
+    r.keyframes += key as u32;
+    r.encode_us += encode_us;
+    r.max_encode_us = r.max_encode_us.max(encode_us);
     self.first_part_us += first_part_us;
     self.parts += parts;
     let since = *self.since.get_or_insert_with(Instant::now);
@@ -1181,7 +1286,10 @@ impl Stats {
         sent.full,
         sent.max_full_us as f64 / 1000.0
       );
-      *self = Self::default();
+      *self = Self {
+        report: std::mem::take(&mut self.report),
+        ..Self::default()
+      };
     }
   }
 
@@ -1633,6 +1741,7 @@ fn video_loop(
         }
       };
       recovery.opened();
+      stats.report.encoder = e.name(enc_cfg.codec);
       let sc = StreamConfig {
         codec: enc_cfg.codec,
         width: frame.width as u16,
@@ -1832,6 +1941,9 @@ fn video_loop(
           part as u32 + 1,
           &out
         );
+        if let Some(report) = stats.report.take(&out, stats.fec) {
+          *shared.host_stats.lock().unwrap() = Some((report, Instant::now()));
+        }
         frame_id = frame_id.wrapping_add(1);
         part = 0;
         frame_bytes = 0;

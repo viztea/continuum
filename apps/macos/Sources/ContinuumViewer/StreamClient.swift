@@ -304,8 +304,27 @@ final class StreamClient {
     let target = s.target_kbps > 0 ? String(format: " (target %.1f)", Double(s.target_kbps) / 1000) : ""
     return String(
       format:
-        "%.0f fps  %.1f Mbps%@  rtt %.2f ms\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
-      s.fps, s.mbps, target, Double(s.rtt_us) / 1000, Double(s.network_latency_us) / 1000, decodeMs,
-      e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors) + shownLine + audioLine
+        "%.0f fps  %.1f Mbps%@  rtt %.2f ms%@\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
+      s.fps, s.mbps, target, Double(s.rtt_us) / 1000, hostLine(), Double(s.network_latency_us) / 1000,
+      decodeMs, e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors) + shownLine + audioLine
+  }
+
+  /// The host's side, from its reports ("" from a host that doesn't send
+  /// them), as a line of its own.
+  private func hostLine() -> String {
+    var h = CnHostStats()
+    guard cn_get_host_stats(raw, &h) else { return "" }
+    let name = withUnsafePointer(to: h.encoder) {
+      $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: h.encoder)) {
+        String(cString: $0)
+      }
+    }
+    if h.fps == 0 {
+      return "\nhost \(name)  idle"
+    }
+    return String(
+      format: "\nhost %@  %.0f fps  encode %.2f ms (max %.2f)  wait %.2f ms  send %.2f ms",
+      name, h.fps, Double(h.encode_avg_us) / 1000, Double(h.encode_max_us) / 1000,
+      Double(h.wait_avg_us) / 1000, Double(h.send_max_us) / 1000)
   }
 }

@@ -112,6 +112,20 @@ pub struct CnStats {
   pub target_kbps: u32
 }
 
+/// The host's side of the pipeline (`cn_get_host_stats`).
+#[repr(C)]
+pub struct CnHostStats {
+  /// NUL-terminated.
+  pub encoder: [c_char; continuum_core::wire::MAX_ENCODER_NAME + 1],
+  pub fps: f32,
+  pub encode_avg_us: u32,
+  pub encode_max_us: u32,
+  pub wait_avg_us: u32,
+  pub send_max_us: u32,
+  pub fec_percent: f32,
+  pub keyframes: u32
+}
+
 struct FfiHandler {
   cbs: CnCallbacks,
   ptrs: Vec<*const u8>,
@@ -505,6 +519,43 @@ pub unsafe extern "C" fn cn_get_stats(client: *const CnClient, out: *mut CnStats
       out.audio_underruns = a.underruns as u32;
     }
   });
+}
+
+/// The host's latest report of its side; false from a host that doesn't
+/// send them, or when none came in the last 3 s.
+///
+/// # Safety
+/// `client` must be from `cn_client_connect` (or null); `out` valid or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cn_get_host_stats(client: *const CnClient, out: *mut CnHostStats) -> bool {
+  let Some(out) = (unsafe { out.as_mut() }) else {
+    return false;
+  };
+  let mut found = false;
+  with(client, |c| {
+    let Some(h) = c.host_stats() else { return };
+    let mut encoder = [0 as c_char; continuum_core::wire::MAX_ENCODER_NAME + 1];
+    for (dst, &b) in encoder.iter_mut().zip(
+      h.encoder
+        .as_bytes()
+        .iter()
+        .take(continuum_core::wire::MAX_ENCODER_NAME)
+    ) {
+      *dst = b as c_char;
+    }
+    *out = CnHostStats {
+      encoder,
+      fps: h.fps_x10 as f32 / 10.0,
+      encode_avg_us: h.encode_avg_us,
+      encode_max_us: h.encode_max_us,
+      wait_avg_us: h.wait_avg_us,
+      send_max_us: h.send_max_us,
+      fec_percent: h.fec_permille as f32 / 10.0,
+      keyframes: h.keyframes as u32
+    };
+    found = true;
+  });
+  found
 }
 
 /// The clock used for every `*_us` timestamp in this API.

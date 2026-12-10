@@ -20,8 +20,8 @@ use continuum_core::fec::{CompleteFrame, Reassembler, ReassemblyEvent};
 use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
-  Codec, Control, CursorShapeChunk, CursorState, DisplayList, Feedback, StreamConfig, TileChunk,
-  frame_flags, kind, tiles
+  Codec, Control, CursorShapeChunk, CursorState, DisplayList, Feedback, HostStats, StreamConfig,
+  TileChunk, frame_flags, kind, tiles
 };
 use continuum_core::{net, now_us};
 
@@ -102,6 +102,8 @@ struct Inner {
   clipboard_serial: AtomicU32,
   /// Host's adaptive-bitrate target (0 until reported).
   target_bps: AtomicU32,
+  /// The host's last report of its side, and when it came (`now_us`).
+  host_stats: Mutex<Option<(HostStats, u64)>>,
   stop: AtomicBool
 }
 
@@ -139,6 +141,7 @@ impl Client {
       clipboard_enabled: AtomicBool::new(true),
       clipboard_serial: AtomicU32::new(0),
       target_bps: AtomicU32::new(0),
+      host_stats: Mutex::new(None),
       stop: AtomicBool::new(false)
     });
     let ctx = Ctx {
@@ -236,6 +239,15 @@ impl Client {
   /// The host's current video bitrate target (bits/s; 0 = not reported).
   pub fn target_bitrate(&self) -> u32 {
     self.inner.target_bps.load(Ordering::Relaxed)
+  }
+
+  /// The host's side of the pipeline as it last reported it (about once a
+  /// second); None from a host that doesn't report, or after 3 s without
+  /// a report.
+  pub fn host_stats(&self) -> Option<HostStats> {
+    let g = self.inner.host_stats.lock().unwrap();
+    let (stats, at) = g.as_ref()?;
+    (now_us().saturating_sub(*at) < 3_000_000).then(|| stats.clone())
   }
 
   pub fn audio_stats(&self) -> Option<AudioStats> {
@@ -512,6 +524,9 @@ impl Ctx {
                 }
                 Some(Incoming::Control(Control::TargetBitrate { bps })) => {
                   self.inner.target_bps.store(bps, Ordering::Relaxed);
+                }
+                Some(Incoming::Control(Control::HostStats(h))) => {
+                  *self.inner.host_stats.lock().unwrap() = Some((h, now));
                 }
                 Some(Incoming::Control(Control::Clipboard(c))) => {
                   if let Some(content) = clip_in.push(c) &&

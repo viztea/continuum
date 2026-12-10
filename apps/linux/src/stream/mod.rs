@@ -593,6 +593,26 @@ impl Stats {
     if let Some(shown) = shown {
       lines.insert(3, shown);
     }
+    // The host's side, from its reports (hosts that send them).
+    if let Some(h) = c.host_stats() {
+      let ms = |us: u32| us as f64 / 1000.0;
+      lines.insert(
+        1,
+        if h.fps_x10 == 0 {
+          format!("host {}   idle", h.encoder)
+        } else {
+          format!(
+            "host {}   {:.0} fps   encode {:.1} ms (max {:.1})   wait {:.1} ms   send {:.1} ms",
+            h.encoder,
+            h.fps_x10 as f64 / 10.0,
+            ms(h.encode_avg_us),
+            ms(h.encode_max_us),
+            ms(h.wait_avg_us),
+            ms(h.send_max_us)
+          )
+        }
+      );
+    }
     if let Some(a) = c.audio_stats() {
       lines.push(format!(
         "audio {:.0} ms (target {:.0})   concealed {}   recovered {}   underruns {}",

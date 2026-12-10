@@ -53,7 +53,10 @@ Targets on a LAN at 60–240 Hz:
 
 Every video packet carries the host's capture time, and the viewer keeps an
 NTP-style clock offset (ping/pong), so the stats show each stage live:
-capture → received, → decoded, → presented, → on screen.
+capture → received, → decoded, → presented, → on screen. The host reports
+its own side about once a second (`HostStats`), so the stats also split
+out what happened before the frame left it: its encoder, how long new
+frames waited to be encoded, encode time and send time.
 
 ## Protocol
 
@@ -87,6 +90,12 @@ A decrypted `Data` payload starts with a message type
 - **Cursor:** `CursorShape` (reliable chunks, on change) and `CursorState`
   (visible, position).
 - **Lossless tiles:** exact pixels for still regions (below).
+- **HostStats:** the host's side over its last second (encoder name,
+  frame rate, encode average and maximum, new-frame wait, send maximum,
+  FEC share, keyframes), unreliable, about once a second, or marked idle
+  while nothing is encoded. Fields are only ever added at the end, and
+  decoders skip what they don't know; viewers that don't know the message
+  drop it.
 - Control: `KeyframeRequest`, `InvalidateFrames`, `RefreshRequest`,
   `Feedback` (loss and delay), `TargetBitrate`, `DisplayTiming`,
   `ResetZoom`, `Ping`/`Pong`, display selection.

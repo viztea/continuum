@@ -760,6 +760,14 @@ impl NvencEncoder {
 }
 
 impl VideoEncoder for NvencEncoder {
+  fn name(&self, codec: Codec) -> String {
+    format!(
+      "NVENC {}{}",
+      codec.label(),
+      if self.yuv444 { " 4:4:4" } else { "" }
+    )
+  }
+
   fn matches(&self, f: &Frame) -> bool {
     f.width == self.width &&
       f.height == self.height &&
