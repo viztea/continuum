@@ -1,8 +1,8 @@
 # Continuum
 
 Continuum is a local-first remote desktop built for very low latency. You
-use the computer next to you, or across the house, from your Mac as if you
-were sitting at it. That computer can be a Linux PC or another Mac.
+use the computer next to you, or across the house, from your Mac or Linux
+PC as if you were sitting at it. That computer can be a Linux PC or a Mac.
 
 There are no accounts, cloud services or relay servers. Hosts announce
 themselves on your network, and viewer and host recognise each other by
@@ -13,8 +13,8 @@ to how the Mac presents frames, and latency is measured, not assumed.
 | | Status |
 |---|---|
 | **Host: Linux (Wayland)** | Working. KDE Plasma and GNOME through the desktop portal; NVIDIA via direct NVENC, AMD/Intel via VAAPI |
-| **Viewer: macOS** | Working. Native AppKit/Metal app, macOS 14+ |
-| **Linux app** | First version: views and hosts. Wayland (KDE Plasma), Vulkan, FFmpeg hardware decode |
+| **Viewer: macOS** | Working. Native AppKit/Metal app that also hosts, macOS 14+ |
+| **Viewer: Linux** | Working. The Linux app views and hosts. Wayland (KDE Plasma), Vulkan, hardware decode that keeps frames on the GPU |
 | **Host: macOS** | Working. Built into the Mac app (Settings → Hosting), or as a command-line host. ScreenCaptureKit, VideoToolbox HEVC, macOS 14+ |
 | Host: Windows | Planned |
 
@@ -48,35 +48,43 @@ to how the Mac presents frames, and latency is measured, not assumed.
     for the network.
   - libei input on Wayland.
   - Multiple displays you can switch between.
-- **One Mac app to view and host.** Turn on hosting and other Macs can
-  stream this one. It runs in the background with a menu bar item, and can
-  start at login.
+- **One app to view and host,** on the Mac and on Linux. Turn on hosting
+  and other computers can stream this one. It runs in the background (a
+  menu bar item on the Mac, a tray item on Linux), and can start at login.
 - **A Mac app that feels native:**
   - A small main window listing hosts on your network and recent ones, in
     Liquid Glass.
   - Each stream in its own window, with edge-to-edge full screen.
   - Searchable settings.
   - Pointer lock, and system shortcuts sent to the host.
+- **A Linux app that feels native on KDE Plasma:**
+  - Your colour scheme, accent colour, font and icon theme, following a
+    theme change without a restart.
+  - Decoded frames stay on the GPU from decode to screen (Vulkan Video,
+    NVDEC or VAAPI), and full screen shows each one as soon as it's
+    decoded: about 2 ms to the display.
+  - A tray item, notifications when someone connects to this PC, and a
+    stream window that reconnects by itself after a network blip.
 
 ## How it works
 
 ```
- HOST (continuum-host, Rust)                         VIEWER (macOS)
+ HOST (continuum-host, Rust)                         VIEWERS (the apps)
  ┌───────────────────────────────┐                   ┌───────────────────────────────┐
- │ Linux (Wayland)               │                   │ Swift app (AppKit, SwiftUI)   │
+ │ Linux (Wayland)               │                   │ macOS: Swift app              │
  │  ├ portal + PipeWire capture  │                   │  ├ VideoToolbox decode        │
- │  ├ DMA-BUF → Vulkan → CUDA    │                   │  ├ Metal presentation         │
- │  ├ NVENC (direct) / VAAPI     │   UDP, Noise XX   │  └ input, cursor, clipboard   │
- │  └ libei input, KWin          │ ─── video+FEC ──▶ │ libcontinuum_viewer (Rust):   │
- │ macOS                         │ ◀── input ─────── │  reassembly, FEC, crypto,     │
- │  ├ ScreenCaptureKit capture   │ ◀── feedback ──── │  audio, clock sync            │
- │  ├ VideoToolbox HEVC          │                   ├───────────────────────────────┤
- │  └ CGEvent input              │                   │ Hosting: runs the bundled     │
- ├───────────────────────────────┤                   │ continuum-host (macOS above)  │
- │ Shared: server loop, pacing,  │                   └───────────────────────────────┘
- │ adaptive bitrate, FEC, audio, │
- │ clipboard, cursor, mDNS       │
- └───────────────────────────────┘
+ │  ├ DMA-BUF → Vulkan → CUDA    │                   │  └ Metal presentation         │
+ │  ├ NVENC (direct) / VAAPI     │   UDP, Noise XX   │ Linux: Rust app (GPUI)        │
+ │  └ libei input, KWin          │ ─── video+FEC ──▶ │  ├ Vulkan Video / NVDEC /     │
+ │ macOS                         │ ◀── input ─────── │  │ VAAPI decode, on the GPU   │
+ │  ├ ScreenCaptureKit capture   │ ◀── feedback ──── │  └ Vulkan presentation        │
+ │  ├ VideoToolbox HEVC          │                   │ libcontinuum_viewer (Rust):   │
+ │  └ CGEvent input              │                   │  reassembly, FEC, crypto,     │
+ ├───────────────────────────────┤                   │  audio, input, clock sync     │
+ │ Shared: server loop, pacing,  │                   ├───────────────────────────────┤
+ │ adaptive bitrate, FEC, audio, │                   │ Hosting: runs continuum-host  │
+ │ clipboard, cursor, mDNS       │                   │ (the host on the left)        │
+ └───────────────────────────────┘                   └───────────────────────────────┘
 ```
 
 The protocol crate is sans-IO and unit-tested. Every video packet carries
@@ -264,9 +272,8 @@ target/release/continuum --install-desktop-file
   window, Ctrl+Q quits.
 - Each stream opens in its own window. Move the pointer to its top edge
   for the controls (display, full screen, stats, pointer lock, mute,
-  clipboard, disconnect; hover one for its name and shortcut). Shortcuts are Ctrl+Alt+Shift + the
-  Mac's keys (F full screen, 1–9 display, S stats overlay, M controls, L pointer
-  lock, A mute, C clipboard sync, 0 reset zoom, D disconnect, Q quit).
+  clipboard, disconnect; hover one for its name and shortcut). The
+  shortcuts are in [Using the viewer](#using-the-viewer).
 - While streaming, the tray item has a Stream menu: the host's displays,
   full screen, stats, pointer lock, mute, clipboard sync, reset zoom and
   disconnect.
@@ -299,42 +306,51 @@ target/release/continuum --install-desktop-file
 
 ## Using the viewer
 
-Shortcuts while streaming (also in the Stream menu):
+Shortcuts while streaming (also in the Stream menu on the Mac, and the tray
+item's Stream menu on Linux). They stay with the viewer and never reach the
+host:
 
-| | |
-|---|---|
-| ⌃⌥⌘F | Full screen |
-| ⌃⌥⌘1–9 | Switch display |
-| ⌃⌥⌘M | Show controls |
-| ⌃⌥⌘S | Stats overlay (latency, bitrate, loss) |
-| ⌃⌥⌘L | Pointer lock (relative mouse, for games) |
-| ⌃⌥⌘A | Mute host audio |
-| ⌃⌥⌘C | Clipboard sync on/off |
-| ⌃⌥⌘0 | Reset the host's desktop zoom |
-| ⌃⌥⌘D | Disconnect |
-| ⌃⌥⌘Q | Quit |
+| Mac | Linux | |
+|---|---|---|
+| ⌃⌥⌘F | Ctrl+Alt+Shift+F | Full screen |
+| ⌃⌥⌘1–9 | Ctrl+Alt+Shift+1–9 | Switch display |
+| ⌃⌥⌘M | Ctrl+Alt+Shift+M | Show controls |
+| ⌃⌥⌘S | Ctrl+Alt+Shift+S | Stats overlay (latency, bitrate, loss) |
+| ⌃⌥⌘L | Ctrl+Alt+Shift+L | Pointer lock (relative mouse, for games) |
+| ⌃⌥⌘A | Ctrl+Alt+Shift+A | Mute host audio |
+| ⌃⌥⌘C | Ctrl+Alt+Shift+C | Clipboard sync on/off |
+| ⌃⌥⌘0 | Ctrl+Alt+Shift+0 | Reset the host's desktop zoom |
+| ⌃⌥⌘D | Ctrl+Alt+Shift+D | Disconnect |
+| ⌃⌥⌘Q | Ctrl+Alt+Shift+Q | Quit |
 
-**Use full screen for the lowest latency.** macOS then shows frames without
-compositing the window: about 8 ms from decode to screen, against 25–68 ms
-in a window. Full screen is edge to edge by default, covering the notch
-strip, with the menu bar and Dock hidden.
+**Use full screen for the lowest latency.** Both apps then show frames
+without the desktop compositing the window:
+- On the Mac: about 8 ms from decode to screen, against 25–68 ms in a
+  window. Full screen is edge to edge by default, covering the notch strip,
+  with the menu bar and Dock hidden.
+- On Linux (KDE Plasma): about 2 ms, against about 14 ms in a window. Each
+  frame is shown as soon as it's decoded, which can tear; Settings →
+  Display → Lowest latency in full screen turns that off.
 
-Settings (⌘,) has six groups: Display, Input, Audio & Clipboard, Network,
-Hosting and Shortcuts. Hosting is covered in [Host on macOS](#host-on-macos);
-the others cover:
+Settings (⌘, on the Mac, Ctrl+, on Linux) has the same groups in both apps:
+Display, Input, Audio & Clipboard, Network, Hosting and Shortcuts (and
+About on Linux). Hosting is covered in [Host on macOS](#host-on-macos) and
+[Linux app](#linux-app); the others cover:
 - smooth presentation in a window (no tearing, more latency);
-- macOS-style full screen in its own Space;
+- on the Mac, macOS-style full screen in its own Space; on Linux, keeping
+  the window at the host display's shape and opening streams in full
+  screen;
 - exact pixels for still regions;
-- sending ⌘Tab and other system shortcuts to the host (needs Accessibility
-  permission);
-- scroll direction, trackpad acceleration and speed;
+- sending system shortcuts to the host (⌘Tab on the Mac, which needs
+  Accessibility permission; Alt+Tab and Meta on Linux);
+- scroll direction and speed (and trackpad acceleration on the Mac);
 - host audio and clipboard sync;
 - preferring the local network over a VPN such as Tailscale.
 
 ## Host options
 
-The Mac app sets these from Settings → Hosting. For a command-line host,
-the defaults suit a fast LAN. The most useful options:
+The apps set these from Settings → Hosting. For a command-line host, the
+defaults suit a fast LAN. The most useful options:
 
 | Option | Default | |
 |---|---|---|
@@ -377,6 +393,17 @@ MacBook viewer with a 60 Hz display, on Wi-Fi.
 On a Mac alone, the loopback test (test pattern host, 1080p60) measures about
 1.5 ms from capture to frame received and about 4 ms to Metal present.
 
+The Linux app on the same PC as the host (RTX 3060, test pattern host over
+loopback, H.264):
+
+| | |
+|---|---|
+| Capture → presented, 1080p144, Vulkan Video | 4.9 ms (p95 5.5) |
+| Decode → on screen, full screen at 1440p 144 Hz | 2.3 ms (p95 2.6) |
+| Capture → on screen, full screen at 1440p 144 Hz | 6.3 ms |
+| Decode → on screen, windowed, 4K 60 Hz | 14.0 ms (KWin compositing) |
+| Click on a host → first picture | 0.2–0.3 s |
+
 A Mac as host (M5 MacBook, built-in display at 2560×1664, HEVC, viewer on
 the same Mac):
 
@@ -403,7 +430,11 @@ the same Mac):
 - **Scrolling too fast or the wrong way:** Settings → Input has scroll
   direction, trackpad acceleration and speed.
 - **Desktop zoomed in by accident:** ⌘ reaches KDE as Meta, and Meta +
-  scroll zooms. Press ⌃⌥⌘0.
+  scroll zooms. Press ⌃⌥⌘0 (Ctrl+Alt+Shift+0 in the Linux app).
+- **A viewer is refused** ("… refused this PC: it isn't paired yet"): the
+  host hasn't paired with it. On the host, turn on **Accept new viewers**
+  (Mac: the menu bar item; Linux app: Settings → Hosting or the tray item;
+  command-line host: run it with `--pair`), then connect again.
 - **Mac host: viewers can watch but not control,** or can't see anything:
   a permission is missing (Accessibility to control, Screen Recording to
   see). Settings → Hosting and the menu bar item show which, with a button
@@ -412,9 +443,12 @@ the same Mac):
 - **"Malware Blocked" when opening the app:** it was signed with a revoked
   certificate. Rebuild it with a valid identity or ad hoc
   (`CONTINUUM_SIGN_IDENTITY=- apps/macos/build.sh`).
-- **Mac host: a viewer is refused:** it isn't paired. Turn on Accept New
-  Viewers in the menu bar item and connect again.
-- **Mac host isn't starting:** open Host Log from the menu bar item.
+- **The host isn't starting:** open Host Log from the menu bar item (Mac)
+  or the tray item (Linux app).
+- **Linux app: no hardware decoding,** or the stats say "+ copy": the
+  stats line names the decoder and whether its pictures stay on the GPU.
+  `CONTINUUM_HWDEC=vulkan|cuda|vaapi` tries one in particular; with a
+  system-wide `LIBVA_DRIVER_NAME`, VAAPI loads that driver on every GPU.
 
 ## Development
 
