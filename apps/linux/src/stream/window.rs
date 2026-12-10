@@ -222,7 +222,7 @@ fn run(
     mods: Modifiers::default(),
     swallowed: Vec::new(),
     buttons_down: Vec::new(),
-    mono: None,
+    stats_drawn: None,
     sans: None,
     hud: Hud::default(),
     over_hud: false,
@@ -355,7 +355,8 @@ struct State {
   buttons_down: Vec<u32>,
   /// Fonts for the overlays: monospace (stats), the UI font (HUD); loaded
   /// on first use, `None` inside if they can't be.
-  mono: Option<Option<overlay::Text>>,
+  /// What the stats panel was last drawn from (see `show_overlay`).
+  stats_drawn: Option<(u64, u64, i32, u64)>,
   sans: Option<Option<overlay::Text>>,
   hud: Hud,
   /// The pointer is over the HUD: input stays local.
@@ -799,6 +800,7 @@ impl State {
 
   fn toggle_stats(&mut self) {
     self.show_stats = !self.show_stats;
+    self.stats_drawn = None;
     if self.show_stats {
       self.show_overlay();
     } else {
@@ -807,27 +809,34 @@ impl State {
     self.report_view();
   }
 
-  /// The stats overlay, at this window's scale.
+  /// The stats panel, at this window's scale: drawn again for a new
+  /// second of stats, a move out from under the HUD, a new scale or look.
   fn show_overlay(&mut self) {
-    let (look, _) = crate::look::current();
-    if !Self::font(&mut self.mono, &look.mono) {
+    let (look, look_generation) = crate::look::current();
+    if !Self::font(&mut self.sans, &look.font) {
       return;
     }
-    let mut text = self.stats.text();
-    if text.is_empty() {
-      text = "Measuring…".into();
-    }
+    let (snap, generation) = self.stats.snapshot();
     let scale = self.scale();
-    let font = self.mono.as_ref().unwrap().as_ref().unwrap();
-    let c = overlay::stats(font, &text, &overlay::Style::new(&look), scale as f32);
     let margin = (12.0 * scale).round();
     // Below the HUD bar when they'd overlap.
     let (hx, hy, hw, hh) = self.hud.rect;
-    let overlaps = hw > 0.0 && hx * scale < margin + c.w as f64;
+    let overlaps = hw > 0.0 && hx * scale < margin + overlay::STATS_WIDTH as f64 * scale;
     let y = if overlaps {
       ((hy + hh) * scale + 8.0 * scale).round()
     } else {
       margin
+    };
+    let key = (generation, look_generation, y as i32, scale.to_bits());
+    if self.stats_drawn == Some(key) {
+      return;
+    }
+    self.stats_drawn = Some(key);
+    let font = self.sans.as_ref().unwrap().as_ref().unwrap();
+    let style = overlay::Style::new(&look);
+    let c = match &snap {
+      Some(snap) => overlay::stats_panel(font, snap, &style, scale as f32),
+      None => overlay::stats(font, "Measuring…", &style, scale as f32)
     };
     let image = LayerImage {
       w: c.w as u32,

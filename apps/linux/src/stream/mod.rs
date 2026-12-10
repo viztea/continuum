@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use continuum_core::audio::AudioStats;
 use continuum_core::now_us;
-use continuum_core::wire::{CursorState, DisplayList, StreamConfig};
+use continuum_core::wire::{CursorState, DisplayList, HostStats, StreamConfig};
 use continuum_viewer::client::{Client, CursorShape, Frame, Handler, State};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
@@ -466,9 +467,175 @@ pub struct Stats {
 #[derive(Default)]
 struct StatsInner {
   decoder: &'static str,
-  text: String,
+  snapshot: Option<Snapshot>,
+  /// Bumped with each new snapshot.
+  generation: u64,
+  /// Latency (ms) a second, oldest first.
+  history: std::collections::VecDeque<f32>,
   last_at: u64,
   last_lost: u32
+}
+
+/// Seconds of latency history the overlay graphs.
+const HISTORY: usize = 60;
+
+/// A second of stats: what the overlay shows, and (as text) what
+/// `CONTINUUM_LOG_STATS` logs.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+  pub fps: f32,
+  pub mbps: f32,
+  /// The host's adaptive bitrate target (Mbps), when it reports one.
+  pub target_mbps: Option<f32>,
+  pub rtt_ms: f32,
+  /// Host capture → frame complete here (average): the host's encode and
+  /// send, and the network.
+  pub received_ms: f32,
+  pub decoder: &'static str,
+  /// The decode call (ms); with Vulkan Video only queueing the work.
+  pub decode_ms: f32,
+  /// Capture → presented: average and p95, when frames were presented.
+  pub presented_ms: Option<(f32, f32)>,
+  /// Capture → on screen (average), from presentation feedback.
+  pub shown_ms: Option<f32>,
+  /// Decoded → on screen: average and p95.
+  pub decoded_shown_ms: Option<(f32, f32)>,
+  pub lost_per_s: f32,
+  pub lost_total: u32,
+  /// Frames the client skipped (total), pictures replaced before they were
+  /// drawn, frames that failed to decode (this second).
+  pub skipped: u32,
+  pub replaced: u32,
+  pub decode_errors: u32,
+  pub host: Option<HostStats>,
+  pub audio: Option<AudioStats>,
+  /// Latency to the screen (or to presenting, without feedback), a value
+  /// a second, oldest first.
+  pub history: Vec<f32>
+}
+
+impl Snapshot {
+  /// The latency the headline and the graph show: to the screen, else to
+  /// presenting.
+  pub fn latency_ms(&self) -> Option<f32> {
+    self.shown_ms.or(self.presented_ms.map(|p| p.0))
+  }
+
+  /// Where the time went, capture to screen: (stage, ms), in order. The
+  /// host's part comes from its reports; without them it's in the network
+  /// stage.
+  pub fn stages(&self) -> Vec<(Stage, f32)> {
+    let mut out = Vec::new();
+    match self.host.as_ref().filter(|h| h.fps_x10 > 0) {
+      Some(h) => {
+        let wait = h.wait_avg_us as f32 / 1000.0;
+        let encode = h.encode_avg_us as f32 / 1000.0;
+        out.push((Stage::HostWait, wait));
+        out.push((Stage::Encode, encode));
+        out.push((Stage::Network, (self.received_ms - wait - encode).max(0.0)));
+      }
+      None => out.push((Stage::HostAndNetwork, self.received_ms))
+    }
+    if let Some((presented, _)) = self.presented_ms {
+      out.push((Stage::DecodeRender, (presented - self.received_ms).max(0.0)));
+      if let Some(shown) = self.shown_ms {
+        out.push((Stage::Display, (shown - presented).max(0.0)));
+      }
+    }
+    out
+  }
+
+  /// The stats as lines of text.
+  pub fn lines(&self) -> Vec<String> {
+    let target = self
+      .target_mbps
+      .map_or(String::new(), |t| format!(" (target {t:.1})"));
+    // Vulkan Video decodes on the GPU after the call returns: its time is
+    // in capture→present, not here.
+    let decode = if self.decoder.starts_with("Vulkan") {
+      format!(
+        "decode queued in {:.1} ms ({})",
+        self.decode_ms, self.decoder
+      )
+    } else {
+      format!("decode {:.1} ms ({})", self.decode_ms, self.decoder)
+    };
+    let present = self.presented_ms.map_or("–".to_string(), |(a, p)| {
+      format!("{a:.1} ms (p95 {p:.1})")
+    });
+    let mut lines = vec![
+      format!(
+        "{:.0} fps   {:.1} Mbps{target}   rtt {:.1} ms",
+        self.fps, self.mbps, self.rtt_ms
+      ),
+      format!("net {:.1} ms   {decode}", self.received_ms),
+      format!("capture→present {present}"),
+    ];
+    if let Some((d, p)) = self.decoded_shown_ms {
+      let capture = self
+        .shown_ms
+        .map_or(String::new(), |c| format!("capture→shown {c:.1} ms   "));
+      lines.push(format!("{capture}decoded→shown {d:.1} ms (p95 {p:.1})"));
+    }
+    lines.push(format!(
+      "lost {:.0}/s   skipped {}   decode errors {}   replaced {}",
+      self.lost_per_s, self.skipped, self.decode_errors, self.replaced
+    ));
+    if let Some(h) = &self.host {
+      let ms = |us: u32| us as f64 / 1000.0;
+      lines.insert(
+        1,
+        if h.fps_x10 == 0 {
+          format!("host {}   idle", h.encoder)
+        } else {
+          format!(
+            "host {}   {:.0} fps   encode {:.1} ms (max {:.1})   wait {:.1} ms   send {:.1} ms",
+            h.encoder,
+            h.fps_x10 as f64 / 10.0,
+            ms(h.encode_avg_us),
+            ms(h.encode_max_us),
+            ms(h.wait_avg_us),
+            ms(h.send_max_us)
+          )
+        }
+      );
+    }
+    if let Some(a) = &self.audio {
+      lines.push(format!(
+        "audio {:.0} ms (target {:.0})   concealed {}   recovered {}   underruns {}",
+        a.buffered_ms, a.target_ms, a.concealed, a.recovered, a.underruns
+      ));
+    }
+    lines
+  }
+}
+
+/// A stage of a frame's way from capture to the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+  /// Captured, waiting for its turn to be encoded.
+  HostWait,
+  Encode,
+  /// Sending and the network (and the host's part, when it doesn't report).
+  Network,
+  HostAndNetwork,
+  /// Decoding, then drawing and presenting.
+  DecodeRender,
+  /// Presented, waiting for the compositor and the display.
+  Display
+}
+
+impl Stage {
+  pub fn label(self) -> &'static str {
+    match self {
+      Stage::HostWait => "Host wait",
+      Stage::Encode => "Encode",
+      Stage::Network => "Network",
+      Stage::HostAndNetwork => "Host and network",
+      Stage::DecodeRender => "Decode and draw",
+      Stage::Display => "Display"
+    }
+  }
 }
 
 impl Stats {
@@ -500,8 +667,10 @@ impl Stats {
   }
 
   /// The overlay's text: a few lines.
-  pub fn text(&self) -> String {
-    self.inner.lock().unwrap().text.clone()
+  /// The latest second's stats, and a number that changes with each.
+  pub fn snapshot(&self) -> (Option<Snapshot>, u64) {
+    let inner = self.inner.lock().unwrap();
+    (inner.snapshot.clone(), inner.generation)
   }
 
   /// Recompute the line once a second.
@@ -522,107 +691,67 @@ impl Stats {
     let frames = self.frames.swap(0, Ordering::Relaxed).max(1);
     let decode_ms = self.decode_sum.swap(0, Ordering::Relaxed) as f64 / frames as f64 / 1000.0;
     let errors = self.decode_errors.swap(0, Ordering::Relaxed);
+    let ms = |us: u64| us as f32 / 1000.0;
     let mut lat = std::mem::take(&mut *shared.latencies.lock().unwrap());
     lat.sort_unstable();
-    let present = if lat.is_empty() {
-      "–".to_string()
-    } else {
-      format!(
-        "{:.1} ms (p95 {:.1})",
-        lat.iter().sum::<u64>() as f64 / lat.len() as f64 / 1000.0,
-        lat[lat.len() * 95 / 100] as f64 / 1000.0
+    let presented_ms = (!lat.is_empty()).then(|| {
+      (
+        ms(lat.iter().sum::<u64>() / lat.len() as u64),
+        ms(lat[lat.len() * 95 / 100])
       )
-    };
-    // On screen, from the compositor's presentation feedback.
-    let shown = {
-      let mut v = std::mem::take(&mut *shared.shown.lock().unwrap());
-      (!v.is_empty()).then(|| {
-        let ms = |us: u64| us as f64 / 1000.0;
-        let capture: Vec<u64> = v.iter().map(|x| x.0).filter(|&c| c > 0).collect();
-        v.sort_unstable_by_key(|x| x.1);
-        let decoded = v.iter().map(|x| x.1).sum::<u64>() / v.len() as u64;
-        let p95 = v[v.len() * 95 / 100].1;
-        let capture = if capture.is_empty() {
-          String::new()
-        } else {
-          format!(
-            "capture→shown {:.1} ms   ",
-            ms(capture.iter().sum::<u64>() / capture.len() as u64)
-          )
-        };
-        format!(
-          "{capture}decoded→shown {:.1} ms (p95 {:.1})",
-          ms(decoded),
-          ms(p95)
-        )
-      })
+    });
+    // On screen, from the compositor's presentation feedback: (capture →
+    // shown, decoded → shown) per frame.
+    let mut v = std::mem::take(&mut *shared.shown.lock().unwrap());
+    let (shown_ms, decoded_shown_ms) = if v.is_empty() {
+      (None, None)
+    } else {
+      let capture: Vec<u64> = v.iter().map(|x| x.0).filter(|&c| c > 0).collect();
+      v.sort_unstable_by_key(|x| x.1);
+      let decoded = v.iter().map(|x| x.1).sum::<u64>() / v.len() as u64;
+      (
+        (!capture.is_empty()).then(|| ms(capture.iter().sum::<u64>() / capture.len() as u64)),
+        Some((ms(decoded), ms(v[v.len() * 95 / 100].1)))
+      )
     };
     let lost = s.frames_lost.wrapping_sub(inner.last_lost) as f64 / secs;
     inner.last_lost = s.frames_lost;
-    let skipped = std::mem::take(&mut shared.pending.lock().unwrap().skipped);
+    let replaced = std::mem::take(&mut shared.pending.lock().unwrap().skipped);
     let target = c.target_bitrate();
-    let target = if target > 0 {
-      format!(" (target {:.1})", target as f64 / 1e6)
-    } else {
-      String::new()
+    let mut snap = Snapshot {
+      fps: s.fps,
+      mbps: s.mbps,
+      target_mbps: (target > 0).then_some(target as f32 / 1e6),
+      rtt_ms: s.rtt_us as f32 / 1000.0,
+      received_ms: s.network_latency_us as f32 / 1000.0,
+      decoder: inner.decoder,
+      decode_ms: decode_ms as f32,
+      presented_ms,
+      shown_ms,
+      decoded_shown_ms,
+      lost_per_s: lost as f32,
+      lost_total: s.frames_lost,
+      skipped: s.frames_skipped,
+      replaced: replaced as u32,
+      decode_errors: errors as u32,
+      host: c.host_stats(),
+      audio: c.audio_stats(),
+      history: Vec::new()
     };
-    // Vulkan Video decodes on the GPU after the call returns: its time is
-    // in capture→present, not here.
-    let decode = if inner.decoder.starts_with("Vulkan") {
-      format!("decode queued in {decode_ms:.1} ms ({})", inner.decoder)
-    } else {
-      format!("decode {decode_ms:.1} ms ({})", inner.decoder)
-    };
-    let mut lines = vec![
-      format!(
-        "{:.0} fps   {:.1} Mbps{target}   rtt {:.1} ms",
-        s.fps,
-        s.mbps,
-        s.rtt_us as f64 / 1000.0
-      ),
-      format!(
-        "net {:.1} ms   {decode}",
-        s.network_latency_us as f64 / 1000.0
-      ),
-      format!("capture→present {present}"),
-      format!(
-        "lost {lost:.0}/s   skipped {}   decode errors {errors}   replaced {skipped}",
-        s.frames_skipped
-      ),
-    ];
-    if let Some(shown) = shown {
-      lines.insert(3, shown);
+    // Not the first two seconds: connecting (the host starting its encoder,
+    // the first keyframe) would dwarf the rest of the graph.
+    if let Some(l) = snap.latency_ms().filter(|_| inner.generation >= 2) {
+      inner.history.push_back(l);
+      while inner.history.len() > HISTORY {
+        inner.history.pop_front();
+      }
     }
-    // The host's side, from its reports (hosts that send them).
-    if let Some(h) = c.host_stats() {
-      let ms = |us: u32| us as f64 / 1000.0;
-      lines.insert(
-        1,
-        if h.fps_x10 == 0 {
-          format!("host {}   idle", h.encoder)
-        } else {
-          format!(
-            "host {}   {:.0} fps   encode {:.1} ms (max {:.1})   wait {:.1} ms   send {:.1} ms",
-            h.encoder,
-            h.fps_x10 as f64 / 10.0,
-            ms(h.encode_avg_us),
-            ms(h.encode_max_us),
-            ms(h.wait_avg_us),
-            ms(h.send_max_us)
-          )
-        }
-      );
-    }
-    if let Some(a) = c.audio_stats() {
-      lines.push(format!(
-        "audio {:.0} ms (target {:.0})   concealed {}   recovered {}   underruns {}",
-        a.buffered_ms, a.target_ms, a.concealed, a.recovered, a.underruns
-      ));
-    }
-    inner.text = lines.join("\n");
+    snap.history = inner.history.iter().copied().collect();
     if self.log {
-      log::info!("stats: {}", lines.join(" | "));
+      log::info!("stats: {}", snap.lines().join(" | "));
     }
+    inner.snapshot = Some(snap);
+    inner.generation += 1;
   }
 }
 
@@ -634,5 +763,32 @@ mod tests {
     assert_eq!(super::port_of("desk-pc"), 9870);
     assert_eq!(super::port_of("[fe80::1]:9871"), 9871);
     assert_eq!(super::port_of("fe80::1"), 9870);
+  }
+
+  #[test]
+  fn stages_add_up_to_the_screen() {
+    use super::{HostStats, Snapshot, Stage};
+    let mut snap = Snapshot {
+      received_ms: 8.0,
+      presented_ms: Some((9.0, 11.0)),
+      shown_ms: Some(20.0),
+      host: Some(HostStats {
+        fps_x10: 600,
+        wait_avg_us: 3_500,
+        encode_avg_us: 3_500,
+        ..HostStats::default()
+      }),
+      ..Snapshot::default()
+    };
+    let stages = snap.stages();
+    let total: f32 = stages.iter().map(|s| s.1).sum();
+    assert!((total - 20.0).abs() < 1e-4);
+    assert_eq!(stages[2], (Stage::Network, 1.0));
+    // Without the host's reports its part is in the network stage.
+    snap.host = None;
+    assert_eq!(snap.stages()[0], (Stage::HostAndNetwork, 8.0));
+    // Averages over different frames can disagree: no negative stages.
+    snap.presented_ms = Some((7.0, 9.0));
+    assert!(snap.stages().iter().all(|s| s.1 >= 0.0));
   }
 }

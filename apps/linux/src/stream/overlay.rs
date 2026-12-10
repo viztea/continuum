@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow};
 use ash::vk;
 
+use super::{Snapshot, Stage};
 use crate::look::{Look, Rgb};
 
 pub struct Text {
@@ -146,7 +147,9 @@ pub struct Style {
   checked_fg: Color,
   danger: Color,
   tip: Color,
-  tip_fg: Color
+  tip_fg: Color,
+  /// Graphs: the link colour, which reads on light and dark backgrounds.
+  accent: Color
 }
 
 impl Style {
@@ -164,7 +167,8 @@ impl Style {
       checked_fg: c(p.selection.fg, 1.0),
       danger: c(w.negative, 1.0),
       tip: c(p.tooltip.bg, 0.97),
-      tip_fg: c(p.tooltip.fg, 1.0)
+      tip_fg: c(p.tooltip.fg, 1.0),
+      accent: c(w.link, 1.0)
     }
   }
 }
@@ -260,6 +264,348 @@ pub fn stats(font: &Text, text: &str, style: &Style, scale: f32) -> Canvas {
     );
   }
   c
+}
+
+/// A stage's colour in the latency bar (Breeze's palette, which reads on
+/// light and dark).
+fn stage_color(stage: Stage) -> Color {
+  let hex = |v: u32| {
+    Color(
+      ((v >> 16) & 0xff) as f32 / 255.0,
+      ((v >> 8) & 0xff) as f32 / 255.0,
+      (v & 0xff) as f32 / 255.0,
+      1.0
+    )
+  };
+  match stage {
+    Stage::HostWait => hex(0x95a5a6),
+    Stage::Encode => hex(0xf67400),
+    Stage::Network | Stage::HostAndNetwork => hex(0x3daee9),
+    Stage::DecodeRender => hex(0x27ae60),
+    Stage::Display => hex(0x9b59b6)
+  }
+}
+
+/// The stats panel's width (logical pixels).
+pub const STATS_WIDTH: f32 = 380.0;
+
+/// The stats panel: the headline figures (frame rate, bitrate, latency),
+/// where the time goes from capture to the screen, a minute of latency,
+/// and the details. In the UI font, at `scale`.
+pub fn stats_panel(font: &Text, snap: &Snapshot, style: &Style, scale: f32) -> Canvas {
+  let s = scale;
+  let width = (STATS_WIDTH * s).round();
+  let pad = (14.0 * s).round();
+  let inner = width - 2.0 * pad;
+  let (big_px, unit_px, small_px, text_px) = (22.0 * s, 12.0 * s, 11.0 * s, 12.0 * s);
+  let (big_a, big_h) = font.line(big_px);
+  let (small_a, small_h) = font.line(small_px);
+  let (text_a, text_h) = font.line(text_px);
+  let row_h = (text_h + 4.0 * s).round();
+  let section_gap = (12.0 * s).round();
+  let fmt_ms = |v: f32| {
+    if v < 10.0 {
+      format!("{v:.1}")
+    } else {
+      format!("{v:.0}")
+    }
+  };
+
+  // The details, (label, value).
+  let mut details: Vec<(&str, String)> = vec![("Round trip", format!("{:.1} ms", snap.rtt_ms))];
+  let mut loss = format!("{:.0}/s · {} in all", snap.lost_per_s, snap.lost_total);
+  if let Some(h) = &snap.host {
+    loss.push_str(&format!(" · FEC {:.0}%", h.fec_permille as f32 / 10.0));
+  }
+  details.push(("Loss", loss));
+  details.push((
+    "Decoder",
+    if snap.decoder.starts_with("Vulkan") {
+      snap.decoder.to_string()
+    } else {
+      format!("{} · {:.1} ms", snap.decoder, snap.decode_ms)
+    }
+  ));
+  if let Some(h) = &snap.host {
+    details.push((
+      "Host encoder",
+      if h.fps_x10 == 0 {
+        format!("{} · idle", h.encoder)
+      } else {
+        format!(
+          "{} · {:.0} fps · max {} ms",
+          h.encoder,
+          h.fps_x10 as f32 / 10.0,
+          fmt_ms(h.encode_max_us as f32 / 1000.0)
+        )
+      }
+    ));
+  }
+  if let Some(a) = &snap.audio {
+    details.push((
+      "Audio buffer",
+      format!(
+        "{:.0} ms (target {:.0}) · {} underruns",
+        a.buffered_ms, a.target_ms, a.underruns
+      )
+    ));
+  }
+  details.push((
+    "Frames",
+    format!(
+      "{} skipped · {} replaced · {} errors",
+      snap.skipped, snap.replaced, snap.decode_errors
+    )
+  ));
+  let details: Vec<(String, String)> = details
+    .into_iter()
+    .map(|(l, v)| (font.ascii_fallbacks(l), font.ascii_fallbacks(&v)))
+    .collect();
+
+  let stages = snap.stages();
+  let total: f32 = stages.iter().map(|s| s.1).sum();
+  let legend_rows = stages.len().div_ceil(2);
+  let chart_h = (40.0 * s).round();
+  let bar_h = (10.0 * s).round();
+
+  // Height: headline, stages (bar and legend), graph, details.
+  let headline_h = big_h + small_h;
+  let stages_h = small_h + 6.0 * s + bar_h + 6.0 * s + legend_rows as f32 * row_h;
+  let graph_h = small_h + 4.0 * s + chart_h;
+  let details_h = details.len() as f32 * row_h;
+  let height = (pad +
+    headline_h +
+    section_gap +
+    stages_h +
+    section_gap +
+    graph_h +
+    section_gap +
+    1.0 +
+    section_gap +
+    details_h +
+    pad -
+    4.0 * s)
+    .ceil();
+  let mut c = Canvas::new(width as usize, height as usize);
+  c.panel((0.0, 0.0, width, height), 8.0 * s, style, s);
+
+  // Headline: three figures, each a big number, its unit and a caption.
+  let latency = snap.latency_ms();
+  let figures = [
+    (
+      format!("{:.0}", snap.fps),
+      "fps",
+      "frames received".to_string()
+    ),
+    (
+      format!("{:.1}", snap.mbps),
+      "Mbps",
+      snap
+        .target_mbps
+        .map_or("bitrate".to_string(), |t| format!("target {t:.0}"))
+    ),
+    (
+      latency.map_or("–".into(), fmt_ms),
+      "ms",
+      if snap.shown_ms.is_some() {
+        "capture to screen".into()
+      } else {
+        "capture to present".into()
+      }
+    )
+  ];
+  let col = inner / 3.0;
+  let mut y = pad;
+  for (i, (value, unit, caption)) in figures.iter().enumerate() {
+    let x = pad + i as f32 * col;
+    let value = font.ascii_fallbacks(value);
+    font.draw(&mut c, x, y + big_a, &value, big_px, style.fg);
+    let vw = font.width(&value, big_px);
+    font.draw(
+      &mut c,
+      x + vw + 4.0 * s,
+      y + big_a,
+      unit,
+      unit_px,
+      style.muted
+    );
+    font.draw(
+      &mut c,
+      x,
+      y + big_h + small_a,
+      &font.ascii_fallbacks(caption),
+      small_px,
+      style.muted
+    );
+  }
+  y += headline_h + section_gap;
+
+  // Where the time goes: a bar of the stages, then their legend.
+  font.draw(
+    &mut c,
+    pad,
+    y + small_a,
+    "Where the time goes",
+    small_px,
+    style.muted
+  );
+  if total > 0.0 {
+    let t = format!("{} ms", fmt_ms(total));
+    font.draw(
+      &mut c,
+      width - pad - font.width(&t, small_px),
+      y + small_a,
+      &t,
+      small_px,
+      style.muted
+    );
+  }
+  y += small_h + 6.0 * s;
+  c.round_rect(pad, y, inner, bar_h, bar_h / 2.0, style.frame);
+  if total > 0.0 {
+    let mut x = pad;
+    for (i, (stage, v)) in stages.iter().enumerate() {
+      let w = if i + 1 == stages.len() {
+        pad + inner - x
+      } else {
+        (v / total * inner).round()
+      };
+      if w >= 1.0 {
+        // Rounded ends only at the bar's ends.
+        let r = if i == 0 || i + 1 == stages.len() {
+          bar_h / 2.0
+        } else {
+          0.0
+        };
+        c.round_rect(x, y, w, bar_h, r.min(w / 2.0), stage_color(*stage));
+        if r > 0.0 && stages.len() > 1 {
+          // Square off the inner side.
+          let (sx, sw) = if i == 0 {
+            (x + w / 2.0, w / 2.0)
+          } else {
+            (x, w / 2.0)
+          };
+          c.round_rect(sx, y, sw, bar_h, 0.0, stage_color(*stage));
+        }
+      }
+      x += w;
+    }
+  }
+  y += bar_h + 6.0 * s;
+  let half = inner / 2.0;
+  for (i, (stage, v)) in stages.iter().enumerate() {
+    let x = pad + (i % 2) as f32 * half;
+    let ry = y + (i / 2) as f32 * row_h;
+    let dot = (8.0 * s).round();
+    c.round_rect(
+      x,
+      ry + (text_h - dot) / 2.0,
+      dot,
+      dot,
+      dot / 2.0,
+      stage_color(*stage)
+    );
+    font.draw(
+      &mut c,
+      x + dot + 6.0 * s,
+      ry + text_a,
+      stage.label(),
+      text_px,
+      style.fg
+    );
+    let value = format!("{} ms", fmt_ms(*v));
+    let right = x + half - if i % 2 == 0 { 12.0 * s } else { 0.0 };
+    font.draw(
+      &mut c,
+      right - font.width(&value, text_px),
+      ry + text_a,
+      &value,
+      text_px,
+      style.muted
+    );
+  }
+  y += legend_rows as f32 * row_h + section_gap - 4.0 * s;
+
+  // A minute of latency.
+  font.draw(
+    &mut c,
+    pad,
+    y + small_a,
+    "Latency, last minute",
+    small_px,
+    style.muted
+  );
+  let max = snap.history.iter().copied().fold(0.0f32, f32::max);
+  if max > 0.0 {
+    let t = format!("peak {} ms", fmt_ms(max));
+    font.draw(
+      &mut c,
+      width - pad - font.width(&t, small_px),
+      y + small_a,
+      &t,
+      small_px,
+      style.muted
+    );
+  }
+  y += small_h + 4.0 * s;
+  // The baseline, then the area under the line and the line itself.
+  c.round_rect(pad, y + chart_h - 1.0, inner, s.max(1.0), 0.0, style.frame);
+  let n = snap.history.len();
+  if n >= 2 && max > 0.0 {
+    // Scaled to the usual values: a rare spike is clipped at the top
+    // rather than flattening the rest (the peak is in the label).
+    let mut sorted = snap.history.clone();
+    sorted.sort_by(f32::total_cmp);
+    let usual = sorted[(n - 1) * 9 / 10];
+    let top = (usual * 1.6).min(max * 1.15).max(1.0);
+    let accent = style.accent;
+    let fill = Color(accent.0, accent.1, accent.2, 0.25);
+    // Right-aligned: the newest second at the right edge, a minute across.
+    let step = inner / (super::HISTORY - 1) as f32;
+    let x0 = pad + inner - (n - 1) as f32 * step;
+    let line = (1.5 * s).max(1.0);
+    for px in x0.floor() as i32..(pad + inner).ceil() as i32 {
+      let f = ((px as f32 + 0.5 - x0) / step).clamp(0.0, (n - 1) as f32);
+      let i = (f.floor() as usize).min(n - 2);
+      let t = f - i as f32;
+      let v = (snap.history[i] * (1.0 - t) + snap.history[i + 1] * t).min(top);
+      let vy = y + chart_h - (v / top * chart_h);
+      c.round_rect(px as f32, vy, 1.0, y + chart_h - vy, 0.0, fill);
+      c.round_rect(px as f32, vy - line / 2.0, 1.0, line, 0.0, accent);
+    }
+  }
+  y += chart_h + section_gap;
+
+  // Details.
+  c.round_rect(pad, y, inner, s.max(1.0), 0.0, style.frame);
+  y += 1.0 + section_gap;
+  for (label, value) in &details {
+    font.draw(&mut c, pad, y + text_a, label, text_px, style.muted);
+    let max_w = inner - font.width(label, text_px) - 12.0 * s;
+    let value = fit(font, value, text_px, max_w);
+    font.draw(
+      &mut c,
+      width - pad - font.width(&value, text_px),
+      y + text_a,
+      &value,
+      text_px,
+      style.fg
+    );
+    y += row_h;
+  }
+  c
+}
+
+/// `text`, shortened with "..." to fit `max` px.
+fn fit(font: &Text, text: &str, px: f32, max: f32) -> String {
+  if font.width(text, px) <= max {
+    return text.to_string();
+  }
+  let mut t: String = text.to_string();
+  while !t.is_empty() && font.width(&format!("{t}..."), px) > max {
+    t.pop();
+  }
+  format!("{t}...")
 }
 
 /// A message panel for the middle of the window ("Connecting to …"): the

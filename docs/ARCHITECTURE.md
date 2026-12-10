@@ -539,6 +539,16 @@ presented).
   blended in the neighbour and drew a dark line along tile edges.
 - **The host's cursor** is our cursor surface (its premultiplied BGRA is
   exactly an shm ARGB8888 buffer), scaled like the video.
+- **The stats panel** (Ctrl+Alt+Shift+S) shows three headline figures
+  (frame rate, bitrate against the target, capture to screen), then where
+  the time goes from capture to screen: host wait and encode from the
+  host's reports, then network, decode and draw, and display, each the
+  difference of the averages around it (so never below zero, and
+  approximate). Then a minute of latency, scaled to the usual values
+  with spikes clipped and the true peak labelled, and leaving out the
+  first two seconds of a connection. Then the details. It's drawn again
+  only for a new second of stats, a move out from under the controls, or
+  a new scale or look.
 - **On-screen time** comes from `wp_presentation` feedback. At 1080p144,
   decoded → shown:
 

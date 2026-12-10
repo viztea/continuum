@@ -33,6 +33,10 @@ About → Add does the same.
 - **Each stream opens in its own window.** Its controls show at the top
   edge; hover one for its name and shortcut. While streaming, the tray
   item has a Stream menu with the same actions.
+- **Stats** (Ctrl+Alt+Shift+S): frame rate, bitrate and latency to the
+  screen; where that time goes, from the host's wait and encode to the
+  display; a minute of latency; and the round trip, loss, decoder and the
+  host's encoder.
 - **Resizing keeps the host display's shape,** so there are no black bars
   (Settings → Display).
 - **Reconnecting:** if the host goes away mid-stream (a restart, a network
