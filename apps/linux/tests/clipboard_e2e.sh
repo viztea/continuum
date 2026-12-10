@@ -11,6 +11,11 @@
 set -eu
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 out=$(mktemp -d)
+# Everything, the nested KWins included (they save their settings, output
+# layout and shortcuts on exit), keeps its files in $out, not in yours.
+export XDG_CONFIG_HOME="$out/home/config" XDG_DATA_HOME="$out/home/data" \
+  XDG_STATE_HOME="$out/home/state" XDG_CACHE_HOME="$out/home/cache"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 export out root
 
 dbus-run-session -- sh -c '

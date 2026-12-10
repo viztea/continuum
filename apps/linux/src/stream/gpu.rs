@@ -23,7 +23,7 @@ use super::render::SurfaceHandles;
 pub static INIT: Mutex<()> = Mutex::new(());
 
 /// Vulkan objects made once per process: libvulkan, FFmpeg's shared device
-/// (unless `CONTINUUM_HWDEC` picks a non-Vulkan decoder) and an instance of
+/// (unless `CONTINUUM_HWDEC` picks software decoding) and an instance of
 /// our own for when it can't be used. Streams only create surfaces and
 /// devices on these, never instances: the loader also crashed creating an
 /// instance on a stream's render thread while GPUI's wgpu created its own
@@ -68,13 +68,15 @@ fn early() -> Result<&'static Early> {
           )
           .map_err(|e| format!("creating the Vulkan instance: {e}"))?
       };
-      let want_shared = matches!(
+      // Every hardware decoder uses it: Vulkan Video decodes on it, NVDEC
+      // and VAAPI pass their pictures to it.
+      let want_shared = !matches!(
         std::env::var("CONTINUUM_HWDEC").as_deref(),
-        Ok("vulkan") | Err(_)
+        Ok("none") | Ok("software")
       );
       let shared = want_shared
         .then(|| {
-          Gpu::create_shared(&instance)
+          Gpu::create_shared(&entry, &instance)
             .map_err(|e| log::info!("not sharing the GPU with the decoder: {e:#}"))
             .ok()
         })
@@ -86,7 +88,13 @@ fn early() -> Result<&'static Early> {
 }
 
 /// A reference to FFmpeg's Vulkan device (`AVHWDeviceContext`).
-pub struct HwDevice(*mut AVBufferRef);
+pub struct HwDevice {
+  buf: *mut AVBufferRef,
+  /// Its GPU's DRM render node, for a VAAPI decoder on the same GPU.
+  render_node: Option<CString>,
+  /// An NVIDIA GPU (NVDEC can decode for it).
+  nvidia: bool
+}
 
 // SAFETY: FFmpeg device contexts are thread-safe to reference; queue access
 // goes through its lock_queue/unlock_queue.
@@ -96,11 +104,24 @@ unsafe impl Sync for HwDevice {}
 impl HwDevice {
   /// A new reference for an `AVCodecContext`.
   pub fn new_ref(&self) -> *mut AVBufferRef {
-    unsafe { av_buffer_ref(self.0) }
+    unsafe { av_buffer_ref(self.buf) }
+  }
+
+  /// The device's buffer, for FFmpeg calls that take their own reference.
+  pub fn as_ptr(&self) -> *mut AVBufferRef {
+    self.buf
+  }
+
+  pub fn render_node(&self) -> Option<&CStr> {
+    self.render_node.as_deref()
+  }
+
+  pub fn nvidia(&self) -> bool {
+    self.nvidia
   }
 
   fn device_ctx(&self) -> *mut AVHWDeviceContext {
-    unsafe { (*self.0).data.cast() }
+    unsafe { (*self.buf).data.cast() }
   }
 
   fn vk(&self) -> &AVVulkanDeviceContext {
@@ -110,7 +131,7 @@ impl HwDevice {
 
 impl Drop for HwDevice {
   fn drop(&mut self) {
-    unsafe { av_buffer_unref(&mut self.0) };
+    unsafe { av_buffer_unref(&mut self.buf) };
   }
 }
 
@@ -190,7 +211,7 @@ impl Gpu {
   }
 
   /// FFmpeg's Vulkan device on the preferred GPU, with the WSI extensions.
-  fn create_shared(instance: &ash::Instance) -> Result<Arc<HwDevice>> {
+  fn create_shared(entry: &ash::Entry, instance: &ash::Instance) -> Result<Arc<HwDevice>> {
     ffmpeg_next::init()?;
     let name = match std::env::var("CONTINUUM_VULKAN_DEVICE") {
       Ok(n) => n,
@@ -226,7 +247,18 @@ impl Gpu {
     if r < 0 {
       bail!("FFmpeg's Vulkan device: {}", ffmpeg_next::Error::from(r));
     }
-    Ok(Arc::new(HwDevice(buf)))
+    let mut hw = HwDevice { buf, render_node: None, nvidia: false };
+    hw.render_node = render_node(entry, hw.vk());
+    hw.nvidia = unsafe {
+      let ctx = hw.vk();
+      let instance =
+        ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(ctx.inst as u64));
+      instance
+        .get_physical_device_properties(vk::PhysicalDevice::from_raw(ctx.phys_dev as u64))
+        .vendor_id ==
+        0x10de
+    };
+    Ok(Arc::new(hw))
   }
 
   fn shared(entry: &ash::Entry, hw: &Arc<HwDevice>, handles: SurfaceHandles) -> Result<Self> {
@@ -376,6 +408,28 @@ impl Gpu {
   }
 }
 
+/// The DRM render node of FFmpeg's GPU (`VK_EXT_physical_device_drm`).
+fn render_node(entry: &ash::Entry, ctx: &AVVulkanDeviceContext) -> Option<CString> {
+  unsafe {
+    let instance = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(ctx.inst as u64));
+    let pdev = vk::PhysicalDevice::from_raw(ctx.phys_dev as u64);
+    let has = instance
+      .enumerate_device_extension_properties(pdev)
+      .unwrap_or_default()
+      .iter()
+      .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::physical_device_drm::NAME));
+    if !has {
+      return None;
+    }
+    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+    instance.get_physical_device_properties2(pdev, &mut props);
+    (drm.has_render == vk::TRUE)
+      .then(|| CString::new(format!("/dev/dri/renderD{}", drm.render_minor)).ok())
+      .flatten()
+  }
+}
+
 /// `VkPhysicalDeviceVulkan12Features::timelineSemaphore` in FFmpeg's
 /// enabled-features chain.
 fn features_include_timeline(f: &VkPhysicalDeviceFeatures2) -> bool {
@@ -398,7 +452,9 @@ fn features_include_timeline(f: &VkPhysicalDeviceFeatures2) -> bool {
 /// A decoded frame in FFmpeg's Vulkan images.
 pub struct VkFrameRef {
   pub frame: *mut AVVkFrame,
-  pub frames: *mut AVHWFramesContext
+  pub frames: *mut AVHWFramesContext,
+  /// Mapped into images of its own (VAAPI), rather than one of a pool's.
+  pub per_frame: bool
 }
 
 impl VkFrameRef {
@@ -438,7 +494,19 @@ impl VkFrameRef {
     self.frames_ctx().img_flags & vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw() != 0
   }
 
+  /// The pool's image size (the picture can be smaller). Mapped frames'
+  /// images are the picture's size.
+  pub fn size(&self) -> (u32, u32) {
+    unsafe { ((*self.frames).width as u32, (*self.frames).height as u32) }
+  }
+
+  /// What views of the images can be cached by: the pool, or the frame
+  /// itself when it has images of its own.
   pub fn key(&self) -> usize {
-    self.frames as usize
+    if self.per_frame {
+      self.frame as usize
+    } else {
+      self.frames as usize
+    }
   }
 }

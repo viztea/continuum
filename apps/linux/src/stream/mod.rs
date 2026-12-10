@@ -351,7 +351,7 @@ impl Handler for Net {
       let device = self.shared.device(std::time::Duration::from_millis(1500));
       match Decoder::new(f.codec, device) {
         Ok(d) => {
-          self.stats.set_decoder(d.hw().name());
+          self.stats.set_decoder(d.label());
           self.decoder = Some(d);
         }
         Err(e) => {
@@ -363,7 +363,12 @@ impl Handler for Net {
     }
     let dec = self.decoder.as_mut().unwrap();
     let start = now_us();
-    match dec.decode(&f.au.to_annexb(), f.keyframe) {
+    let result = dec.decode(&f.au.to_annexb(), f.keyframe);
+    // Another decoder took over, or pictures stopped staying on the GPU.
+    if dec.label() != self.stats.decoder() {
+      self.stats.set_decoder(dec.label());
+    }
+    match result {
       Ok(Some(picture)) => {
         self.failing_since = 0;
         let now = now_us();
@@ -442,7 +447,7 @@ pub struct Stats {
 
 #[derive(Default)]
 struct StatsInner {
-  decoder: String,
+  decoder: &'static str,
   text: String,
   last_at: u64,
   last_lost: u32
@@ -459,8 +464,12 @@ impl Stats {
     }
   }
 
-  fn set_decoder(&self, name: &str) {
-    self.inner.lock().unwrap().decoder = name.to_string();
+  fn set_decoder(&self, name: &'static str) {
+    self.inner.lock().unwrap().decoder = name;
+  }
+
+  fn decoder(&self) -> &'static str {
+    self.inner.lock().unwrap().decoder
   }
 
   fn decoded(&self, us: u64) {
@@ -541,8 +550,8 @@ impl Stats {
     };
     // Vulkan Video decodes on the GPU after the call returns: its time is
     // in capture→present, not here.
-    let decode = if inner.decoder == "Vulkan" {
-      format!("decode queued in {decode_ms:.1} ms (Vulkan, zero-copy)")
+    let decode = if inner.decoder.starts_with("Vulkan") {
+      format!("decode queued in {decode_ms:.1} ms ({})", inner.decoder)
     } else {
       format!("decode {decode_ms:.1} ms ({})", inner.decoder)
     };
