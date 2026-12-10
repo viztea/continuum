@@ -35,7 +35,18 @@ dbus-run-session -- sh -c '
   "$root/target/debug/examples/eis_inject" 640 400 > "$out/inject.log" 2>&1 || true
   sleep 1
   kill $app; sleep 1; kill $host $kwin 2>/dev/null || true
+  wait
 ' > "$out/session.log" 2>&1
+
+# Services the test's session buses started (xdg-desktop-portal, ksecretd)
+# outlive them: end whatever still runs with this test's settings.
+for p in $(pgrep -u "$(id -u)" .); do
+  if [ "$p" != "$$" ] &&
+    tr '\0' '\n' 2>/dev/null < /proc/"$p"/environ | grep -q "^XDG_CONFIG_HOME=$out/"; then
+    kill "$p" 2>/dev/null || true
+  fi
+done
+sleep 1
 
 # The wire events, in order, without timestamps or pointer positions.
 grep -o "input .*" "$out/host.log" | sed -E "s/MoveAbs \{.*\}/MoveAbs/; s/MoveRel \{.*\}/MoveRel/" \

@@ -71,7 +71,18 @@ dbus-run-session -- sh -c '
     --method com.canonical.dbusmenu.GetLayout -- 0 -1 "@as []" > "$out/menu.txt" 2>&1 || true
   kill $app; sleep 3
   kill $kwin $notifyd $watcher 2>/dev/null || true
+  wait
 ' > "$out/session.log" 2>&1
+
+# Services the test's session buses started (xdg-desktop-portal, ksecretd)
+# outlive them: end whatever still runs with this test's settings.
+for p in $(pgrep -u "$(id -u)" .); do
+  if [ "$p" != "$$" ] &&
+    tr '\0' '\n' 2>/dev/null < /proc/"$p"/environ | grep -q "^XDG_CONFIG_HOME=$out/"; then
+    kill "$p" 2>/dev/null || true
+  fi
+done
+sleep 1
 
 fail=0
 check() {

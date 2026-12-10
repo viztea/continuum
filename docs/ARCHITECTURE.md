@@ -1155,7 +1155,10 @@ desktop you're using. Every test also points `XDG_CONFIG_HOME`,
 directory: a nested KWin saves its output layout, `kwinrc` and shortcuts
 when it exits, and before that the tests' KWins wrote them into the
 user's own `~/.config` (and read its saved layout: the nested output came
-up at 2248×1266, not the size asked for). The app runs full screen in it, streaming a
+up at 2248×1266, not the size asked for). The services a test's session
+bus starts (xdg-desktop-portal, ksecretd) outlive the bus, so each test
+ends every process still running with its settings before it finishes;
+364 of them had piled up from earlier runs. The app runs full screen in it, streaming a
 test-pattern host whose input sink logs every event. `eis_inject` (a
 `continuum-host` example) connects to that KWin's EIS interface
 (`org.kde.KWin.EIS.RemoteDesktop.connectToEIS`, as krdp does) and moves,

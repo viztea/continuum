@@ -54,6 +54,16 @@ dbus-run-session -- sh -c '
   wait
 ' > "$out/session.log" 2>&1
 
+# Services the test's session buses started (xdg-desktop-portal, ksecretd)
+# outlive them: end whatever still runs with this test's settings.
+for p in $(pgrep -u "$(id -u)" .); do
+  if [ "$p" != "$$" ] &&
+    tr '\0' '\n' 2>/dev/null < /proc/"$p"/environ | grep -q "^XDG_CONFIG_HOME=$out/"; then
+    kill "$p" 2>/dev/null || true
+  fi
+done
+sleep 1
+
 fail=0
 check() {
   if [ "$(cat "$out/$2")" = "$3" ]; then echo "ok:   $1"; else echo "FAIL: $1 (got \"$(cat "$out/$2")\")"; fail=1; fi
