@@ -832,7 +832,7 @@ and hosts this PC, like the Mac app. Target desktop: KDE Plasma on Wayland.
 | Discovery | `mdns-sd` | The host's own responder; `_continuum._udp` with the `fp` TXT key |
 | Audio | `cpal` (ALSA, so PipeWire's ALSA plugin on Plasma) | The output callback pulls from the core's jitter buffer, 240 frames (5 ms) at a time |
 | Clipboard | `arboard` with `wayland-data-control` | Works without focus; polled, fingerprints stop echoes |
-| Decode | FFmpeg: Vulkan Video on the presenting device (zero-copy), then NVDEC (CUDA) or VAAPI with a copy, software last | `CONTINUUM_HWDEC=cuda\|vaapi\|vulkan\|none` overrides |
+| Decode | FFmpeg: Vulkan Video on the presenting device (zero-copy), then NVDEC (copied into Vulkan images on the GPU) or VAAPI (DMA-BUFs mapped into Vulkan), software last; one that can't decode the stream hands it on | `CONTINUUM_HWDEC=cuda\|vaapi\|vulkan\|none` overrides |
 | Presentation | Vulkan (`ash`) on the window's `wl_surface`, MAILBOX, else IMMEDIATE, else FIFO, on a device shared with FFmpeg | FIFO when Smooth presentation is on |
 | Stream window | `smithay-client-toolkit` on its own Wayland connection and thread | relative-pointer, pointer-constraints, keyboard-shortcuts-inhibit, cursor-shape, fractional-scale + viewporter |
 | Home, Settings, log | GPUI (Zed's UI framework) with gpui-kit's components | See below |
@@ -895,12 +895,49 @@ Other threads post messages (`ui::post`) to a foreground task.
     queue instead.
   - The decoder waits up to 1.5 s for the renderer to say whether it shares
     a device; the renderer starts with the window, before the first frame.
-- Otherwise (`CONTINUUM_HWDEC=cuda|vaapi|none`, or the device can't be
-  shared or can't decode the codec) the picture is copied to system memory
-  (`av_hwframe_transfer_data`) and uploaded through a staging buffer, with
-  `bufferRowLength` taken from FFmpeg's line size, so there's no repacking.
-  NV12, I420 and I444 (HEVC 4:4:4) are drawn; the matrix (BT.709/601) and
-  range come from the frame.
+- **NVDEC and VAAPI keep their pictures on the GPU** too, when they run on
+  the renderer's (`decode::Interop`). NVDEC's CUDA device is derived from
+  FFmpeg's Vulkan device, and CUDA copies each picture into a pool of
+  Vulkan images, one per plane (`av_hwframe_transfer_data` from CUDA to
+  Vulkan, synchronised through the images' exported timeline semaphores).
+  Only from an NVIDIA device: deriving from any other, FFmpeg 9 reports
+  success when no CUDA device matches, and the context is unusable
+  (`cuCtxPushCurrent`: invalid argument). VAAPI opens on the render node of
+  FFmpeg's GPU (`VK_EXT_physical_device_drm`), and each surface is mapped
+  through frames derived from VAAPI's (`av_hwframe_map`: its DMA-BUFs
+  imported as images of their own, its implicit fence as a semaphore), so
+  views of those are cached per frame, not per pool. Not on NVIDIA, where
+  VAAPI is nvidia-vaapi-driver: its surfaces took longer to map than to
+  copy (measured below). If handing a picture over fails, that decoder
+  copies from then on.
+- Otherwise (`CONTINUUM_HWDEC=none`, a decoder on another GPU than the
+  renderer, or `CONTINUUM_DEBUG_DOWNLOAD=1`) the picture is copied to
+  system memory (`av_hwframe_transfer_data`) and uploaded through a staging
+  buffer, with `bufferRowLength` taken from FFmpeg's line size, so there's
+  no repacking. NV12, I420 and I444 (HEVC 4:4:4) are drawn; the matrix
+  (BT.709/601) and range come from the frame.
+- **A decoder that can't decode the stream hands it on** to the next
+  candidate, with the same packet (the keyframe that starts the stream).
+  FFmpeg offers a hardware format and takes it back when setting it up
+  fails; `get_format` then returns none rather than decoding in software.
+  Before, a Vulkan device without video decode, or without the codec,
+  meant software decoding, and for AV1 no pictures at all: FFmpeg's own
+  AV1 decoder (the one that can use hardware) has no software path.
+  Verified with `RADV_DEBUG=novideo` on the 610M: H.264 and AV1 went
+  Vulkan → NVDEC → VAAPI, with no decode errors and exact pictures.
+- **Only the picture's part of FFmpeg's images is drawn.** A pool's images
+  have the coded size (H.264 at 1080p: 1920×1088, Vulkan Video and NVDEC
+  alike). Sampling all of it squeezed the picture by 8 rows, showed the
+  padding along the bottom, and put the lossless tiles (drawn at the
+  stream's size) out of line with the video. The shader scales its
+  coordinates to the picture (`crop`, from the pool's size; mapped VAAPI
+  images are the picture's size) and keeps each plane's within its last
+  real texel, so the linear filter doesn't blend in the padding (the
+  half-height chroma reached it first: the bottom row was off by 49
+  levels). Checked with the test pattern: its frame counter gives the
+  frame number, so the bouncing block's rows are known; on every decoder
+  the block is where it should be to the row, and the bars' colours are
+  within 1–2 levels.
 - **The process's Vulkan objects are made once, at startup** (`gpu::init_early`,
   before GPUI starts): FFmpeg's shared device and an instance for the
   fallback path. Streams then create only surfaces, swapchains and (on the
@@ -1030,7 +1067,12 @@ ends.
 
 `apps/linux/tests/input_e2e.sh` runs a nested, virtual KWin
 (`kwin_wayland --virtual`) on its own session bus, so nothing reaches the
-desktop you're using. The app runs full screen in it, streaming a
+desktop you're using. Every test also points `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` into its scratch
+directory: a nested KWin saves its output layout, `kwinrc` and shortcuts
+when it exits, and before that the tests' KWins wrote them into the
+user's own `~/.config` (and read its saved layout: the nested output came
+up at 2248×1266, not the size asked for). The app runs full screen in it, streaming a
 test-pattern host whose input sink logs every event. `eis_inject` (a
 `continuum-host` example) connects to that KWin's EIS interface
 (`org.kde.KWin.EIS.RemoteDesktop.connectToEIS`, as krdp does) and moves,
@@ -1193,7 +1235,38 @@ complete here, mostly the host's encode.
 
 Zero-copy presents 0.3–0.5 ms after the frame is complete, decode
 included. The copy paths' numbers varied between runs (NVDEC H.264 was
-5.9 ms in an earlier run), the zero-copy ones much less.
+5.9 ms in an earlier run), the zero-copy ones much less. The VAAPI rows
+most likely ran nvidia-vaapi-driver, not the 610M: this PC sets
+`LIBVA_DRIVER_NAME=nvidia`, which libva applies to any device.
+
+NVDEC and VAAPI pictures handed to the renderer's GPU, against copying
+them through memory (`CONTINUUM_DEBUG_DOWNLOAD=1`), full screen in the
+nested KWin (1920×1080 at 60 Hz, so the host encodes about 67 fps), test
+pattern at 1080p, 9 one-second stats each. "Decode" is the decode call,
+handing over included; for the 610M rows it renders too
+(`CONTINUUM_VULKAN_DEVICE`, `LIBVA_DRIVER_NAME=radeonsi`):
+
+| Decoder | Codec | Decode | Capture→present (p95) |
+|---|---|---|---|
+| Vulkan, zero-copy | H.264 | 0.10 ms (queued) | 8.2 ms (11.5) |
+| NVDEC, copied on the GPU | H.264 | 1.40 ms | 9.3 ms (12.6) |
+| NVDEC + copy | H.264 | 1.89 ms | 10.2 ms (13.4) |
+| VAAPI (610M), mapped | H.264 | 2.04 ms | 10.1 ms (13.4) |
+| VAAPI (610M) + copy | H.264 | 3.41 ms | 11.7 ms (14.8) |
+| VAAPI (nvidia-vaapi-driver), mapped | H.264 | 3.47 ms | 11.5 ms (14.7) |
+| VAAPI (nvidia-vaapi-driver) + copy | H.264 | 2.18 ms | 10.3 ms (13.5) |
+| Vulkan, zero-copy | HEVC | 0.10 ms (queued) | 10.5 ms (13.8) |
+| NVDEC, copied on the GPU | HEVC | 1.30 ms | 10.9 ms (14.3) |
+| NVDEC + copy | HEVC | 2.09 ms | 11.3 ms (14.5) |
+| VAAPI (610M), mapped | HEVC | 2.63 ms | 13.6 ms (17.5) |
+| VAAPI (610M) + copy | HEVC | 4.04 ms | 15.0 ms (19.0) |
+| VAAPI (nvidia-vaapi-driver), mapped | HEVC | 4.47 ms | 13.5 ms (16.6) |
+| VAAPI (nvidia-vaapi-driver) + copy | HEVC | 2.44 ms | 11.6 ms (14.8) |
+
+Handing over saves 0.5–0.8 ms of NVDEC's decode call and 1.4 ms of the
+610M's. nvidia-vaapi-driver's surfaces cost 1.3–2 ms more to map than to
+copy, so VAAPI on an NVIDIA renderer copies (NVDEC comes first there
+anyway).
 
 ### AV1
 
@@ -1214,10 +1287,11 @@ encode.
 
 ### Next
 
-- Zero-copy for the other decoders: VAAPI surfaces imported as DMA-BUFs,
-  for GPUs whose Vulkan driver has no video decode.
-- **Direct scanout:** in full screen, put the decoded frame on a
-  `linux-dmabuf` subsurface so KWin can scan it out without compositing.
+- **Direct scanout of decoded frames:** full screen already skips KWin's
+  compositing (KWin only flips with tearing when it scans our buffer out
+  directly: 2.3 ms decoded → shown above). Putting the decoded frame
+  itself on a plane (a `linux-dmabuf` subsurface) would also skip our
+  render pass, about 0.3 ms.
 
 ## Trust model
 

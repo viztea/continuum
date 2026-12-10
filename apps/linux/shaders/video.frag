@@ -16,14 +16,20 @@ layout(push_constant) uniform Params {
   vec4 b;
   int interleaved;
   int use_tiles;
+  vec2 crop;  // the part of the planes the picture covers
 } p;
 
 // continuum_core::wire::tiles::SIZE
 const int TILE = 64;
 
 void main() {
-  float y = texture(luma, uv).r;
-  vec2 c = p.interleaved != 0 ? texture(cb, uv).rg : vec2(texture(cb, uv).r, texture(cr, uv).r);
+  // Within the picture: the linear filter would blend in the padding
+  // below it (and the chroma's half-size rows reach it first).
+  vec2 v = uv * p.crop;
+  vec2 vy = min(v, p.crop - 0.5 / vec2(textureSize(luma, 0)));
+  vec2 vc = min(v, p.crop - 0.5 / vec2(textureSize(cb, 0)));
+  float y = texture(luma, vy).r;
+  vec2 c = p.interleaved != 0 ? texture(cb, vc).rg : vec2(texture(cb, vc).r, texture(cr, vc).r);
   vec4 ycc = vec4(y, c, 1.0);
   vec3 rgb = clamp(vec3(dot(p.r, ycc), dot(p.g, ycc), dot(p.b, ycc)), 0.0, 1.0);
   if (p.use_tiles != 0) {

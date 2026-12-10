@@ -284,13 +284,15 @@ target/release/continuum --install-desktop-file
   allowed): about 2 ms from decode to the display on the development PC,
   6 ms from capture on the host. Settings → Display → Lowest latency in
   full screen turns it off.
-- Decoding is zero-copy where the GPU's Vulkan driver decodes video
-  (NVIDIA, and AMD/Intel with Mesa): frames stay on the GPU from decode to
-  screen. Otherwise NVDEC or VAAPI with a copy, or software.
+- Decoded pictures stay on the GPU from decode to screen. Vulkan Video
+  decodes into images the renderer draws from (NVIDIA, and AMD/Intel with
+  Mesa); without it, NVDEC's pictures are copied into Vulkan images on the
+  GPU, and VAAPI's are shared with Vulkan as DMA-BUFs (AMD/Intel). A
+  decoder that can't handle the stream (an older driver without AV1, say)
+  hands it to the next one; software is the last resort.
   `CONTINUUM_HWDEC=cuda|vaapi|vulkan|none` picks the decoder;
-  `CONTINUUM_LOG_STATS=1` logs stats every second.
-
-Not yet: AV1.
+  `CONTINUUM_LOG_STATS=1` logs stats every second, including the decoder
+  and whether its pictures stay on the GPU.
 
 ## Using the viewer
 
@@ -471,7 +473,7 @@ Environment variables for testing:
 | `CONTINUUM_DEBUG_CAPTURE=<file.ppm>` | Linux app: save the stream window's presented image after 240 pictures (`CONTINUUM_DEBUG_CAPTURE_AFTER=N` changes the count) |
 | `CONTINUUM_DEBUG_HUD=1` | Linux app: stats overlay on from the start |
 | `CONTINUUM_DEBUG_DUMP=<file>` | Linux app: append every access unit fed to the decoder (Annex-B) |
-| `CONTINUUM_DEBUG_DOWNLOAD=1` | Linux app: copy Vulkan-decoded frames instead of sampling them |
+| `CONTINUUM_DEBUG_DOWNLOAD=1` | Linux app: copy decoded pictures through system memory instead of keeping them on the GPU |
 | `CONTINUUM_VULKAN_DEVICE=<name>` | Linux app: the GPU to decode and present with |
 | `CONTINUUM_AUDIO_FRAMES=<n>` | Linux app: audio output frames per callback (default 240; 0 = the device's default) |
 | `CONTINUUM_TESTPATTERN_FPS=<n>` | Host test pattern: draw at this rate |

@@ -275,6 +275,9 @@ struct Renderer {
   views_key: usize,
   /// What's on screen: layout and size.
   shown: Option<(Layout, u32, u32)>,
+  /// The part of the planes' images the picture covers (FFmpeg's images
+  /// can be larger: H.264 1080p decodes into 1088 rows).
+  crop: [f32; 2],
   /// Lossless tiles (BGRA, alpha 1 where set) at the stream's size.
   tiles: Option<Image>,
   tiles_used: bool,
@@ -383,7 +386,7 @@ impl Renderer {
       let push = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
-        .size(56)];
+        .size(64)];
       let set_layouts = [set_layout];
       let layout = device.create_pipeline_layout(
         &vk::PipelineLayoutCreateInfo::default()
@@ -510,6 +513,7 @@ impl Renderer {
         views: HashMap::new(),
         views_key: 0,
         shown: None,
+        crop: [1.0, 1.0],
         tiles: None,
         tiles_used: false,
         blank: Image {
@@ -1056,8 +1060,9 @@ impl Renderer {
     if let Some(pic) = &picture {
       match pic.layout() {
         Some(layout) => {
-          if self.gpu_frame.take().is_some() {
+          if self.gpu_frame.is_some() {
             // Back from sampling FFmpeg's images.
+            self.replace_gpu_frame(None);
             self.write_descriptors();
           }
           self.ensure_planes(layout, pic.width(), pic.height())?;
@@ -1091,6 +1096,7 @@ impl Renderer {
             offset = (offset + bytes.len()).next_multiple_of(256);
           }
           self.shown = Some((layout, pic.width(), pic.height()));
+          self.crop = [1.0, 1.0];
         }
         None => log::warn!("can't show {} pictures", pic.format_name())
       }
@@ -1099,8 +1105,19 @@ impl Renderer {
     if let Some(pic) = gpu_picture {
       self.params = color_params(pic.full_range(), pic.bt601());
       self.shown = pic.layout().map(|l| (l, pic.width(), pic.height()));
+      // A pool's images have its (coded) size; mapped ones the picture's.
+      self.crop = match pic.vulkan() {
+        Some(f) if !f.per_frame => {
+          let (w, h) = f.size();
+          [
+            pic.width() as f32 / w.max(1) as f32,
+            pic.height() as f32 / h.max(1) as f32
+          ]
+        }
+        _ => [1.0, 1.0]
+      };
       // The one shown before is done with (the fence was waited for).
-      self.gpu_frame = Some(pic);
+      self.replace_gpu_frame(Some(pic));
     }
     self.stage_tiles(tiles, offset, &mut tile_clears, &mut clear_all_tiles)?;
 
@@ -1109,7 +1126,8 @@ impl Renderer {
     // their timeline semaphores.
     let frame = self.gpu_frame.as_ref().and_then(|p| p.vulkan());
     if let Some(f) = &frame {
-      let views = self.frame_views(f)?;
+      let layout = self.shown.map_or(Layout::Nv12, |s| s.0);
+      let views = self.frame_views(f, layout)?;
       self.write_views(&views);
     }
 
@@ -1285,7 +1303,7 @@ impl Renderer {
           &[self.set],
           &[]
         );
-        let mut push = [0u8; 56];
+        let mut push = [0u8; 64];
         for (i, v) in self.params.iter().enumerate() {
           push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
         }
@@ -1293,6 +1311,8 @@ impl Renderer {
         let use_tiles = (self.tiles_used && self.tiles.is_some()) as i32;
         push[48..52].copy_from_slice(&interleaved.to_ne_bytes());
         push[52..56].copy_from_slice(&use_tiles.to_ne_bytes());
+        push[56..60].copy_from_slice(&self.crop[0].to_ne_bytes());
+        push[60..64].copy_from_slice(&self.crop[1].to_ne_bytes());
         self
           .device
           .cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
@@ -1609,22 +1629,52 @@ impl Renderer {
     ok
   }
 
-  /// Views of a frame's planes, cached per image.
-  fn frame_views(&mut self, f: &VkFrameRef) -> Result<Vec<vk::ImageView>> {
+  /// Replace the frame being sampled. Views of images that go with the old
+  /// frame (another pool, or a frame mapped into images of its own) are
+  /// destroyed before it's released.
+  fn replace_gpu_frame(&mut self, pic: Option<Picture>) {
+    let key = pic.as_ref().and_then(|p| p.vulkan()).map(|f| f.key());
+    if key != Some(self.views_key) {
+      self.drop_views();
+    }
+    self.gpu_frame = pic;
+  }
+
+  fn drop_views(&mut self) {
+    for (_, v) in self.views.drain() {
+      unsafe { self.device.destroy_image_view(v, None) };
+    }
+    self.views_key = 0;
+  }
+
+  /// Views of a frame's planes, cached per image while its pool lasts.
+  fn frame_views(&mut self, f: &VkFrameRef, layout: Layout) -> Result<Vec<vk::ImageView>> {
     if f.key() != self.views_key {
-      // A new frame pool: the old one's images are gone.
-      log::debug!("frame pool changed; dropping {} view(s)", self.views.len());
-      for (_, v) in self.views.drain() {
-        unsafe { self.device.destroy_image_view(v, None) };
-      }
+      self.drop_views();
       self.views_key = f.key();
+      if !f.per_frame {
+        let (w, h) = f.size();
+        log::info!(
+          "sampling decoded frames in place ({} image(s), {w}×{h})",
+          f.images().len()
+        );
+      }
     }
     let images = f.images();
     let planes: Vec<(vk::Image, vk::ImageAspectFlags, vk::Format)> = if images.len() > 1 {
+      // One image per plane, in the plane's own format.
+      let chroma = if layout == Layout::Nv12 {
+        vk::Format::R8G8_UNORM
+      } else {
+        vk::Format::R8_UNORM
+      };
       images
         .iter()
         .enumerate()
-        .map(|(i, &img)| (img, vk::ImageAspectFlags::COLOR, f.format(i)))
+        .map(|(i, &img)| {
+          let format = if i == 0 { vk::Format::R8_UNORM } else { chroma };
+          (img, vk::ImageAspectFlags::COLOR, format)
+        })
         .collect()
     } else {
       // One multi-planar image: NV12 (2 planes) or three planes.
@@ -1753,10 +1803,7 @@ impl Renderer {
   fn destroy(mut self) {
     unsafe {
       let _ = self.idle();
-      self.gpu_frame = None;
-      for (_, v) in self.views.drain() {
-        self.device.destroy_image_view(v, None);
-      }
+      self.replace_gpu_frame(None);
       if let Some(s) = self.swapchain.take() {
         self.destroy_swapchain(s);
       }
