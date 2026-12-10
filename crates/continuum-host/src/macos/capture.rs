@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
 use continuum_core::now_us;
 use continuum_core::wire::DisplayInfo;
-use dispatch2::{DispatchQueue, DispatchRetained};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -509,7 +509,12 @@ pub fn start(slot: &FrameSlot, fps: u32, yuv: bool, audio: Option<AudioSink>) ->
         Some(delegate)
       )
     };
-    let queue = DispatchQueue::new(&format!("continuum.capture.{i}"), None);
+    // Frames arrive at the priority the threads they go on to run at
+    // (`continuum_core::sched`).
+    let attr = continuum_core::sched::enabled().then(|| {
+      DispatchQueueAttr::with_qos_class(DispatchQueueAttr::SERIAL, DispatchQoS::UserInteractive, 0)
+    });
+    let queue = DispatchQueue::new(&format!("continuum.capture.{i}"), attr.as_deref());
     let out = ProtocolObject::from_ref(&*output);
     unsafe {
       stream.addStreamOutput_type_sampleHandlerQueue_error(

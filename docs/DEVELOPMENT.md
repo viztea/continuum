@@ -56,7 +56,7 @@ The probe also drives the host for input and clipboard tests
 
 | Variable | Effect |
 |---|---|
-| `CONTINUUM_REALTIME=0\|nice` | Host and Linux app: leave the threads frames pass through at normal priority, or give them nice −10 instead of real-time scheduling |
+| `CONTINUUM_REALTIME=0\|nice` | Host and viewers: leave the threads frames pass through at normal priority; on Linux, `nice` gives them nice −10 instead of real-time scheduling |
 | `CONTINUUM_TEST_DROP=every_ms:for_ms` | Viewer: drop all video for `for_ms` once per `every_ms` |
 | `CONTINUUM_TRACE_PRESENT=1` | Viewer: log the present timeline every 30th frame |
 | `CONTINUUM_FULLSCREEN=1` | Viewer: start in full screen |

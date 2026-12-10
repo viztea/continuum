@@ -58,12 +58,12 @@ its own side about once a second (`HostStats`), so the stats also split
 out what happened before the frame left it: its encoder, how long new
 frames waited to be encoded, encode time and send time.
 
-### Thread priority (Linux)
+### Thread priority
 
-The threads a frame or an input event passes through run at real-time
+The threads a frame or an input event passes through run at raised
 priority (`continuum-core/src/sched.rs`): capture, encode, send, network
 and input on the host; network (with decode), render and the stream
-window in the Linux app. They get SCHED_FIFO 1: above every normal thread,
+window in the Linux app. On Linux they get SCHED_FIFO 1: above every normal thread,
 below PipeWire's audio threads, level with KWin's compositor (SCHED_RR 1).
 A normal thread waits its turn on a busy CPU (a build, a game). Host and
 app on one 12-thread CPU in a nested KWin, with 24 busy processes, capture
@@ -87,7 +87,14 @@ the nested display's timing drifts.)
   demotes a real-time thread that keeps over 90% of a CPU busy for a
   second.
 - Threads and programs started from these start normal
-  (SCHED_RESET_ON_FORK). `CONTINUUM_REALTIME=0` turns it all off.
+  (SCHED_RESET_ON_FORK).
+
+On macOS the same threads and the Mac host's capture queues get the
+user-interactive QoS class instead, as the Mac app's render thread already
+did: ahead of default work, and preferring Apple silicon's performance
+cores, where default work can be moved to the efficiency cores under load.
+Not measured yet. On both, `CONTINUUM_REALTIME=0` leaves them at their
+default (the Mac app's render thread keeps its QoS).
 
 ## Protocol
 
@@ -501,7 +508,7 @@ at KDE Plasma.
   messages to it.
 - **Network** (the core's): reassembly and decode; the picture goes to the
   render thread's latest-wins slot. It, the render and the window thread
-  run at [real-time priority](#thread-priority-linux).
+  run at [real-time priority](#thread-priority).
 - **Render:** owns all Vulkan state; uploads or samples the picture, draws,
   presents, one frame in flight.
 - **Window:** its own Wayland connection; input goes straight to the

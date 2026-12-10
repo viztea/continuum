@@ -7,25 +7,73 @@
 //!
 //! On Linux: SCHED_FIFO at the lowest real-time priority, directly where
 //! RLIMIT_RTPRIO allows, else SCHED_RR through rtkit; else nice −10,
-//! directly or through rtkit. Elsewhere nothing. `CONTINUUM_REALTIME=0`
-//! leaves threads alone; `=nice` stops at the nice level.
+//! directly or through rtkit. `CONTINUUM_REALTIME=nice` stops at the nice
+//! level. A real-time thread that keeps a CPU busy (a stuck loop) would
+//! starve normal threads there, so a watchdog demotes one that used over
+//! 90% of a CPU in a second.
 //!
-//! A real-time thread that keeps a CPU busy (a stuck loop) would starve
-//! normal threads there, so a watchdog demotes one that used over 90% of a
-//! CPU in a second.
+//! On macOS: the user-interactive QoS class, which runs ahead of default
+//! work and prefers Apple silicon's performance cores. (Not measured yet.)
+//!
+//! `CONTINUUM_REALTIME=0` leaves threads alone.
 
-/// Raise the calling thread's scheduling priority. The watchdog watches it
-/// while the returned guard lives: keep it for the thread's lifetime.
-/// `what` names the thread in the log.
+/// Raise the calling thread's scheduling priority. On Linux a watchdog
+/// watches it while the returned guard lives: keep it for the thread's
+/// lifetime. `what` names the thread in the log.
 #[must_use]
 pub fn promote(what: &'static str) -> Promotion {
   imp::promote(what)
 }
 
+/// Whether threads are promoted at all (`CONTINUUM_REALTIME` isn't `0`).
+pub fn enabled() -> bool {
+  std::env::var("CONTINUUM_REALTIME").map_or(true, |v| v != "0")
+}
+
+/// Log what a thread got: the first in the process at info, the rest at
+/// debug.
+fn report(what: &str, how: Result<&str, String>) {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  static LOGGED: AtomicBool = AtomicBool::new(false);
+  let line = match how {
+    Ok(how) => format!("{what} thread: {how}"),
+    Err(why) => format!("{what} thread: normal priority ({why})")
+  };
+  if LOGGED.swap(true, Ordering::Relaxed) {
+    log::debug!("{line}");
+  } else {
+    log::info!("{line}");
+  }
+}
+
 #[cfg(target_os = "linux")]
 use linux as imp;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod imp {
+  /// QOS_CLASS_USER_INTERACTIVE (pthread/qos.h).
+  const USER_INTERACTIVE: u32 = 0x21;
+
+  unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+  }
+
+  pub fn promote(what: &'static str) -> super::Promotion {
+    if super::enabled() {
+      let r = unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+      super::report(
+        what,
+        match r {
+          0 => Ok("user-interactive QoS"),
+          e => Err(std::io::Error::from_raw_os_error(e).to_string())
+        }
+      );
+    }
+    super::Promotion {}
+  }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
   pub fn promote(_: &'static str) -> super::Promotion {
     super::Promotion {}
@@ -49,7 +97,7 @@ impl Drop for Promotion {
 #[cfg(target_os = "linux")]
 mod linux {
   use std::process::{Command, Stdio};
-  use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+  use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Mutex, Once, OnceLock};
   use std::time::{Duration, Instant};
 
@@ -65,8 +113,6 @@ mod linux {
   /// this since its last look.
   const BUSY: f64 = 0.9;
 
-  static LOGGED: AtomicBool = AtomicBool::new(false);
-
   const RTKIT: [&str; 3] = [
     "org.freedesktop.RealtimeKit1",
     "/org/freedesktop/RealtimeKit1",
@@ -74,23 +120,18 @@ mod linux {
   ];
 
   pub fn promote(what: &'static str) -> Promotion {
-    let mode = std::env::var("CONTINUUM_REALTIME").unwrap_or_default();
-    if mode == "0" {
+    if !super::enabled() {
       return Promotion { tid: None };
     }
     let tid = unsafe { libc::gettid() };
-    let realtime = (mode != "nice").then(|| realtime(tid)).flatten();
-    let how = realtime.or_else(|| nice(tid));
-    let first = !LOGGED.swap(true, Ordering::Relaxed);
-    match how {
-      Some(how) if first => log::info!("{what} thread: {how}"),
-      Some(how) => log::debug!("{what} thread: {how}"),
-      None if first => log::info!(
-        "{what} thread: normal priority (real-time and negative nice levels aren't allowed, and \
-         rtkit didn't help)"
-      ),
-      None => log::debug!("{what} thread: normal priority")
-    }
+    let nice_only = std::env::var("CONTINUUM_REALTIME").is_ok_and(|v| v == "nice");
+    let realtime = (!nice_only).then(|| realtime(tid)).flatten();
+    super::report(
+      what,
+      realtime.or_else(|| nice(tid)).ok_or_else(|| {
+        "real-time and negative nice levels aren't allowed, and rtkit didn't help".into()
+      })
+    );
     Promotion { tid: realtime.and_then(|_| watch(tid, what)) }
   }
 
