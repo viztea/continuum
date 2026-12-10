@@ -23,7 +23,7 @@ pub fn picture(names: &[&str], size: f32, tint: Hsla, fallback: &str) -> AnyElem
   let path = look::first_icon(names, size as u32, false);
   let bytes = path.as_deref().and_then(look::icon_bytes);
   match (path, bytes) {
-    (Some(path), Some(bytes)) if !one_colour(&bytes) => {
+    (Some(path), Some(bytes)) if !look::one_colour(&bytes) => {
       img(path).size(px(size)).flex_none().into_any_element()
     }
     (Some(_), Some(bytes)) => Icon::default()
@@ -37,13 +37,6 @@ pub fn picture(names: &[&str], size: f32, tint: Hsla, fallback: &str) -> AnyElem
       .text_color(tint)
       .into_any_element()
   }
-}
-
-/// An SVG drawn in the text colour (KDE's stylesheet class or CSS's
-/// `currentColor`).
-fn one_colour(svg: &[u8]) -> bool {
-  let has = |needle: &[u8]| svg.windows(needle.len()).any(|w| w == needle);
-  svg.starts_with(b"<") && (has(b"ColorScheme-Text") || has(b"currentColor"))
 }
 
 pub fn connect() -> Icon {

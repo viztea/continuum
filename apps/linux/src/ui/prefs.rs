@@ -12,7 +12,7 @@ use gpui_kit::component::setting::{
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::{Core, core};
+use super::{Core, core, icons};
 use crate::desktop;
 use crate::host_service::{HostService, State};
 use crate::settings::{self, Settings as Values};
@@ -139,116 +139,136 @@ fn note(text: &str) -> SettingItem {
 }
 
 fn display_page() -> SettingPage {
-  SettingPage::new("Display").group(SettingGroup::new().items([
-    toggle(
-      "Smooth presentation",
-      "Present frames in step with the display's refresh: no tearing, but up to a frame more \
-       latency. Off: each frame is shown as soon as it's decoded.",
-      |s| s.smooth_present,
-      |s, v| s.smooth_present = v,
-      &["tearing", "vsync", "fifo", "mailbox", "latency"]
-    ),
-    toggle(
-      "Lowest latency in full screen",
-      "In full screen, frames are shown the moment they're decoded, without waiting for the \
-       display's refresh. Motion can tear. Off: full screen waits for the refresh like a window.",
-      |s| s.fullscreen_tearing,
-      |s, v| s.fullscreen_tearing = v,
-      &["tearing", "latency", "immediate", "vsync", "fullscreen"]
-    ),
-    toggle(
-      "Keep the window's shape",
-      "Resizing a stream window keeps the host display's shape, so there are no black bars. A \
-       virtual display follows the window instead.",
-      |s| s.keep_aspect,
-      |s, v| s.keep_aspect = v,
-      &["aspect", "ratio", "resize", "window", "black bars"]
-    ),
-    toggle(
-      "Open streams in full screen",
-      "Ctrl+Alt+Shift+F switches either way while streaming.",
-      |s| s.start_fullscreen,
-      |s, v| s.start_fullscreen = v,
-      &["fullscreen", "window"]
-    ),
-    toggle(
-      "Exact pixels when the screen is still",
-      "Once a region stops changing, the host sends its exact pixels, drawn over the video until \
-       it changes again. Applies from the next connection.",
-      |s| s.lossless_tiles,
-      |s, v| s.lossless_tiles = v,
-      &["lossless", "quality", "text", "sharp"]
-    ),
-    toggle(
-      "Align frames to this display",
-      "Experimental. The host runs at twice this display's refresh and sends each refresh the \
-       newest frame that still makes it. Uses more GPU on the host.",
-      |s| s.frame_timing,
-      |s, v| s.frame_timing = v,
-      &["latency", "timing", "vsync", "experimental"]
-    )
-  ]))
+  SettingPage::new("Display")
+    .icon(icons::icon(
+      &["video-display", "preferences-desktop-display"],
+      "monitor"
+    ))
+    .group(SettingGroup::new().items([
+      toggle(
+        "Smooth presentation",
+        "Present frames in step with the display's refresh: no tearing, but up to a frame more \
+         latency. Off: each frame is shown as soon as it's decoded.",
+        |s| s.smooth_present,
+        |s, v| s.smooth_present = v,
+        &["tearing", "vsync", "fifo", "mailbox", "latency"]
+      ),
+      toggle(
+        "Lowest latency in full screen",
+        "In full screen, frames are shown the moment they're decoded, without waiting for the \
+         display's refresh. Motion can tear. Off: full screen waits for the refresh like a window.",
+        |s| s.fullscreen_tearing,
+        |s, v| s.fullscreen_tearing = v,
+        &["tearing", "latency", "immediate", "vsync", "fullscreen"]
+      ),
+      toggle(
+        "Keep the window's shape",
+        "Resizing a stream window keeps the host display's shape, so there are no black bars. A \
+         virtual display follows the window instead.",
+        |s| s.keep_aspect,
+        |s, v| s.keep_aspect = v,
+        &["aspect", "ratio", "resize", "window", "black bars"]
+      ),
+      toggle(
+        "Open streams in full screen",
+        "Ctrl+Alt+Shift+F switches either way while streaming.",
+        |s| s.start_fullscreen,
+        |s, v| s.start_fullscreen = v,
+        &["fullscreen", "window"]
+      ),
+      toggle(
+        "Exact pixels when the screen is still",
+        "Once a region stops changing, the host sends its exact pixels, drawn over the video \
+         until it changes again. Applies from the next connection.",
+        |s| s.lossless_tiles,
+        |s, v| s.lossless_tiles = v,
+        &["lossless", "quality", "text", "sharp"]
+      ),
+      toggle(
+        "Align frames to this display",
+        "Experimental. The host runs at twice this display's refresh and sends each refresh the \
+         newest frame that still makes it. Uses more GPU on the host.",
+        |s| s.frame_timing,
+        |s, v| s.frame_timing = v,
+        &["latency", "timing", "vsync", "experimental"]
+      )
+    ]))
 }
 
 fn input_page() -> SettingPage {
-  SettingPage::new("Input").group(
-    SettingGroup::new().items([
-      toggle(
-        "Send system shortcuts to the host",
-        "Alt+Tab, Meta and other desktop shortcuts go to the host while the stream window is \
-         focused.",
-        |s| s.capture_system_shortcuts,
-        |s, v| s.capture_system_shortcuts = v,
-        &["keyboard", "meta", "super", "alt", "tab", "inhibit"]
-      ),
-      toggle(
-        "Reverse scroll direction",
-        "Scroll the host the opposite way to this PC.",
-        |s| s.reverse_scroll,
-        |s, v| s.reverse_scroll = v,
-        &["natural", "wheel", "touchpad"]
-      ),
-      SettingItem::new(
-        "Touchpad scroll speed",
-        SettingField::number_input(
-          NumberFieldOptions { min: 0.25, max: 3.0, step: 0.05 },
-          |_| settings::get().scroll_speed as f64,
-          |v, _| settings::update(|s| s.scroll_speed = ((v * 20.0).round() / 20.0) as f32)
+  SettingPage::new("Input")
+    .icon(icons::icon(
+      &["input-keyboard", "preferences-desktop-keyboard"],
+      "keyboard"
+    ))
+    .group(
+      SettingGroup::new().items([
+        toggle(
+          "Send system shortcuts to the host",
+          "Alt+Tab, Meta and other desktop shortcuts go to the host while the stream window is \
+           focused.",
+          |s| s.capture_system_shortcuts,
+          |s, v| s.capture_system_shortcuts = v,
+          &["keyboard", "meta", "super", "alt", "tab", "inhibit"]
+        ),
+        toggle(
+          "Reverse scroll direction",
+          "Scroll the host the opposite way to this PC.",
+          |s| s.reverse_scroll,
+          |s, v| s.reverse_scroll = v,
+          &["natural", "wheel", "touchpad"]
+        ),
+        SettingItem::new(
+          "Touchpad scroll speed",
+          SettingField::number_input(
+            NumberFieldOptions { min: 0.25, max: 3.0, step: 0.05 },
+            |_| settings::get().scroll_speed as f64,
+            |v, _| settings::update(|s| s.scroll_speed = ((v * 20.0).round() / 20.0) as f32)
+          )
         )
-      )
-      .description("How far the host scrolls for a touchpad swipe.")
-      .keywords(["scroll", "trackpad", "touchpad", "speed"].map(SharedString::from))
-    ])
-  )
+        .description("How far the host scrolls for a touchpad swipe.")
+        .keywords(["scroll", "trackpad", "touchpad", "speed"].map(SharedString::from))
+      ])
+    )
 }
 
 fn audio_page() -> SettingPage {
-  SettingPage::new("Audio & Clipboard").group(SettingGroup::new().items([
-    toggle(
-      "Mute host audio",
-      "The host stops capturing audio while muted.",
-      |s| s.audio_muted,
-      |s, v| s.audio_muted = v,
-      &["sound", "volume"]
-    ),
-    toggle(
-      "Sync clipboard",
-      "Text and images copied on either side can be pasted on the other.",
-      |s| s.clipboard_sync,
-      |s, v| s.clipboard_sync = v,
-      &["copy", "paste", "images"]
-    )
-  ]))
+  SettingPage::new("Audio & Clipboard")
+    .icon(icons::icon(
+      &["audio-volume-high", "audio-speakers"],
+      "volume-2"
+    ))
+    .group(SettingGroup::new().items([
+      toggle(
+        "Mute host audio",
+        "The host stops capturing audio while muted.",
+        |s| s.audio_muted,
+        |s, v| s.audio_muted = v,
+        &["sound", "volume"]
+      ),
+      toggle(
+        "Sync clipboard",
+        "Text and images copied on either side can be pasted on the other.",
+        |s| s.clipboard_sync,
+        |s, v| s.clipboard_sync = v,
+        &["copy", "paste", "images"]
+      )
+    ]))
 }
 
 fn network_page() -> SettingPage {
-  SettingPage::new("Network").group(SettingGroup::new().item(toggle(
-    "Prefer the local network",
-    "When a host is reachable both directly and over a VPN such as Tailscale, connect directly.",
-    |s| s.prefer_lan,
-    |s, v| s.prefer_lan = v,
-    &["lan", "vpn", "tailscale"]
-  )))
+  SettingPage::new("Network")
+    .icon(icons::icon(
+      &["network-wired", "network-workgroup"],
+      "network"
+    ))
+    .group(SettingGroup::new().item(toggle(
+      "Prefer the local network",
+      "When a host is reachable both directly and over a VPN such as Tailscale, connect directly.",
+      |s| s.prefer_lan,
+      |s, v| s.prefer_lan = v,
+      &["lan", "vpn", "tailscale"]
+    )))
 }
 
 fn copy_action(key: &str, _cx: &mut App) {
@@ -527,23 +547,32 @@ fn hosting_page(cx: &App) -> SettingPage {
     ));
   }
 
-  SettingPage::new("Hosting").groups([
-    SettingGroup::new().title("This PC").items(this_pc),
-    SettingGroup::new().title("Screen and Input").items(screen),
-    SettingGroup::new()
-      .title("Quality")
-      .description("Changes apply when no viewer is connected.")
-      .items(quality),
-    SettingGroup::new().title("Paired Viewers").items(viewers),
-    SettingGroup::new().title("Troubleshooting").item(value_row(
-      "log",
-      "Host log",
-      String::new(),
-      false,
-      Some(("Show", |_, cx| super::open_log(cx))),
-      &["log", "debug", "errors"]
+  SettingPage::new("Hosting")
+    .icon(icons::icon(
+      &[
+        "network-server",
+        "krfb",
+        "preferences-desktop-remote-desktop"
+      ],
+      "cast"
     ))
-  ])
+    .groups([
+      SettingGroup::new().title("This PC").items(this_pc),
+      SettingGroup::new().title("Screen and Input").items(screen),
+      SettingGroup::new()
+        .title("Quality")
+        .description("Changes apply when no viewer is connected.")
+        .items(quality),
+      SettingGroup::new().title("Paired Viewers").items(viewers),
+      SettingGroup::new().title("Troubleshooting").item(value_row(
+        "log",
+        "Host log",
+        String::new(),
+        false,
+        Some(("Show", |_, cx| super::open_log(cx))),
+        &["log", "debug", "errors"]
+      ))
+    ])
 }
 
 /// KWin's permission for virtual outputs (`continuum-host
@@ -562,6 +591,13 @@ fn allow_virtual_display(_: &str, cx: &mut App) {
 
 fn shortcuts_page() -> SettingPage {
   SettingPage::new("Shortcuts")
+    .icon(icons::icon(
+      &[
+        "configure-shortcuts",
+        "preferences-desktop-keyboard-shortcuts"
+      ],
+      "command"
+    ))
     .group(
       SettingGroup::new()
         .title("While streaming")
@@ -616,18 +652,20 @@ fn about_page() -> SettingPage {
       &["desktop", "launcher", "menu", "icon"]
     )
   };
-  SettingPage::new("About").group(SettingGroup::new().items([
-    value_row(
-      "version",
-      "Continuum",
-      concat!("version ", env!("CARGO_PKG_VERSION")).into(),
-      false,
-      None,
-      &["version", "about"]
-    ),
-    note("A local-first, low-latency remote desktop. Licensed under the MPL 2.0."),
-    launcher
-  ]))
+  SettingPage::new("About")
+    .icon(icons::icon(&["help-about", "documentinfo"], "info"))
+    .group(SettingGroup::new().items([
+      value_row(
+        "version",
+        "Continuum",
+        concat!("version ", env!("CARGO_PKG_VERSION")).into(),
+        false,
+        None,
+        &["version", "about"]
+      ),
+      note("A local-first, low-latency remote desktop. Licensed under the MPL 2.0."),
+      launcher
+    ]))
 }
 
 impl Render for SettingsView {
@@ -636,7 +674,7 @@ impl Render for SettingsView {
       Settings::new("settings")
         .state(&self.state)
         .with_group_variant(GroupBoxVariant::Fill)
-        .sidebar_width(px(200.))
+        .sidebar_width(px(220.))
         .pages([
           display_page(),
           input_page(),

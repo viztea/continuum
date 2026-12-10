@@ -238,9 +238,9 @@ fn breeze(dark: bool) -> Palette {
     } else {
       c(41, 128, 185)
     },
-    negative: if dark { c(218, 68, 83) } else { c(218, 68, 83) },
-    neutral: if dark { c(246, 116, 0) } else { c(246, 116, 0) },
-    positive: if dark { c(39, 174, 96) } else { c(39, 174, 96) },
+    negative: c(218, 68, 83),
+    neutral: c(246, 116, 0),
+    positive: c(39, 174, 96),
     focus: c(61, 174, 233),
     hover: c(61, 174, 233)
   };
@@ -566,6 +566,15 @@ fn chain(look: &Look) -> Vec<Arc<Theme>> {
   names.iter().filter_map(|n| theme(n)).collect()
 }
 
+/// An SVG drawn in the text colour (KDE's stylesheet class or CSS's
+/// `currentColor`), so it can be tinted like text.
+pub fn one_colour(svg: &[u8]) -> bool {
+  let has = |needle: &[u8]| svg.windows(needle.len()).any(|w| w == needle);
+  svg.starts_with(b"<") && (has(b"ColorScheme-Text") || has(b"currentColor"))
+}
+
+/// `svg_only`: a one-colour SVG, to tint (themes like kora draw some
+/// action icons in colour; those are passed over for the next theme's).
 fn find_in(theme: &Theme, name: &str, size: u32, svg_only: bool) -> Option<PathBuf> {
   let exts: &[&str] = if svg_only { &["svg"] } else { &["svg", "png"] };
   // Closest size first (in colour, the closest at or above it: themes
@@ -577,7 +586,7 @@ fn find_in(theme: &Theme, name: &str, size: u32, svg_only: bool) -> Option<PathB
     for root in &theme.roots {
       for ext in exts {
         let p = root.join(dir).join(format!("{name}.{ext}"));
-        if p.exists() {
+        if p.exists() && (!svg_only || icon_bytes(&p).is_some_and(|b| one_colour(&b))) {
           return Some(p);
         }
       }

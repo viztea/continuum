@@ -254,6 +254,9 @@ location, or use Settings → About → Add:
 target/release/continuum --install-desktop-file
 ```
 
+- It looks like a KDE application: your Plasma colour scheme (and accent
+  colour), font and icon theme, Breeze where Plasma has none, and it
+  follows a theme change without a restart.
 - The main window lists hosts on your network and recent ones; click one to
   connect (or choose with ↑ ↓ and press Enter), or use **Connect…**
   (Ctrl+L) for a name or address. `continuum 192.168.1.20:9870` connects
@@ -261,7 +264,7 @@ target/release/continuum --install-desktop-file
   window, Ctrl+Q quits.
 - Each stream opens in its own window. Move the pointer to its top edge
   for the controls (display, full screen, stats, pointer lock, mute,
-  clipboard, disconnect). Shortcuts are Ctrl+Alt+Shift + the
+  clipboard, disconnect; hover one for its name and shortcut). Shortcuts are Ctrl+Alt+Shift + the
   Mac's keys (F full screen, 1–9 display, S stats overlay, M controls, L pointer
   lock, A mute, C clipboard sync, 0 reset zoom, D disconnect, Q quit).
 - While streaming, the tray item has a Stream menu: the host's displays,

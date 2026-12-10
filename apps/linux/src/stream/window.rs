@@ -809,7 +809,8 @@ impl State {
 
   /// The stats overlay, at this window's scale.
   fn show_overlay(&mut self) {
-    if !Self::font(&mut self.mono, "monospace") {
+    let (look, _) = crate::look::current();
+    if !Self::font(&mut self.mono, &look.mono) {
       return;
     }
     let mut text = self.stats.text();
@@ -818,14 +819,22 @@ impl State {
     }
     let scale = self.scale();
     let font = self.mono.as_ref().unwrap().as_ref().unwrap();
-    let c = overlay::stats(font, &text, scale as f32);
-    let margin = (12.0 * scale).round() as i32;
+    let c = overlay::stats(font, &text, &overlay::Style::new(&look), scale as f32);
+    let margin = (12.0 * scale).round();
+    // Below the HUD bar when they'd overlap.
+    let (hx, hy, hw, hh) = self.hud.rect;
+    let overlaps = hw > 0.0 && hx * scale < margin + c.w as f64;
+    let y = if overlaps {
+      ((hy + hh) * scale + 8.0 * scale).round()
+    } else {
+      margin
+    };
     let image = LayerImage {
       w: c.w as u32,
       h: c.h as u32,
       rgba: c.rgba,
-      x: margin,
-      y: margin
+      x: margin as i32,
+      y: y as i32
     };
     self
       .shared
@@ -933,7 +942,14 @@ impl State {
 }
 
 /// Buttons, hovered one, title, size: the HUD as last drawn.
-type HudDrawn = (Vec<HudButton>, Option<usize>, String, (u32, u32));
+type HudDrawn = (
+  Vec<HudButton>,
+  Option<usize>,
+  String,
+  String,
+  (u32, u32),
+  u64
+);
 
 /// The HUD bar at the top of the stream window (the Mac app's controls):
 /// shown when the pointer touches the top edge or with Ctrl+Alt+Shift+M.
@@ -984,6 +1000,8 @@ fn contains(r: (f64, f64, f64, f64), p: (f64, f64)) -> bool {
 }
 
 impl State {
+  /// Load the font fontconfig names for `pattern` (a family, or
+  /// "sans-serif"/"monospace") into `slot`, once.
   fn font(slot: &mut Option<Option<overlay::Text>>, pattern: &str) -> bool {
     if slot.is_none() {
       *slot = Some(
@@ -998,7 +1016,13 @@ impl State {
   /// The HUD's buttons for the current state.
   fn hud_items(&self) -> Vec<(HudButton, HudAction)> {
     let s = settings::get();
-    let b = |label: &str, on: bool| HudButton { label: label.into(), on, danger: false };
+    let b = |icon: &[&'static str], tooltip: &str, on: bool| HudButton {
+      icon: icon.to_vec(),
+      text: None,
+      tooltip: tooltip.into(),
+      on,
+      danger: false
+    };
     let mut items = Vec::new();
     if self.displays.len() > 1 {
       let name = self
@@ -1006,35 +1030,109 @@ impl State {
         .iter()
         .find(|d| d.id == self.active_display)
         .map_or("Display", |d| d.name.as_str());
-      items.push((b(&format!("{name} ▸"), false), HudAction::NextDisplay));
+      items.push((
+        HudButton {
+          text: Some(name.to_string()),
+          ..b(
+            &["video-display", "monitor"],
+            "Next display (Ctrl+Alt+Shift+1–9 picks one)",
+            false
+          )
+        },
+        HudAction::NextDisplay
+      ));
     }
     items.push((
-      b(
-        if self.fullscreen {
-          "Exit Full Screen"
-        } else {
-          "Full Screen"
-        },
-        false
-      ),
+      if self.fullscreen {
+        b(
+          &["view-restore", "view-fullscreen"],
+          "Exit full screen (Ctrl+Alt+Shift+F)",
+          false
+        )
+      } else {
+        b(
+          &["view-fullscreen"],
+          "Full screen (Ctrl+Alt+Shift+F)",
+          false
+        )
+      },
       HudAction::Fullscreen
     ));
-    items.push((b("Stats", self.show_stats), HudAction::Stats));
-    items.push((b("Lock Pointer", false), HudAction::PointerLock));
     items.push((
-      b(if s.audio_muted { "Unmute" } else { "Mute" }, s.audio_muted),
+      b(
+        &[
+          "view-statistics",
+          "office-chart-line",
+          "utilities-system-monitor"
+        ],
+        "Stats (Ctrl+Alt+Shift+S)",
+        self.show_stats
+      ),
+      HudAction::Stats
+    ));
+    items.push((
+      b(
+        &["input-mouse", "object-locked"],
+        "Lock the pointer, for games (Ctrl+Alt+Shift+L)",
+        false
+      ),
+      HudAction::PointerLock
+    ));
+    items.push((
+      if s.audio_muted {
+        b(
+          &["audio-volume-muted", "player-volume-muted"],
+          "Unmute the host (Ctrl+Alt+Shift+A)",
+          true
+        )
+      } else {
+        b(
+          &["audio-volume-high", "player-volume"],
+          "Mute the host (Ctrl+Alt+Shift+A)",
+          false
+        )
+      },
       HudAction::Mute
     ));
-    items.push((b("Clipboard", s.clipboard_sync), HudAction::Clipboard));
+    items.push((
+      b(
+        &["edit-paste", "klipper", "edit-copy"],
+        if s.clipboard_sync {
+          "Clipboard sync is on (Ctrl+Alt+Shift+C)"
+        } else {
+          "Clipboard sync is off (Ctrl+Alt+Shift+C)"
+        },
+        s.clipboard_sync
+      ),
+      HudAction::Clipboard
+    ));
     items.push((
       HudButton {
-        label: "Disconnect".into(),
-        on: false,
-        danger: true
+        danger: true,
+        ..b(
+          &["window-close", "dialog-close", "network-disconnect"],
+          "Disconnect (Ctrl+Alt+Shift+D)",
+          false
+        )
       },
       HudAction::Disconnect
     ));
     items
+  }
+
+  /// The line under the host's name: the display and the stream's size.
+  fn hud_subtitle(&self) -> String {
+    let display = self
+      .displays
+      .iter()
+      .find(|d| d.id == self.active_display)
+      .map(|d| d.name.clone());
+    let size = (self.video.0 > 0).then(|| format!("{}×{}", self.video.0, self.video.1));
+    [display, size]
+      .into_iter()
+      .flatten()
+      .collect::<Vec<_>>()
+      .join(" · ")
   }
 
   /// Draw the HUD if it changed (or `force`), or hide it.
@@ -1042,39 +1140,57 @@ impl State {
     if !self.hud.visible || self.locked.is_some() {
       if self.hud.drawn.take().is_some() {
         self.shared.update(|p| p.layers.push((HUD_LAYER, None)));
+        self.hud.rect = (0.0, 0.0, 0.0, 0.0);
+        if self.show_stats {
+          self.show_overlay();
+        }
       }
       self.hud.buttons.clear();
       self.hud.rect = (0.0, 0.0, 0.0, 0.0);
       return;
     }
-    if !Self::font(&mut self.sans, "sans-serif") {
+    let (look, generation) = crate::look::current();
+    if !Self::font(&mut self.sans, &look.font) {
       return;
     }
     let items = self.hud_items();
     let buttons: Vec<HudButton> = items.iter().map(|i| i.0.clone()).collect();
+    let subtitle = self.hud_subtitle();
     let physical = self.physical();
     let key = (
       buttons.clone(),
       self.hud.hover,
       self.title.clone(),
-      physical
+      subtitle.clone(),
+      physical,
+      generation
     );
     if !force && self.hud.drawn.as_ref() == Some(&key) {
       return;
     }
     let scale = self.scale();
     let font = self.sans.as_ref().unwrap().as_ref().unwrap();
-    let (canvas, rects) = overlay::hud(font, &self.title, &buttons, self.hud.hover, scale as f32);
+    let style = overlay::Style::new(&look);
+    let overlay::HudImage { canvas, bar_h, buttons: rects } = overlay::hud(
+      font,
+      &self.title,
+      &subtitle,
+      &buttons,
+      self.hud.hover,
+      &style,
+      scale as f32
+    );
     // Centred at the top, 8 points down.
     let x = ((physical.0 as f64 - canvas.w as f64) / 2.0)
       .max(0.0)
       .round();
     let y = (8.0 * scale).round();
+    // The bar: a tooltip hanging below it isn't part of it.
     self.hud.rect = (
       x / scale,
       y / scale,
       canvas.w as f64 / scale,
-      canvas.h as f64 / scale
+      bar_h as f64 / scale
     );
     self.hud.buttons = rects
       .iter()
@@ -1102,6 +1218,10 @@ impl State {
       .shared
       .update(|p| p.layers.push((HUD_LAYER, Some(image))));
     self.hud.drawn = Some(key);
+    // The stats move out from under the bar.
+    if self.show_stats {
+      self.show_overlay();
+    }
   }
 
   /// The notice panel, centred, or hidden.
@@ -1110,12 +1230,20 @@ impl State {
       self.shared.update(|p| p.layers.push((NOTICE_LAYER, None)));
       return;
     };
-    if !Self::font(&mut self.sans, "sans-serif") {
+    let (look, _) = crate::look::current();
+    if !Self::font(&mut self.sans, &look.font) {
       return;
     }
     let scale = self.scale();
     let font = self.sans.as_ref().unwrap().as_ref().unwrap();
-    let c = overlay::notice(font, &text, scale as f32);
+    let icon: &[&str] = if text.starts_with("Connecting") {
+      &["network-connect", "network-wired"]
+    } else if text.contains("lost") {
+      &["network-disconnect", "dialog-warning"]
+    } else {
+      &["dialog-information", "help-about"]
+    };
+    let c = overlay::notice(font, icon, &text, &overlay::Style::new(&look), scale as f32);
     let (pw, ph) = self.physical();
     let image = LayerImage {
       x: ((pw as i32 - c.w as i32) / 2).max(0),

@@ -934,6 +934,50 @@ App logic is a GPUI global (`ui::Core`: streams, hosting, the tray, the
 windows); what the windows show is an entity (`ui::Model`) they observe.
 Other threads post messages (`ui::post`) to a foreground task.
 
+**The desktop's look (`look.rs`).** The app looks like a KDE application
+rather than its own design:
+- Colours, fonts and icon theme: `kdeglobals` gives the colour scheme's
+  Window, View, Button, Selection, Tooltip and Header sets (or the scheme
+  it names, from `color-schemes/`), the accent colour (which recolours the
+  selection and the focus and hover decorations, as Plasma does), the UI
+  and fixed-width fonts (points at 96 dpi) and the icon theme. Without a
+  scheme, Breeze Light, or Breeze Dark when the portal's
+  `org.freedesktop.appearance color-scheme` prefers dark.
+- Reloading: `kdeglobals`' modification time is checked every 2 s, so a
+  theme change in System Settings reaches open windows. Verified in the
+  nested KWin: the scheme switched from the development PC's to Breeze
+  Light and then Breeze Dark, each live.
+- `ui::theme` maps the palette onto gpui-kit's theme. Pages and the
+  sidebar use the Window colours, lists and setting groups View, checked
+  switches and selected rows the Selection colours. Frames are the text
+  colour at a fifth over the background, as Breeze draws them.
+- Icons: looked up the freedesktop way, through the icon theme, the
+  themes it inherits, Breeze (Dark) and hicolor, closest size first.
+  Toolbar and sidebar icons need one-colour SVGs (KDE's
+  `ColorScheme-Text` class or `currentColor`) because GPUI tints them like
+  text, so a theme's colour version is passed over for the next theme's.
+  kora, for one, draws several action icons in colour. Plain names come
+  before `-symbolic` ones, as KDE applications ask: kora's
+  `application-menu-symbolic` is a gear, its `application-menu` the
+  hamburger. List and placeholder icons are drawn in colour when the
+  theme's is. For those the nearest size at or above the one asked for
+  wins, because Breeze draws `computer` in one colour up to 24 px and in
+  colour at 64. Anything missing falls back to gpui-kit's bundled Lucide
+  icons.
+- The windows: the home window is a toolbar (Connect…, Refresh,
+  Configure, the menu), the address bar under it, KDE-style inline
+  messages, the hosts as a list with section headers and a status bar.
+  Settings is gpui-kit's settings view with an icon for each page.
+- The stream overlays (`stream/overlay.rs`) are drawn on the CPU, so they
+  take the same palette, fonts and icons (resvg, already in the tree for
+  GPUI):
+  - the controls bar: a panel with the host and "display · size", and an
+    icon button per action, with checked ones in the selection colour, a
+    tooltip under the hovered one and Disconnect in the negative colour;
+  - the stats in the fixed-width font, moved below the bar when they'd
+    overlap;
+  - the connecting and reconnecting notices, with an icon.
+
 ### Threads
 
 - **UI (main):** GPUI. Discovery and host status change on other threads;

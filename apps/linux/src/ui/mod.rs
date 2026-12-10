@@ -350,7 +350,7 @@ pub fn open_settings(page: Option<&str>, cx: &mut App) {
   {
     return;
   }
-  let options = window_options("Settings", size(px(760.), px(560.)), cx);
+  let options = window_options("Configure Continuum", size(px(880.), px(600.)), cx);
   let task = gpui_kit::open_window(options, cx, move |window, cx| {
     prefs::SettingsView::build(page.as_deref(), window, cx)
   });

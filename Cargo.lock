@@ -1364,6 +1364,7 @@ dependencies = [
  "mdns-sd",
  "notify-rust",
  "png",
+ "resvg",
  "serde",
  "serde_json",
  "smithay-client-toolkit",

@@ -117,7 +117,7 @@ pub fn apply(look: &Look, cx: &mut App) {
     c.description_list_label = solid(w.bg_alt);
     c.description_list_label_foreground = solid(w.fg_inactive);
 
-    c.switch = solid(w.fg.mix(w.bg, 0.3));
+    c.switch = solid(v.fg.mix(v.bg, 0.42));
     c.switch_thumb = solid(b.bg);
     c.slider_bar = solid(s.bg);
     c.slider_thumb = solid(b.bg);

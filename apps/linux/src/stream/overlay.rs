@@ -1,11 +1,18 @@
-//! Overlays drawn over the video: the stats panel (Ctrl+Alt+Shift+S) and
-//! the HUD bar (top edge, Ctrl+Alt+Shift+M). They're rasterized on the CPU
-//! (fontdue, with fonts fontconfig names) into premultiplied RGBA images,
-//! and blended over the video by their own pipeline. The window thread
-//! draws them, so the HUD's hit areas are exactly what's on screen.
+//! Overlays drawn over the video: the stats panel (Ctrl+Alt+Shift+S), the
+//! HUD bar (top edge, Ctrl+Alt+Shift+M) and notices ("Connecting to …"),
+//! in the desktop's colours, fonts and icons (see `look`). They're
+//! rasterized on the CPU (fontdue, with the fonts fontconfig names; icons
+//! with resvg) into premultiplied RGBA images, and blended over the video
+//! by their own pipeline. The window thread draws them, so the HUD's hit
+//! areas are exactly what's on screen.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use ash::vk;
+
+use crate::look::{Look, Rgb};
 
 pub struct Text {
   font: fontdue::Font
@@ -125,14 +132,112 @@ impl Canvas {
   }
 }
 
-const WHITE: Color = Color(1.0, 1.0, 1.0, 1.0);
-const PANEL: Color = Color(0.06, 0.07, 0.09, 0.72);
+/// The overlays' colours, from the desktop's palette (see `look`): panels
+/// in the Window colours with Breeze's frame, tooltips in the Tooltip ones,
+/// checked buttons in the selection colour.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Style {
+  panel: Color,
+  frame: Color,
+  fg: Color,
+  muted: Color,
+  hover: Color,
+  checked: Color,
+  checked_fg: Color,
+  danger: Color,
+  tip: Color,
+  tip_fg: Color
+}
 
-/// The stats: `text` (lines) at 12 px × `scale` on a translucent panel.
-pub fn stats(font: &Text, text: &str, scale: f32) -> Canvas {
+impl Style {
+  pub fn new(look: &Look) -> Self {
+    let p = &look.palette;
+    let c = |rgb: Rgb, a: f32| Color(rgb.0, rgb.1, rgb.2, a);
+    let w = p.window;
+    Self {
+      panel: c(w.bg, 0.94),
+      frame: c(w.fg.mix(w.bg, 0.22), 1.0),
+      fg: c(w.fg, 1.0),
+      muted: c(w.fg_inactive, 1.0),
+      hover: c(w.hover, 0.28),
+      checked: c(p.selection.bg, 0.9),
+      checked_fg: c(p.selection.fg, 1.0),
+      danger: c(w.negative, 1.0),
+      tip: c(p.tooltip.bg, 0.97),
+      tip_fg: c(p.tooltip.fg, 1.0)
+    }
+  }
+}
+
+impl Canvas {
+  /// A panel at (x, y, w, h): the window colour, a one-pixel frame (at
+  /// scale `s`), corners of radius `r`.
+  fn panel(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, style: &Style, s: f32) {
+    self.round_rect(x, y, w, h, r, style.frame);
+    let b = s.max(1.0).round();
+    let inner = (r - b).max(0.0);
+    self.round_rect(x + b, y + b, w - 2.0 * b, h - 2.0 * b, inner, style.panel);
+  }
+}
+
+/// An icon file's coverage at `size`×`size` px, for one-colour icons drawn
+/// in a given colour (cached).
+fn icon_mask(path: &Path, size: u32) -> Option<Arc<Vec<u8>>> {
+  type Masks = Vec<(PathBuf, u32, Arc<Vec<u8>>)>;
+  static CACHE: Mutex<Masks> = Mutex::new(Vec::new());
+  let mut cache = CACHE.lock().unwrap();
+  if let Some((.., m)) = cache.iter().find(|(p, s, _)| p == path && *s == size) {
+    return Some(m.clone());
+  }
+  let bytes = crate::look::icon_bytes(path)?;
+  let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
+  let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+  let view = tree.size();
+  let k = size as f32 / view.width().max(view.height());
+  resvg::render(
+    &tree,
+    resvg::tiny_skia::Transform::from_scale(k, k),
+    &mut pixmap.as_mut()
+  );
+  let mask: Arc<Vec<u8>> = Arc::new(
+    pixmap
+      .data()
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|p| p[3])
+      .collect()
+  );
+  if cache.len() > 64 {
+    cache.clear();
+  }
+  cache.push((path.to_path_buf(), size, mask.clone()));
+  Some(mask)
+}
+
+/// A one-colour icon from the desktop's theme: the first of `names`.
+fn theme_icon(names: &[&str], size: u32) -> Option<Arc<Vec<u8>>> {
+  let path = crate::look::first_icon(names, size, true)?;
+  icon_mask(&path, size)
+}
+
+impl Canvas {
+  fn mask(&mut self, x: i32, y: i32, size: u32, mask: &[u8], color: Color) {
+    let size = size as usize;
+    for my in 0..size {
+      for mx in 0..size {
+        let a = mask[my * size + mx] as f32 / 255.0;
+        self.blend(x + mx as i32, y + my as i32, color, a);
+      }
+    }
+  }
+}
+
+/// The stats: `text` (lines) at 12 px × `scale`, on a panel.
+pub fn stats(font: &Text, text: &str, style: &Style, scale: f32) -> Canvas {
   let text = font.ascii_fallbacks(text);
   let px = 12.0 * scale;
-  let pad = (8.0 * scale).round();
+  let pad = (9.0 * scale).round();
   let (ascent, line_h) = font.line(px);
   let lines: Vec<&str> = text.lines().collect();
   let width = lines
@@ -143,7 +248,7 @@ pub fn stats(font: &Text, text: &str, scale: f32) -> Canvas {
     2.0 * pad;
   let height = line_h * lines.len() as f32 + 2.0 * pad;
   let mut c = Canvas::new(width as usize, height as usize);
-  c.round_rect(0.0, 0.0, width, height, 6.0 * scale, PANEL);
+  c.panel((0.0, 0.0, width, height), 6.0 * scale, style, scale);
   for (i, line) in lines.iter().enumerate() {
     font.draw(
       &mut c,
@@ -151,97 +256,232 @@ pub fn stats(font: &Text, text: &str, scale: f32) -> Canvas {
       pad + i as f32 * line_h + ascent,
       line,
       px,
-      WHITE
+      style.fg
     );
   }
   c
 }
 
-/// A message panel for the middle of the window ("Reconnecting…"):
-/// `text` at 15 px × `scale`.
-pub fn notice(font: &Text, text: &str, scale: f32) -> Canvas {
+/// A message panel for the middle of the window ("Connecting to …"): the
+/// first of `icon` the theme has, and `text` at 14 px × `scale`.
+pub fn notice(font: &Text, icon: &[&str], text: &str, style: &Style, scale: f32) -> Canvas {
   let text = font.ascii_fallbacks(text);
-  let px = 15.0 * scale;
-  let (pad_x, pad_y) = ((20.0 * scale).round(), (13.0 * scale).round());
+  let px = 14.0 * scale;
+  let icon_px = (22.0 * scale).round() as u32;
+  let mask = theme_icon(icon, icon_px);
+  let (pad_x, pad_y, gap) = ((18.0 * scale).round(), (14.0 * scale).round(), 12.0 * scale);
   let (ascent, line_h) = font.line(px);
-  let width = font.width(&text, px).ceil() + 2.0 * pad_x;
-  let height = line_h + 2.0 * pad_y;
+  let icon_w = if mask.is_some() {
+    icon_px as f32 + gap
+  } else {
+    0.0
+  };
+  let width = font.width(&text, px).ceil() + icon_w + 2.0 * pad_x;
+  let height = line_h.max(icon_px as f32) + 2.0 * pad_y;
   let mut c = Canvas::new(width as usize, height as usize);
-  c.round_rect(0.0, 0.0, width, height, 12.0 * scale, PANEL);
-  font.draw(&mut c, pad_x, pad_y + ascent, &text, px, WHITE);
+  c.panel((0.0, 0.0, width, height), 8.0 * scale, style, scale);
+  if let Some(m) = &mask {
+    let y = ((height - icon_px as f32) / 2.0).round() as i32;
+    c.mask(pad_x as i32, y, icon_px, m, style.fg);
+  }
+  let base = (height - line_h) / 2.0 + ascent;
+  font.draw(&mut c, pad_x + icon_w, base, &text, px, style.fg);
   c
 }
 
 /// One HUD button.
 #[derive(Clone, PartialEq)]
 pub struct HudButton {
-  pub label: String,
-  /// Shown as active (accent).
+  /// Freedesktop icon names, first found wins.
+  pub icon: Vec<&'static str>,
+  /// Text beside the icon (the display picker), if any.
+  pub text: Option<String>,
+  /// Its tooltip: what it does, and the shortcut.
+  pub tooltip: String,
+  /// Checked (a toggle that's on).
   pub on: bool,
-  /// Destructive (red).
+  /// Destructive (drawn in the negative colour).
   pub danger: bool
 }
 
-/// The HUD bar: `title` then the buttons, `hover` highlighted. Returns the
-/// image and each button's (x, y, w, h) in its pixels.
+/// The HUD as drawn.
+pub struct HudImage {
+  pub canvas: Canvas,
+  /// The bar's height (a tooltip may hang below it).
+  pub bar_h: f32,
+  /// Each button's (x, y, w, h) in the image's pixels.
+  pub buttons: Vec<(f32, f32, f32, f32)>
+}
+
+/// The HUD bar, like a KDE toolbar: `title` over `subtitle`, a separator,
+/// the buttons (icons from the theme; checked ones highlighted, `hover`
+/// tinted, its tooltip below the bar), another separator before the
+/// destructive ones.
 pub fn hud(
-  font: &Text, title: &str, buttons: &[HudButton], hover: Option<usize>, scale: f32
-) -> (Canvas, Vec<(f32, f32, f32, f32)>) {
+  font: &Text, title: &str, subtitle: &str, buttons: &[HudButton], hover: Option<usize>,
+  style: &Style, scale: f32
+) -> HudImage {
   let s = scale;
   let title = font.ascii_fallbacks(title);
-  let title = title.as_str();
-  let buttons: Vec<HudButton> = buttons
+  let subtitle = font.ascii_fallbacks(subtitle);
+  let (title_px, sub_px, text_px) = (13.0 * s, 11.0 * s, 12.0 * s);
+  let (pad, gap, btn_h, btn_w) = (8.0 * s, 2.0 * s, 30.0 * s, 32.0 * s);
+  let icon_px = (18.0 * s).round() as u32;
+  let bar_h = 44.0 * s;
+  let sep = 17.0 * s;
+  let title_w = font
+    .width(&title, title_px)
+    .max(font.width(&subtitle, sub_px))
+    .ceil()
+    .max(60.0 * s);
+  let masks: Vec<Option<Arc<Vec<u8>>>> = buttons
     .iter()
-    .map(|b| HudButton { label: font.ascii_fallbacks(&b.label), ..b.clone() })
+    .map(|b| theme_icon(&b.icon, icon_px))
     .collect();
-  let buttons = buttons.as_slice();
-  let (title_px, px) = (13.0 * s, 12.0 * s);
-  let (pad, gap, pill_h, pill_pad) = (10.0 * s, 6.0 * s, 26.0 * s, 11.0 * s);
-  let height = 42.0 * s;
-  let title_w = font.width(title, title_px).ceil();
-  let widths: Vec<f32> = buttons
+  // Buttons without an icon (none in the theme) show their tooltip text.
+  let labels: Vec<Option<String>> = buttons
     .iter()
-    .map(|b| font.width(&b.label, px).ceil() + 2.0 * pill_pad)
+    .zip(&masks)
+    .map(|(b, m)| {
+      b.text
+        .clone()
+        .or_else(|| m.is_none().then(|| b.tooltip.clone()))
+        .map(|t| font.ascii_fallbacks(&t))
+    })
     .collect();
-  let width = pad +
-    title_w +
-    2.0 * gap +
-    widths.iter().sum::<f32>() +
-    gap * buttons.len().saturating_sub(1) as f32 +
-    pad;
+  let widths: Vec<f32> = labels
+    .iter()
+    .zip(&masks)
+    .map(|(l, m)| match (l, m) {
+      (Some(l), Some(_)) => (icon_px as f32 + 6.0 * s + font.width(l, text_px) + 20.0 * s).ceil(),
+      (Some(l), None) => (font.width(l, text_px) + 20.0 * s).ceil(),
+      _ => btn_w
+    })
+    .collect();
+  let danger_from = buttons.iter().position(|b| b.danger);
+  let mut width = pad + 4.0 * s + title_w + sep;
+  for (i, w) in widths.iter().enumerate() {
+    if Some(i) == danger_from && i > 0 {
+      width += sep - gap;
+    }
+    width += w + gap;
+  }
+  width += pad - gap;
+
+  // The tooltip, under its button.
+  let tip = hover.and_then(|i| buttons.get(i)).map(|b| {
+    let t = font.ascii_fallbacks(&b.tooltip);
+    let w = (font.width(&t, text_px) + 16.0 * s).ceil();
+    (t, w, (font.line(text_px).1 + 10.0 * s).ceil())
+  });
+  let height = bar_h + tip.as_ref().map_or(0.0, |t| 6.0 * s + t.2);
   let mut c = Canvas::new(width.ceil() as usize, height.ceil() as usize);
-  c.round_rect(0.0, 0.0, width, height, 12.0 * s, PANEL);
-  let (title_ascent, title_line) = font.line(title_px);
-  let title_base = (height - title_line) / 2.0 + title_ascent;
-  font.draw(
-    &mut c,
-    pad,
-    title_base,
-    title,
-    title_px,
-    Color(1.0, 1.0, 1.0, 0.92)
-  );
-  let (ascent, line) = font.line(px);
-  let mut x = pad + title_w + 2.0 * gap;
-  let y = (height - pill_h) / 2.0;
+  c.panel((0.0, 0.0, width, bar_h), 6.0 * s, style, s);
+
+  let (t_ascent, t_line) = font.line(title_px);
+  let (s_ascent, s_line) = font.line(sub_px);
+  let block = t_line + if subtitle.is_empty() { 0.0 } else { s_line };
+  let top = (bar_h - block) / 2.0;
+  let tx = pad + 4.0 * s;
+  font.draw(&mut c, tx, top + t_ascent, &title, title_px, style.fg);
+  if !subtitle.is_empty() {
+    font.draw(
+      &mut c,
+      tx,
+      top + t_line + s_ascent,
+      &subtitle,
+      sub_px,
+      style.muted
+    );
+  }
+  let separator = |c: &mut Canvas, x: f32| {
+    c.round_rect(
+      (x + sep / 2.0).round(),
+      (bar_h * 0.25).round(),
+      s.max(1.0).round(),
+      (bar_h * 0.5).round(),
+      0.0,
+      style.frame
+    );
+  };
+  let mut x = tx + title_w;
+  separator(&mut c, x);
+  x += sep;
+  let y = ((bar_h - btn_h) / 2.0).round();
+  let (ascent, line) = font.line(text_px);
   let mut rects = Vec::new();
-  for (i, (b, w)) in buttons.iter().zip(&widths).enumerate() {
+  for (i, b) in buttons.iter().enumerate() {
+    if Some(i) == danger_from && i > 0 {
+      separator(&mut c, x - gap);
+      x += sep - gap;
+    }
+    let w = widths[i];
     let hovered = hover == Some(i);
-    let fill = match (b.danger, b.on, hovered) {
-      (true, _, true) => Color(0.86, 0.24, 0.24, 0.95),
-      (true, _, false) => Color(0.86, 0.24, 0.24, 0.55),
-      (false, true, true) => Color(0.36, 0.56, 1.0, 1.0),
-      (false, true, false) => Color(0.30, 0.50, 0.98, 0.9),
-      (false, false, true) => Color(1.0, 1.0, 1.0, 0.22),
-      (false, false, false) => Color(1.0, 1.0, 1.0, 0.10)
+    let fg = if b.on {
+      style.checked_fg
+    } else if b.danger {
+      style.danger
+    } else {
+      style.fg
     };
-    c.round_rect(x, y, *w, pill_h, pill_h / 2.0, fill);
-    let base = y + (pill_h - line) / 2.0 + ascent;
-    font.draw(&mut c, x + pill_pad, base, &b.label, px, WHITE);
-    rects.push((x, y, *w, pill_h));
+    if b.on {
+      c.round_rect(x, y, w, btn_h, 4.0 * s, style.checked);
+    }
+    if hovered {
+      let tint = if b.danger {
+        Color(style.danger.0, style.danger.1, style.danger.2, 0.25)
+      } else {
+        style.hover
+      };
+      c.round_rect(x, y, w, btn_h, 4.0 * s, tint);
+    }
+    let mut cx = x + (w - widths_content(&labels[i], &masks[i], icon_px, font, text_px, s)) / 2.0;
+    if let Some(m) = &masks[i] {
+      let iy = (y + (btn_h - icon_px as f32) / 2.0).round() as i32;
+      c.mask(cx.round() as i32, iy, icon_px, m, fg);
+      cx += icon_px as f32 + 6.0 * s;
+    }
+    if let Some(l) = &labels[i] {
+      font.draw(
+        &mut c,
+        cx,
+        y + (btn_h - line) / 2.0 + ascent,
+        l,
+        text_px,
+        fg
+      );
+    }
+    rects.push((x, y, w, btn_h));
     x += w + gap;
   }
-  (c, rects)
+
+  if let (Some((t, tw, th)), Some(i)) = (tip, hover) {
+    let (bx, _, bw, _) = rects[i];
+    let tx = (bx + bw / 2.0 - tw / 2.0).clamp(0.0, (width - tw).max(0.0));
+    let ty = bar_h + 6.0 * s;
+    let tip_style = Style { panel: style.tip, ..*style };
+    c.panel((tx, ty, tw, th), 4.0 * s, &tip_style, s);
+    font.draw(
+      &mut c,
+      tx + 8.0 * s,
+      ty + (th - line) / 2.0 + ascent,
+      &t,
+      text_px,
+      style.tip_fg
+    );
+  }
+  HudImage { canvas: c, bar_h, buttons: rects }
+}
+
+/// The width of a button's icon and text together.
+fn widths_content(
+  label: &Option<String>, mask: &Option<Arc<Vec<u8>>>, icon_px: u32, font: &Text, px: f32, s: f32
+) -> f32 {
+  match (label, mask) {
+    (Some(l), Some(_)) => icon_px as f32 + 6.0 * s + font.width(l, px),
+    (Some(l), None) => font.width(l, px),
+    (None, _) => icon_px as f32
+  }
 }
 
 /// 1 inside a `w`×`h` rectangle with corners of radius `r`, 0 outside,
