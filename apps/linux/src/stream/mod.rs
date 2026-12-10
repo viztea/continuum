@@ -96,7 +96,7 @@ impl Stream {
       .tx
       .send(WinCmd::Notice(Some(format!("Connecting to {title}…"))));
     let clipboard = clipboard::ClipboardSync::start();
-    let net = Net::new(&shared, &window, &events, &stats, &clipboard, title);
+    let net = Net::new(&shared, &window, &events, &stats, &clipboard, title, dial);
     let client = match Client::connect(dial, &settings::config_dir(), net) {
       Ok(c) => Arc::new(c),
       Err(e) => {
@@ -130,7 +130,8 @@ impl Stream {
       &self.events,
       &self.stats,
       &self.clipboard,
-      &self.title
+      &self.title,
+      &self.dial
     );
     let client = Arc::new(Client::connect(&self.dial, &settings::config_dir(), net)?);
     let _ = self.window.tx.send(WinCmd::Client(client.clone()));
@@ -210,8 +211,9 @@ struct Net {
   /// First decode failure of the current run (0 = decoding fine).
   failing_since: u64,
   last_error_log: u64,
-  /// The host's name, for messages.
+  /// The host's name, and the address dialled, for messages.
   name: String,
+  dial: String,
   /// The host sent its stream configuration (it admitted us).
   admitted: bool,
   /// The host's key fingerprint, from the handshake.
@@ -221,7 +223,7 @@ struct Net {
 impl Net {
   fn new(
     shared: &Arc<render::Shared>, window: &window::WindowThread, events: &Events,
-    stats: &Arc<Stats>, clipboard: &clipboard::ClipboardSync, title: &str
+    stats: &Arc<Stats>, clipboard: &clipboard::ClipboardSync, title: &str, dial: &str
   ) -> Self {
     Net {
       decoder: None,
@@ -235,6 +237,7 @@ impl Net {
       failing_since: 0,
       last_error_log: 0,
       name: title.to_string(),
+      dial: dial.to_string(),
       admitted: false,
       fingerprint: String::new()
     }
@@ -269,12 +272,14 @@ impl Handler for Net {
         (self.events)(Event::Lost(format!("{} closed the connection.", self.name)))
       }
       State::Failed if self.admitted && message.starts_with("host stopped responding") => {
-        (self.events)(Event::Lost(friendly(&self.name, message)))
+        (self.events)(Event::Lost(friendly(&self.name, &self.dial, message)))
       }
       State::Disconnected => (self.events)(Event::Ended(
         (message != "closed").then(|| format!("Disconnected: {message}"))
       )),
-      State::Failed => (self.events)(Event::Ended(Some(friendly(&self.name, message))))
+      State::Failed => (self.events)(Event::Ended(Some(friendly(
+        &self.name, &self.dial, message
+      ))))
     }
   }
 
@@ -414,12 +419,25 @@ impl Handler for Net {
   }
 }
 
-/// The viewer core's failures, in words for the home window.
-pub fn friendly(name: &str, message: &str) -> String {
+/// The port `dial` names ("host:port", "[v6]:port"), else the default.
+fn port_of(dial: &str) -> u16 {
+  let dial = dial.trim();
+  let port = match dial.rsplit_once(':') {
+    // A bare IPv6 address has colons but no port.
+    Some((host, port)) if !host.contains(':') || host.ends_with(']') => port.parse().ok(),
+    _ => None
+  };
+  port.unwrap_or(9870)
+}
+
+/// The viewer core's failures, in words for the home window. `dial`: the
+/// address connected to.
+pub fn friendly(name: &str, dial: &str, message: &str) -> String {
   if message.starts_with("no response from host") {
     format!(
       "{name} didn't answer. Check that hosting is on there, and that this PC can reach it (UDP \
-       port 9870)."
+       port {}).",
+      port_of(dial)
     )
   } else if message.starts_with("host stopped responding") {
     format!("The connection to {name} was lost.")
@@ -585,5 +603,16 @@ impl Stats {
     if self.log {
       log::info!("stats: {}", lines.join(" | "));
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  #[test]
+  fn ports_in_messages() {
+    assert_eq!(super::port_of("127.0.0.1:9"), 9);
+    assert_eq!(super::port_of("desk-pc"), 9870);
+    assert_eq!(super::port_of("[fe80::1]:9871"), 9871);
+    assert_eq!(super::port_of("fe80::1"), 9870);
   }
 }

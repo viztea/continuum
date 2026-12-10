@@ -8,15 +8,16 @@
 //! tray, settings changes, signals) [`post`] messages to a foreground task.
 
 pub mod home;
+mod icons;
 pub mod log;
 pub mod prefs;
+mod theme;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use ksni::blocking::TrayMethods;
 
@@ -178,7 +179,22 @@ fn bind_keys(cx: &mut App) {
 /// Start the UI: windows, polling, the message loop.
 pub fn start(cx: &mut App, background: bool, address: Option<String>) {
   gpui_kit::init(cx);
-  Theme::change(ThemeMode::Dark, None, cx);
+  let (look, mut seen) = crate::look::current();
+  theme::apply(&look, cx);
+  // Follow the desktop when its colours or fonts change.
+  cx.spawn(async move |cx| {
+    loop {
+      cx.background_executor()
+        .timer(std::time::Duration::from_secs(2))
+        .await;
+      let (look, generation) = crate::look::current();
+      if generation != seen {
+        seen = generation;
+        cx.update(|cx| theme::apply(&look, cx));
+      }
+    }
+  })
+  .detach();
   bind_keys(cx);
 
   let (tx, mut rx) = unbounded::<Msg>();
@@ -305,7 +321,7 @@ pub fn open_home(cx: &mut App) {
   if activate(core(cx).home, cx) {
     return;
   }
-  let options = window_options("Continuum", size(px(480.), px(600.)), cx);
+  let options = window_options("Continuum", size(px(520.), px(580.)), cx);
   let task = gpui_kit::open_window(options, cx, home::HomeView::build);
   cx.spawn(async move |cx| {
     if let Ok((handle, _)) = task.await {
@@ -490,8 +506,8 @@ pub fn connect(address: &str, name: Option<&str>, cx: &mut App) {
       address.clone()
     };
     let events: stream::Events = Arc::new(move |e| post(Msg::Stream(generation, e)));
-    let result =
-      Stream::open(&dial, &name, events).map_err(|e| stream::friendly(&name, &format!("{e:#}")));
+    let result = Stream::open(&dial, &name, events)
+      .map_err(|e| stream::friendly(&name, &dial, &format!("{e:#}")));
     post(Msg::Opened(generation, result));
   });
 }

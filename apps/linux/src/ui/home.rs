@@ -1,16 +1,17 @@
-//! The home window: hosts found on the network and recent ones; connect by
-//! name or address; the hosting status.
-
-use std::sync::OnceLock;
-use std::time::Instant;
+//! The home window, laid out like a KDE application: a toolbar (Connect…,
+//! Refresh, Settings and the menu), inline messages, the hosts found on the
+//! network and the recent ones as a list, and a status bar with the
+//! hosting state. Colours, font and icons follow the desktop (see `look`).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{HostRow, core};
+use super::{HostRow, core, icons};
 
 pub struct HomeView {
   /// The window's own focus, so its shortcuts work with nothing else
@@ -45,23 +46,6 @@ impl HomeView {
           }
         }),
       ];
-      // The connecting indicator pulses: 15 frames a second is plenty.
-      cx.spawn(async move |this, cx| {
-        loop {
-          cx.background_executor()
-            .timer(std::time::Duration::from_millis(66))
-            .await;
-          let alive = this.update(cx, |_, cx| {
-            if core(cx).phase == super::Phase::Connecting {
-              cx.notify();
-            }
-          });
-          if alive.is_err() {
-            break;
-          }
-        }
-      })
-      .detach();
       let focus = cx.focus_handle();
       window.focus(&focus, cx);
       Self {
@@ -73,117 +57,7 @@ impl HomeView {
       }
     })
   }
-}
 
-fn white(alpha: f32) -> Hsla {
-  hsla(0., 0., 1., alpha)
-}
-
-/// A small monitor in the app icon's colours.
-fn monitor() -> impl IntoElement {
-  v_flex()
-    .items_center()
-    .gap(px(1.))
-    .child(
-      div()
-        .w(px(34.))
-        .h(px(21.))
-        .rounded(px(5.))
-        .p(px(3.))
-        .bg(linear_gradient(
-          135.,
-          linear_color_stop(rgb(0x5b8cff), 0.),
-          linear_color_stop(rgb(0xb05bff), 1.)
-        ))
-        .child(div().size_full().rounded(px(3.)).bg(rgb(0x111522)))
-    )
-    .child(div().w(px(12.)).h(px(4.)).rounded(px(2.)).bg(rgb(0x5b6ca0)))
-}
-
-fn host_card(ix: usize, row: &HostRow, enabled: bool, selected: bool) -> AnyElement {
-  if row.header {
-    return div()
-      .pt_2()
-      .pb_1()
-      .px(px(6.))
-      .text_xs()
-      .font_weight(FontWeight::SEMIBOLD)
-      .text_color(white(0.55))
-      .child(row.name.clone())
-      .into_any_element();
-  }
-  let (name, address) = (row.name.clone(), row.address.clone());
-  let forget_address = row.address.clone();
-  h_flex()
-    .id(("host", ix))
-    .gap_3()
-    .px(px(14.))
-    .h(px(64.))
-    .rounded(px(12.))
-    .bg(white(0.05))
-    .border_1()
-    .border_color(white(0.07))
-    .when(selected, |el| {
-      el.bg(hsla(0.62, 1., 0.62, 0.20))
-        .border_color(hsla(0.62, 1., 0.70, 0.9))
-    })
-    .when(enabled, |el| {
-      el.cursor_pointer()
-        .hover(|s| s.bg(white(0.13)).border_color(white(0.19)))
-        .on_click(move |_, _, cx| super::connect(&address, Some(&name), cx))
-    })
-    .child(monitor())
-    .child(
-      v_flex()
-        .flex_1()
-        .min_w_0()
-        .gap(px(2.))
-        .child(
-          div()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(white(1.))
-            .truncate()
-            .child(row.name.clone())
-        )
-        .child(
-          div()
-            .text_xs()
-            .text_color(white(0.55))
-            .truncate()
-            .child(row.detail.clone())
-        )
-    )
-    .when(row.this_pc, |el| {
-      el.child(
-        div()
-          .px_2()
-          .py(px(2.))
-          .rounded_full()
-          .bg(white(0.10))
-          .text_xs()
-          .text_color(white(0.75))
-          .child("This PC")
-      )
-    })
-    .when(!row.recent && !row.this_pc, |el| {
-      el.child(div().size(px(8.)).rounded_full().bg(rgb(0x3ddc84)))
-    })
-    .when(row.recent, |el| {
-      el.child(
-        Button::new(("forget", ix))
-          .label("Forget")
-          .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            super::forget_recent(&forget_address);
-          })
-      )
-    })
-    .child(div().text_xl().text_color(white(0.35)).child("›"))
-    .into_any_element()
-}
-
-impl HomeView {
   /// Move the arrow-key choice by `step` hosts (headers skipped).
   fn step(&mut self, step: isize, cx: &mut Context<Self>) {
     let hosts: Vec<String> = core(cx)
@@ -231,6 +105,251 @@ impl HomeView {
     self.input.update(cx, |i, cx| i.focus(window, cx));
     cx.notify();
   }
+
+  fn stop_asking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.asking = false;
+    window.focus(&self.focus, cx);
+    cx.notify();
+  }
+
+  fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let theme = cx.theme();
+    h_flex()
+      .flex_none()
+      .h(px(44.))
+      .px_2()
+      .gap_1()
+      .bg(theme.title_bar)
+      .border_b_1()
+      .border_color(theme.title_bar_border)
+      .child(
+        Button::new("connect")
+          .ghost()
+          .icon(icons::connect())
+          .label("Connect…")
+          .tooltip("Connect to a host by name or address (Ctrl+L)")
+          .on_click(cx.listener(|this, _, window, cx| {
+            if this.asking {
+              this.stop_asking(window, cx);
+            } else {
+              this.ask(window, cx);
+            }
+          }))
+      )
+      .child(
+        Button::new("refresh")
+          .ghost()
+          .icon(icons::refresh())
+          .label("Refresh")
+          .tooltip("Look for hosts again (F5)")
+          .on_click(|_, _, cx| super::refresh_hosts(cx))
+      )
+      .child(div().flex_1())
+      .child(
+        Button::new("settings")
+          .ghost()
+          .icon(icons::configure())
+          .tooltip("Configure Continuum… (Ctrl+,)")
+          .on_click(|_, _, cx| super::open_settings(None, cx))
+      )
+      .child(
+        Button::new("menu")
+          .ghost()
+          .icon(icons::menu())
+          .tooltip("Menu")
+          .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
+            menu
+              .menu("Connect…", Box::new(super::AskAddress))
+              .menu("Refresh", Box::new(super::RefreshHosts))
+              .separator()
+              .menu("Configure Continuum…", Box::new(super::OpenSettings))
+              .separator()
+              .menu("Quit", Box::new(super::QuitApp))
+          })
+      )
+  }
+
+  fn address_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let theme = cx.theme();
+    h_flex()
+      .flex_none()
+      .px_3()
+      .py_2()
+      .gap_2()
+      .bg(theme.background)
+      .border_b_1()
+      .border_color(theme.border)
+      .child(div().text_color(theme.foreground).child("Address:"))
+      .child(div().flex_1().child(Input::new(&self.input)))
+      .child(
+        Button::new("go")
+          .primary()
+          .label("Connect")
+          .on_click(cx.listener(|this, _, _, cx| {
+            let address = this.input.read(cx).value().to_string();
+            this.asking = false;
+            super::connect(&address, None, cx);
+          }))
+      )
+      .child(
+        Button::new("cancel")
+          .ghost()
+          .label("Cancel")
+          .on_click(cx.listener(|this, _, window, cx| this.stop_asking(window, cx)))
+      )
+  }
+
+  fn row(&self, ix: usize, row: &HostRow, enabled: bool, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    if row.header {
+      // Like Kirigami's list section headers: the title, then a rule.
+      return h_flex()
+        .px_3()
+        .pt_3()
+        .pb_1()
+        .gap_2()
+        .child(
+          div()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.muted_foreground)
+            .child(row.name.clone())
+        )
+        .child(div().flex_1().h(px(1.)).bg(theme.border))
+        .into_any_element();
+    }
+    let selected = self.selected.as_ref() == Some(&row.address);
+    let (fg, detail_fg) = if selected {
+      (
+        theme.primary_foreground,
+        theme.primary_foreground.opacity(0.75)
+      )
+    } else {
+      (theme.foreground, theme.muted_foreground)
+    };
+    let names: &[&str] = if row.recent {
+      &["document-open-recent", "computer"]
+    } else if row.this_pc {
+      &["computer-laptop", "computer"]
+    } else {
+      &["computer", "video-display"]
+    };
+    let picture = icons::picture(names, 32., fg, "monitor");
+    let (name, address) = (row.name.clone(), row.address.clone());
+    let forget_address = row.address.clone();
+    let group: SharedString = format!("host-{ix}").into();
+    h_flex()
+      .id(("host", ix))
+      .group(group.clone())
+      .mx_1()
+      .px_2()
+      .h(px(48.))
+      .gap_3()
+      .rounded(theme.radius)
+      .when(selected, |el| el.bg(theme.primary))
+      .when(enabled, |el| {
+        el.cursor_pointer()
+          .when(!selected, |el| el.hover(|s| s.bg(theme.list_hover)))
+          .on_click(move |_, _, cx| super::connect(&address, Some(&name), cx))
+      })
+      .child(picture)
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w_0()
+          .child(div().text_color(fg).truncate().child(row.name.clone()))
+          .child(
+            div()
+              .text_sm()
+              .text_color(detail_fg)
+              .truncate()
+              .child(row.detail.clone())
+          )
+      )
+      .when(row.this_pc, |el| {
+        el.child(div().text_sm().text_color(detail_fg).child("This PC"))
+      })
+      .when(row.recent, |el| {
+        el.child(
+          div()
+            .invisible()
+            .group_hover(group, |s| s.visible())
+            .when(selected, |el| el.visible())
+            .child(
+              Button::new(("forget", ix))
+                .ghost()
+                .small()
+                .icon(icons::forget())
+                .tooltip("Forget this host")
+                .on_click(move |_, _, cx| {
+                  cx.stop_propagation();
+                  super::forget_recent(&forget_address);
+                })
+            )
+        )
+      })
+      .into_any_element()
+  }
+
+  /// KDE's placeholder message: a large faded icon, a heading, a line of
+  /// explanation and the action.
+  fn placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let theme = cx.theme();
+    let picture = div().opacity(0.6).child(icons::picture(
+      &["network-workgroup", "network-wired"],
+      64.,
+      theme.muted_foreground,
+      "wifi"
+    ));
+    v_flex()
+      .flex_1()
+      .items_center()
+      .justify_center()
+      .gap_2()
+      .px_8()
+      .child(picture)
+      .child(
+        div()
+          .text_lg()
+          .text_color(theme.foreground)
+          .child("Looking for hosts")
+      )
+      .child(
+        div()
+          .text_sm()
+          .text_center()
+          .text_color(theme.muted_foreground)
+          .child("Computers running the Continuum host on this network appear here.")
+      )
+      .child(
+        div().pt_2().child(
+          Button::new("placeholder-connect")
+            .icon(icons::connect())
+            .label("Connect to an Address…")
+            .on_click(cx.listener(|this, _, window, cx| this.ask(window, cx)))
+        )
+      )
+  }
+}
+
+/// KDE's inline message: a tinted frame with an icon, the text (wrapped)
+/// and actions.
+fn message(color: Hsla, icon: AnyElement, text: String, close: Option<AnyElement>) -> Div {
+  h_flex()
+    .flex_none()
+    .items_start()
+    .mx_2()
+    .mt_2()
+    .px_3()
+    .py_2()
+    .gap_3()
+    .rounded(px(4.))
+    .border_1()
+    .border_color(color)
+    .bg(color.opacity(0.15))
+    .child(div().flex_none().pt(px(1.)).child(icon))
+    .child(div().flex_1().min_w_0().py(px(2.)).child(text))
+    .children(close)
 }
 
 impl Render for HomeView {
@@ -245,165 +364,84 @@ impl Render for HomeView {
       m.hosting_state
     );
     let idle = status.is_empty();
+    let theme = cx.theme().clone();
 
-    let header = h_flex()
-      .gap_2()
-      .child(
-        v_flex()
-          .flex_1()
-          .child(
-            div()
-              .text_2xl()
-              .font_weight(FontWeight::BOLD)
-              .text_color(white(1.))
-              .child("Continuum")
-          )
-          .child(div().text_xs().text_color(white(0.55)).child(subtitle))
-      )
-      .child(
-        Button::new("connect")
-          .primary()
-          .label("Connect…")
-          .on_click(cx.listener(|this, _, window, cx| {
-            if this.asking {
-              this.asking = false;
-              window.focus(&this.focus, cx);
-              cx.notify();
-            } else {
-              this.ask(window, cx);
-            }
-          }))
-      )
-      .child(
-        Button::new("refresh")
-          .label("Refresh")
-          .on_click(|_, _, cx| super::refresh_hosts(cx))
-      )
-      .child(
-        Button::new("settings")
-          .label("Settings")
-          .on_click(|_, _, cx| super::open_settings(None, cx))
-      )
-      .child(
-        Button::new("quit")
-          .label("Quit")
-          .on_click(|_, _, cx| super::quit(cx))
-      );
-
-    let address_row = self.asking.then(|| {
-      h_flex()
-        .gap_2()
-        .p_2()
-        .rounded(px(12.))
-        .bg(white(0.07))
-        .border_1()
-        .border_color(white(0.10))
-        .child(div().flex_1().child(Input::new(&self.input)))
-        .child(
-          Button::new("go")
-            .primary()
-            .label("Connect")
-            .on_click(cx.listener(|this, _, _, cx| {
-              let address = this.input.read(cx).value().to_string();
-              this.asking = false;
-              super::connect(&address, None, cx);
-            }))
-        )
-    });
-
-    let error_banner = (!error.is_empty()).then(|| {
-      h_flex()
-        .gap_3()
-        .p_3()
-        .rounded(px(12.))
-        .bg(hsla(0., 0.66, 0.56, 0.20))
-        .border_1()
-        .border_color(hsla(0., 0.66, 0.56, 0.40))
-        .child(div().flex_1().text_sm().text_color(white(1.)).child(error))
-        .child(
+    let error_message = (!error.is_empty()).then(|| {
+      message(
+        theme.danger,
+        icons::picture(
+          &["dialog-error", "data-error"],
+          22.,
+          theme.danger,
+          "circle-alert"
+        ),
+        error,
+        Some(
           Button::new("dismiss")
-            .label("Dismiss")
+            .ghost()
+            .small()
+            .icon(icons::close())
+            .tooltip("Dismiss")
             .on_click(|_, _, cx| super::dismiss_error(cx))
+            .into_any_element()
         )
+      )
     });
-
-    let status_line = (!idle).then(|| {
-      static START: OnceLock<Instant> = OnceLock::new();
-      let t = START.get_or_init(Instant::now).elapsed().as_secs_f32();
-      h_flex()
-        .gap_3()
-        .px_3()
-        .h(px(34.))
-        .rounded(px(12.))
-        .bg(hsla(0.62, 1., 0.62, 0.15))
-        .child(
-          div()
-            .size(px(8.))
-            .rounded_full()
-            .bg(rgb(0x5b8cff))
-            .opacity(0.4 + 0.6 * (t * std::f32::consts::PI).sin().abs())
-        )
-        .child(div().text_sm().text_color(white(1.)).child(status.clone()))
+    let status_message = (!idle).then(|| {
+      message(
+        theme.info,
+        Spinner::new().color(theme.info).into_any_element(),
+        status.clone(),
+        None
+      )
     });
 
     let list = if hosts.is_empty() {
-      v_flex()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .px_8()
-        .child(monitor())
-        .child(
-          div()
-            .text_color(white(0.8))
-            .child("Looking for hosts on this network…")
-        )
-        .child(div().text_sm().text_center().text_color(white(0.5)).child(
-          "Hosts running Continuum appear here. Use Connect… to reach one by name or address."
-        ))
-        .into_any_element()
+      self.placeholder(cx).into_any_element()
     } else {
       v_flex()
         .id("hosts")
         .flex_1()
         .overflow_y_scroll()
-        .gap(px(6.))
-        .children(hosts.iter().enumerate().map(|(ix, row)| {
-          let selected = self.selected.as_ref() == Some(&row.address);
-          host_card(ix, row, idle, selected && !row.header)
-        }))
+        .pb_2()
+        .children(
+          hosts
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| self.row(ix, row, idle, cx))
+        )
         .into_any_element()
     };
 
-    let hosting_pill = (!hosting.is_empty()).then(|| {
-      let dot = match hosting_state {
-        1 => rgb(0x5b8cff),
-        2 => rgb(0xf5b342),
-        3 => rgb(0xe5484d),
-        _ => rgb(0x3ddc84)
-      };
-      h_flex().child(
-        h_flex()
-          .gap_2()
-          .px_3()
-          .h(px(28.))
-          .rounded_full()
-          .bg(white(0.07))
-          .border_1()
-          .border_color(white(0.08))
-          .child(div().size(px(8.)).rounded_full().bg(dot))
-          .child(
-            div()
-              .text_xs()
-              .text_color(white(0.8))
-              .truncate()
-              .child(hosting)
-          )
-      )
-    });
+    let hosting_dot = match hosting_state {
+      1 => theme.info,
+      2 => theme.warning,
+      3 => theme.danger,
+      _ => theme.success
+    };
+    let status_bar = h_flex()
+      .flex_none()
+      .h(px(28.))
+      .px_3()
+      .gap_2()
+      .text_sm()
+      .text_color(theme.muted_foreground)
+      .bg(theme.status_bar)
+      .border_t_1()
+      .border_color(theme.status_bar_border)
+      .child(div().flex_1().truncate().child(subtitle))
+      .when(!hosting.is_empty(), |el| {
+        el.child(
+          div()
+            .size(px(8.))
+            .flex_none()
+            .rounded_full()
+            .bg(hosting_dot)
+        )
+        .child(div().truncate().child(hosting.clone()))
+      });
 
-    div()
+    v_flex()
       .track_focus(&self.focus)
       .key_context("Home")
       .on_action(cx.listener(|this, _: &super::SelectNext, _, cx| this.step(1, cx)))
@@ -413,28 +451,19 @@ impl Render for HomeView {
       // The address field passes Escape on when it has nothing to dismiss.
       .on_action(cx.listener(|this, _: &Escape, window, cx| {
         if this.asking {
-          this.asking = false;
-          window.focus(&this.focus, cx);
-          cx.notify();
+          this.stop_asking(window, cx);
         } else {
           cx.propagate();
         }
       }))
       .size_full()
-      .relative()
-      .bg(rgb(0x0c0e14))
-      .child(
-        v_flex()
-          .absolute()
-          .inset_0()
-          .p_4()
-          .gap_3()
-          .child(header)
-          .children(address_row)
-          .children(error_banner)
-          .children(status_line)
-          .child(list)
-          .children(hosting_pill)
-      )
+      .bg(theme.colors.list)
+      .text_color(theme.foreground)
+      .child(self.toolbar(cx))
+      .when(self.asking, |el| el.child(self.address_bar(cx)))
+      .children(error_message)
+      .children(status_message)
+      .child(list)
+      .child(status_bar)
   }
 }

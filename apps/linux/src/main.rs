@@ -15,6 +15,7 @@ mod desktop;
 mod discovery;
 mod host_service;
 mod lan;
+mod look;
 mod notify;
 mod settings;
 mod stream;
