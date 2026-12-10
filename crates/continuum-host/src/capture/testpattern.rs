@@ -41,7 +41,10 @@ pub fn start(width: u32, height: u32, fps: u32, audio_bitrate: Option<i32>) -> S
   let sizes: Vec<(u32, u32)> = displays.iter().map(|d| (d.width, d.height)).collect();
   std::thread::Builder::new()
     .name("testpattern".into())
-    .spawn(move || run(producer, &sizes, fps))
+    .spawn(move || {
+      let _rt = continuum_core::sched::promote("test pattern");
+      run(producer, &sizes, fps)
+    })
     .expect("spawn testpattern");
   Source {
     slot,

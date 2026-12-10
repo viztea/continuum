@@ -119,6 +119,8 @@ pub fn spawn(
   let thread = std::thread::Builder::new()
     .name("stream-window".into())
     .spawn(move || {
+      // Input goes to the host from this thread.
+      let _rt = continuum_core::sched::promote("stream window");
       if let Err(e) = run(title, shared, stats, events.clone(), rx, &ready_tx) {
         log::error!("stream window: {e:#}");
         let _ = ready_tx.send(Err(e));
@@ -426,7 +428,10 @@ impl State {
       });
       self.render = std::thread::Builder::new()
         .name("stream-render".into())
-        .spawn(move || render::run(shared, handles, size, smooth, on_present))
+        .spawn(move || {
+          let _rt = continuum_core::sched::promote("render");
+          render::run(shared, handles, size, smooth, on_present)
+        })
         .ok();
     } else {
       self.shared.update(|p| p.size = Some(size));

@@ -257,6 +257,7 @@ pub fn run(
   std::thread::Builder::new()
     .name("input".into())
     .spawn(move || {
+      let _rt = continuum_core::sched::promote("input");
       for cmd in input_rx {
         match cmd {
           SinkCmd::Input(ev) => sink.handle(ev),
@@ -297,7 +298,10 @@ pub fn run(
     };
     std::thread::Builder::new()
       .name("net".into())
-      .spawn(move || net_loop(&socket, &shared, &identity, trust, &input_tx, &displays))?;
+      .spawn(move || {
+        let _rt = continuum_core::sched::promote("network");
+        net_loop(&socket, &shared, &identity, trust, &input_tx, &displays)
+      })?;
   }
 
   video_loop(&cfg, &enc_cfg, &socket, &shared, &source)
@@ -1023,7 +1027,10 @@ impl SendQueue {
       let inner = inner.clone();
       std::thread::Builder::new()
         .name("video-send".into())
-        .spawn(move || send_loop(&socket, &inner, pace_bps))?
+        .spawn(move || {
+          let _rt = continuum_core::sched::promote("send");
+          send_loop(&socket, &inner, pace_bps)
+        })?
     };
     Ok(Self { inner, thread: Some(thread) })
   }
@@ -1373,6 +1380,7 @@ impl EncoderRecovery {
 fn video_loop(
   cfg: &ServerConfig, enc_cfg: &EncoderConfig, socket: &UdpSocket, shared: &Shared, source: &Source
 ) -> Result<()> {
+  let _rt = continuum_core::sched::promote("encode");
   let mut fragmenter = Fragmenter::new(FecConfig {
     shard_bytes: shard_bytes_for(cfg.max_datagram),
     parity_ratio: cfg.parity_ratio,

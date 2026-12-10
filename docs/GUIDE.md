@@ -271,6 +271,12 @@ On a Mac alone, the loopback test (test pattern host, 1080p60) measures
 about 1.5 ms from capture to frame received and about 4 ms to Metal
 present.
 
+On Linux, the host's and the Linux app's threads that frames and input
+pass through run at real-time priority, so a busy CPU (a build, a game)
+doesn't slow the stream: with every core busy, latency stayed where it was
+idle. Their logs say what they got (`encode thread: SCHED_FIFO 1`); see
+[the architecture](ARCHITECTURE.md#thread-priority-linux).
+
 ## Troubleshooting
 
 - **A viewer is refused** ("… isn't paired yet"): on the host, turn on

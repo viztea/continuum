@@ -252,6 +252,7 @@ pub fn start(
     std::thread::Builder::new()
       .name("pipewire".into())
       .spawn(move || {
+        let _rt = continuum_core::sched::promote("capture");
         let r = pipewire_loop(fd, &nodes, fps, producer.clone(), zero_copy, cursor, pw_rx);
         if let Err(e) = r {
           log::error!("pipewire: {e:#}");

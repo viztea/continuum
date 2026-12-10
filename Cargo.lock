@@ -1294,6 +1294,7 @@ dependencies = [
 name = "continuum-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "pkg-config",
  "reed-solomon-simd",

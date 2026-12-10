@@ -7,6 +7,7 @@
 //!   transport
 //! - [`input`]: input event model (USB HID key usages)
 //! - `audio` (feature `opus`): Opus codec and the viewer's jitter buffer
+//! - [`sched`]: priority for the threads frames and input pass through
 
 pub mod abr;
 #[cfg(feature = "opus")]
@@ -17,6 +18,7 @@ pub mod crypto;
 pub mod fec;
 pub mod input;
 pub mod net;
+pub mod sched;
 pub mod session;
 pub mod wire;
 

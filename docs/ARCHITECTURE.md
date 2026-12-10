@@ -58,6 +58,37 @@ its own side about once a second (`HostStats`), so the stats also split
 out what happened before the frame left it: its encoder, how long new
 frames waited to be encoded, encode time and send time.
 
+### Thread priority (Linux)
+
+The threads a frame or an input event passes through run at real-time
+priority (`continuum-core/src/sched.rs`): capture, encode, send, network
+and input on the host; network (with decode), render and the stream
+window in the Linux app. They get SCHED_FIFO 1: above every normal thread,
+below PipeWire's audio threads, level with KWin's compositor (SCHED_RR 1).
+A normal thread waits its turn on a busy CPU (a build, a game). Host and
+app on one 12-thread CPU in a nested KWin, with 24 busy processes, capture
+→ on screen compared with idle in the same run:
+
+| Priority | p99, loaded against idle | Frames shown, loaded |
+|---|---|---|
+| Normal | +19 to +44 ms | 57–93% |
+| nice −10 | +5 to +10 ms | all |
+| SCHED_FIFO 1 | −5 to 0 ms | all |
+
+(One more SCHED_FIFO run gave +9 ms, but decode → on screen rose as much:
+the nested display's timing drifts.)
+
+- **Where it's not allowed** (RLIMIT_RTPRIO is 0 on most distributions),
+  rtkit grants SCHED_RR 1. It requires a hard RLIMIT_RTTIME of at most
+  200 ms (past that, without sleeping, the kernel kills the process), so
+  the soft limit is half that, and its SIGXCPU demotes the thread instead.
+  Failing that, nice −10, directly or through rtkit.
+- **A runaway thread** would starve normal ones on its CPU: a watchdog
+  demotes a real-time thread that keeps over 90% of a CPU busy for a
+  second.
+- Threads and programs started from these start normal
+  (SCHED_RESET_ON_FORK). `CONTINUUM_REALTIME=0` turns it all off.
+
 ## Protocol
 
 ### Datagrams and sessions
@@ -469,7 +500,8 @@ at KDE Plasma.
   show is an entity (`ui::Model`) they observe; other threads post
   messages to it.
 - **Network** (the core's): reassembly and decode; the picture goes to the
-  render thread's latest-wins slot.
+  render thread's latest-wins slot. It, the render and the window thread
+  run at [real-time priority](#thread-priority-linux).
 - **Render:** owns all Vulkan state; uploads or samples the picture, draws,
   presents, one frame in flight.
 - **Window:** its own Wayland connection; input goes straight to the

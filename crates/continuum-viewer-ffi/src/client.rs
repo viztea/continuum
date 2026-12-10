@@ -378,6 +378,7 @@ fn check_pin(path: &Path, label: &str, key: &[u8; 32]) -> Result<()> {
 
 impl Ctx {
   fn run(self, mut handler: impl Handler) {
+    let _rt = continuum_core::sched::promote("network");
     handler.state(State::Connecting, &self.host_label);
     match self.session_loop(&mut handler) {
       Ok(msg) => handler.state(State::Disconnected, &msg),
