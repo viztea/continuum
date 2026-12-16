@@ -56,6 +56,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
       let hit = (window.contentView?.superview ?? window.contentView)?
         .hitTest(event.locationInWindow)
       if hit !== stream, !(hit is RegionSelectView) {
+        self.model.noteControlClick()
         self.model.setKeyboardCaptured(false)
       }
       return event
@@ -68,6 +69,17 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     model.$hudVisible
       .removeDuplicates()
       .sink { [weak self] visible in self?.hudVisibilityChanged(visible) }
+      .store(in: &subscriptions)
+
+    model.$recordingSince
+      .map { $0 != nil }
+      .removeDuplicates()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] recording in self?.recordingChanged(recording) }
+      .store(in: &subscriptions)
+    model.$fullScreen
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] full in self?.recordingView?.fullScreen = full }
       .store(in: &subscriptions)
 
     keyTap.handler = { [weak self] event in
@@ -336,16 +348,38 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   // MARK: region select
 
   private var regionView: RegionSelectView?
+  private var recordingView: RecordingOverlayView?
+
+  /// While recording: a region's surroundings dimmed and its edge marked,
+  /// with the time and Stop beside it.
+  private func recordingChanged(_ recording: Bool) {
+    recordingView?.removeFromSuperview()
+    recordingView = nil
+    guard recording, let container = window?.contentView, let streamView else { return }
+    let pill = NSHostingView(rootView: RecordingPill().environmentObject(model))
+    let view = RecordingOverlayView(
+      frame: container.bounds, stream: streamView, region: model.recordingRegion, pill: pill)
+    view.fullScreen = model.fullScreen
+    view.autoresizingMask = [.width, .height]
+    container.addSubview(view)
+    recordingView = view
+  }
 
   /// Let the user drag out a region of the stream; `done` gets it in stream
   /// pixels (top-left origin), or nil if cancelled.
-  func selectRegion(_ done: @escaping (CGRect?) -> Void) {
+  /// Replace the frozen picture under the selection (sharpened).
+  func updateFrozen(_ image: CGImage) {
+    regionView?.image = image
+  }
+
+  func selectRegion(frozen: CGImage? = nil, _ done: @escaping (CGRect?) -> Void) {
     guard regionView == nil, let window, let container = window.contentView,
       let streamView, let (video, pixels) = streamView.videoFrame()
     else { return }
     streamView.setPointerLock(false)
     let rect = streamView.convert(video, to: container)
     let view = RegionSelectView(frame: container.bounds, video: rect, videoPixels: pixels)
+    view.image = frozen
     view.autoresizingMask = [.width, .height]
     let end: (CGRect?) -> Void = { [weak self, weak view] region in
       guard let self, let view, self.regionView === view else { return }
@@ -388,9 +422,12 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     let controlsView = NSHostingView(rootView: ToolbarControls().environmentObject(model))
     controls.view = controlsView
     window.addTitlebarAccessoryViewController(controls)
-    // Its width follows the buttons (the display picker comes and goes).
+    // Its width follows its contents (the display picker and the recording
+    // timer come and go).
     model.$displays
       .map { $0.count > 1 }
+      .combineLatest(model.$recordingSince.map { $0 != nil })
+      .map { "\($0)\($1)" }
       .removeDuplicates()
       .receive(on: DispatchQueue.main)
       .sink { [weak controlsView] _ in
@@ -558,6 +595,11 @@ final class RegionSelectView: NSView {
   private var start: NSPoint?
   private var current: NSPoint?
   var finish: ((CGRect?) -> Void)?
+  /// The stream frozen when selection started, drawn under the selection
+  /// so nothing moves while choosing.
+  var image: CGImage? {
+    didSet { needsDisplay = true }
+  }
 
   init(frame: NSRect, video: CGRect, videoPixels: CGSize) {
     self.video = video
@@ -610,6 +652,12 @@ final class RegionSelectView: NSView {
   override func rightMouseDown(with event: NSEvent) { finish?(nil) }
 
   override func draw(_ dirtyRect: NSRect) {
+    if let image, let cg = NSGraphicsContext.current?.cgContext {
+      NSColor.black.setFill()
+      bounds.fill()
+      cg.interpolationQuality = .high
+      cg.draw(image, in: video)
+    }
     NSColor.black.withAlphaComponent(0.35).setFill()
     let dim = NSBezierPath(rect: bounds)
     if let r = selection {
@@ -646,5 +694,89 @@ final class RegionSelectView: NSView {
       NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2).fill()
       hint.draw(at: NSPoint(x: box.minX + 12, y: box.minY + 6), withAttributes: attrs)
     }
+  }
+}
+
+/// Over the stream while recording. A region: everything else dimmed, its
+/// edge outlined. The whole stream: nothing (the toolbar shows it), but in
+/// full screen a small pill at the bottom. Clicks go through to the stream,
+/// except on the pill.
+final class RecordingOverlayView: NSView {
+  private weak var stream: StreamView?
+  /// Stream pixels, top-left origin; nil = all of it.
+  private let region: CGRect?
+  private let pill: NSView
+  var fullScreen = false {
+    didSet { needsLayout = true }
+  }
+
+  init(frame: NSRect, stream: StreamView, region: CGRect?, pill: NSView) {
+    self.stream = stream
+    self.region = region
+    self.pill = pill
+    super.init(frame: frame)
+    addSubview(pill)
+  }
+
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    needsLayout = true
+  }
+
+  /// The recorded part, in this view's coordinates.
+  private func hole() -> CGRect? {
+    guard let stream, let (video, pixels) = stream.videoFrame() else { return nil }
+    let v = stream.convert(video, to: self)
+    guard let region else { return v }
+    let sx = v.width / pixels.width
+    let sy = v.height / pixels.height
+    return CGRect(
+      x: v.minX + region.minX * sx, y: v.maxY - region.maxY * sy, width: region.width * sx,
+      height: region.height * sy)
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard !pill.isHidden, let hit = super.hitTest(point), hit !== self else { return nil }
+    return hit
+  }
+
+  override func layout() {
+    super.layout()
+    needsDisplay = true
+    let size = pill.fittingSize
+    pill.frame.size = size
+    guard let h = hole() else {
+      pill.isHidden = true
+      return
+    }
+    pill.isHidden = region == nil && !fullScreen
+    let x = min(max(h.midX - size.width / 2, 8), bounds.width - size.width - 8)
+    let gap: CGFloat = 10
+    let y: CGFloat
+    if region == nil {
+      y = h.minY + 24
+    } else if h.minY - size.height - gap >= 8 {
+      y = h.minY - size.height - gap  // below
+    } else if h.maxY + gap + size.height <= bounds.height - 8 {
+      y = h.maxY + gap  // above
+    } else {
+      y = h.minY + gap  // inside, at the bottom
+    }
+    pill.frame.origin = NSPoint(x: x, y: y)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard region != nil, let h = hole() else { return }
+    let dim = NSBezierPath(rect: bounds)
+    dim.append(NSBezierPath(rect: h))
+    dim.windingRule = .evenOdd
+    NSColor.black.withAlphaComponent(0.45).setFill()
+    dim.fill()
+    let edge = NSBezierPath(rect: h.insetBy(dx: -1, dy: -1))
+    edge.lineWidth = 2
+    NSColor.white.withAlphaComponent(0.9).setStroke()
+    edge.stroke()
   }
 }

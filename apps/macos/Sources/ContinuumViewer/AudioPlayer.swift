@@ -48,4 +48,15 @@ final class AudioPlayer {
   func stop() {
     if engine.isRunning { engine.stop() }
   }
+
+  /// Hand every played buffer (and when it plays, mach host time) to
+  /// `handler`, e.g. a recording; nil stops.
+  func tap(_ handler: ((AVAudioPCMBuffer, UInt64) -> Void)?) {
+    guard let source else { return }
+    source.removeTap(onBus: 0)
+    guard let handler else { return }
+    source.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, when in
+      handler(buffer, when.hostTime)
+    }
+  }
 }

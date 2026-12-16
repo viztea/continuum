@@ -6,7 +6,8 @@ import QuartzCore
 ///
 /// Local hotkeys (⌃⌥⌘ + key): M controls, 1–9 display, S stats, L pointer
 /// lock, F full screen, D disconnect, A mute host audio, C clipboard sync,
-/// P screenshot (⇧ copies), R region to the clipboard (⇧ saves), 0 reset
+/// P screenshot (⇧ copies), R region to the clipboard (⇧ saves), V record
+/// (⇧ to the clipboard), B record a region (⇧ to the clipboard), 0 reset
 /// host zoom, Q quit.
 final class StreamView: NSView {
   var client: StreamClient?
@@ -179,8 +180,9 @@ final class StreamView: NSView {
       return event
     }
 
-    // Selecting a region: keys stay here; Escape cancels.
-    if selecting {
+    // Selecting a region or taking a screenshot: keys stay here; Escape
+    // cancels a selection.
+    if selecting || model?.shooting == true {
       if event.type == .keyDown, event.keyCode == 0x35 { cancelSelection?() }
       return nil
     }
@@ -199,6 +201,9 @@ final class StreamView: NSView {
       // The host compositor generates auto-repeat itself.
       if !event.isARepeat, let hid = KeyMap.hid(for: event.keyCode) {
         client.key(hid, down: true)
+        if let (text, typing) = RecordingMarks.label(event) {
+          client.marks.key(text, typing: typing)
+        }
       }
     case .keyUp:
       if let hid = KeyMap.hid(for: event.keyCode) {
@@ -241,6 +246,8 @@ final class StreamView: NSView {
     case 0x08: model.toggleClipboardSync()  // C
     case 0x23: model.takeScreenshot(toClipboard: shift)  // P (⇧: copy)
     case 0x0F: model.takeRegionScreenshot(toClipboard: !shift)  // R (⇧: save)
+    case 0x09: model.toggleRecording(toClipboard: shift)  // V (⇧: to the clipboard)
+    case 0x0B: model.toggleRecording(toClipboard: shift, region: true)  // B (⇧: clipboard)
     default: return false
     }
     return true
@@ -340,7 +347,8 @@ final class StreamView: NSView {
   }
 
   private func sendMotion(_ event: NSEvent) {
-    guard let client, let renderer, model?.phase == .streaming else { return }
+    guard let client, let renderer, model?.phase == .streaming, model?.shooting != true
+    else { return }
     if pointerLocked {
       client.moveRel(Float(event.deltaX), Float(event.deltaY))
       return
@@ -382,15 +390,17 @@ final class StreamView: NSView {
   override func mouseDown(with event: NSEvent) {
     window?.makeFirstResponder(self)
     model?.setKeyboardCaptured(true)
-    guard !overHUD(event) else { return }
+    guard !overHUD(event), model?.shooting != true else { return }
     sendMotion(event)
     client?.button(1, down: true)
+    client?.marks.click()
   }
   override func mouseUp(with event: NSEvent) { client?.button(1, down: false) }
   override func rightMouseDown(with event: NSEvent) {
     model?.setKeyboardCaptured(true)
-    guard !overHUD(event) else { return }
+    guard !overHUD(event), model?.shooting != true else { return }
     client?.button(2, down: true)
+    client?.marks.click()
   }
   override func rightMouseUp(with event: NSEvent) { client?.button(2, down: false) }
 
@@ -403,6 +413,7 @@ final class StreamView: NSView {
     }
   }
   override func otherMouseDown(with event: NSEvent) {
+    guard model?.shooting != true else { return }
     if let b = otherButton(event) { client?.button(b, down: true) }
   }
   override func otherMouseUp(with event: NSEvent) {
@@ -410,6 +421,7 @@ final class StreamView: NSView {
   }
 
   override func scrollWheel(with event: NSEvent) {
+    guard model?.shooting != true else { return }
     // macOS deltas already include this Mac's scroll direction setting.
     // Sent negated (the Wayland convention, positive = scroll down), KDE
     // scrolled the opposite way to this Mac; "Scroll in the same direction

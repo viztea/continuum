@@ -67,6 +67,33 @@ final class StreamMenu: NSObject, NSMenuDelegate {
     let saveRegion = item("Save Region…", "r", #selector(saveRegion))
     saveRegion.keyEquivalentModifierMask = Self.hot.union(.shift)
     menu.addItem(saveRegion)
+    menu.addItem(.separator())
+    if model.recordingSince != nil {
+      menu.addItem(item("Stop Recording", "v", #selector(toggleRecording)))
+    } else {
+      menu.addItem(item("Record to File", "v", #selector(toggleRecording)))
+      let clip = item("Record to Clipboard", "v", #selector(recordToClipboard))
+      clip.keyEquivalentModifierMask = Self.hot.union(.shift)
+      menu.addItem(clip)
+      menu.addItem(item("Record Region to File…", "b", #selector(recordRegion)))
+      let regionClip = item("Record Region to Clipboard…", "b", #selector(recordRegionToClipboard))
+      regionClip.keyEquivalentModifierMask = Self.hot.union(.shift)
+      menu.addItem(regionClip)
+    }
+    let options = NSMenu()
+    for (title, key, fallback) in [
+      ("Show Cursor", "recordCursor", true), ("Show Clicks", "recordClicks", false),
+      ("Show Keystrokes", "recordKeys", false), ("Include Audio", "recordAudio", true),
+    ] {
+      let i = NSMenuItem(title: title, action: #selector(toggleOption(_:)), keyEquivalent: "")
+      i.target = self
+      i.representedObject = key
+      i.state = (UserDefaults.standard.object(forKey: key) as? Bool ?? fallback) ? .on : .off
+      options.addItem(i)
+    }
+    let optionsItem = NSMenuItem(title: "Recording Options", action: nil, keyEquivalent: "")
+    optionsItem.submenu = options
+    menu.addItem(optionsItem)
     let fullScreen = model.streamWindow?.isFullScreen == true
     menu.addItem(
       item(fullScreen ? "Exit Full Screen" : "Enter Full Screen", "f", #selector(toggleFullScreen)))
@@ -92,6 +119,16 @@ final class StreamMenu: NSObject, NSMenuDelegate {
   @objc private func toggleFullScreen() { model.toggleFullScreen() }
   @objc private func resetZoom() { model.resetHostZoom() }
   @objc private func screenshot() { model.takeScreenshot() }
+  @objc private func toggleRecording() { model.toggleRecording() }
+  @objc private func toggleOption(_ sender: NSMenuItem) {
+    guard let key = sender.representedObject as? String else { return }
+    UserDefaults.standard.set(sender.state != .on, forKey: key)
+  }
+  @objc private func recordToClipboard() { model.toggleRecording(toClipboard: true) }
+  @objc private func recordRegion() { model.toggleRecording(region: true) }
+  @objc private func recordRegionToClipboard() {
+    model.toggleRecording(toClipboard: true, region: true)
+  }
   @objc private func copyScreenshot() { model.takeScreenshot(toClipboard: true) }
   @objc private func copyRegion() { model.takeRegionScreenshot(toClipboard: true) }
   @objc private func saveRegion() { model.takeRegionScreenshot(toClipboard: false) }

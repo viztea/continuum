@@ -216,6 +216,7 @@ final class AppModel: ObservableObject {
   }
 
   private func endStream() {
+    stopRecording()
     generation += 1
     statsTimer?.invalidate()
     statsTimer = nil
@@ -307,6 +308,21 @@ final class AppModel: ObservableObject {
   /// them back to this Mac.
   @Published private(set) var keyboardCaptured = true
 
+  /// Whether keys went to the host before the last click on the window's
+  /// controls (that click itself gives them back to this Mac).
+  private var capturedBeforeClick = false
+
+  func noteControlClick() {
+    capturedBeforeClick = keyboardCaptured
+  }
+
+  /// The toolbar's keyboard button: the opposite of before its click.
+  func toggleKeyboardCapture() {
+    let capture = !capturedBeforeClick
+    setKeyboardCaptured(capture)
+    if capture, let view = streamWindow?.streamView { view.window?.makeFirstResponder(view) }
+  }
+
   func setKeyboardCaptured(_ captured: Bool) {
     guard captured != keyboardCaptured else { return }
     keyboardCaptured = captured
@@ -347,71 +363,204 @@ final class AppModel: ObservableObject {
   /// Screenshot of the stream as shown (full resolution, lossless tiles
   /// included): saved as a PNG where macOS saves screenshots (the Desktop
   /// unless changed), or copied to the clipboard.
-  func takeScreenshot(toClipboard: Bool = false) {
-    capture(region: nil, toClipboard: toClipboard)
-  }
+  // MARK: recording
 
-  /// Drag out a region of the stream (Escape cancels), then copy it to the
-  /// clipboard or save it.
-  func takeRegionScreenshot(toClipboard: Bool = true) {
+  /// Recording the stream since this time (nil: not recording).
+  @Published private(set) var recordingSince: Date?
+  private var recorder: Recorder?
+
+  /// The recording in progress goes to the clipboard when it stops.
+  private var recordingToClipboard = false
+  /// The part being recorded (stream pixels, top-left origin); nil: all.
+  @Published private(set) var recordingRegion: CGRect?
+
+  /// Start recording the stream to a movie, or stop and save it. To a file
+  /// in ~/Movies, or to the clipboard (a movie file to paste into a chat or
+  /// Finder); `region`: drag out the part to record first.
+  func toggleRecording(toClipboard: Bool = false, region: Bool = false) {
+    if recorder != nil {
+      stopRecording()
+      return
+    }
     guard phase == .streaming else { return }
-    streamWindow?.selectRegion { [weak self] region in
-      guard let region else { return }
-      self?.capture(region: region, toClipboard: toClipboard)
+    if region {
+      streamWindow?.selectRegion { [weak self] rect in
+        guard let self, let rect else { return }
+        self.startRecording(toClipboard: toClipboard, crop: rect)
+      }
+    } else {
+      startRecording(toClipboard: toClipboard, crop: nil)
     }
   }
 
-  /// `region` in stream pixels (top-left origin); nil for all of it.
-  /// With lossless tiles on, first asks the host for exact pixels there and
-  /// waits (up to 3 s) until they're in, or stop coming (moving parts
-  /// never settle): the shot is sharp, not the video's compression.
-  private func capture(region: CGRect?, toClipboard: Bool) {
-    guard phase == .streaming, let client, let renderer = streamWindow?.streamView?.renderer
+  private func startRecording(toClipboard: Bool, crop: CGRect?) {
+    guard phase == .streaming, recorder == nil, let client,
+      let renderer = streamWindow?.streamView?.renderer
     else { return }
-    let tiles = UserDefaults.standard.object(forKey: "losslessTiles") as? Bool ?? true
-    guard tiles else {
-      save(region: region, toClipboard: toClipboard)
+    let size = renderer.videoSize
+    guard size.width > 0, size.height > 0 else { return }
+    let fm = FileManager.default
+    // Clipboard recordings: a temporary file (macOS clears it in a few days).
+    let folder =
+      toClipboard
+      ? fm.temporaryDirectory.appendingPathComponent("Continuum Recordings", isDirectory: true)
+      : fm.urls(for: .moviesDirectory, in: .userDomainMask).first ?? fm.homeDirectoryForCurrentUser
+    try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    let name = "Continuum \(hostName) \(Self.screenshotDate.string(from: Date())).mov"
+      .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
+    do {
+      let r = try Recorder(
+        url: folder.appendingPathComponent(name), width: Int(size.width),
+        height: Int(size.height), crop: crop,
+        options: {
+          var o = RecordingOptions.current
+          o.audio = o.audio && !audioMuted
+          return o
+        }(), marks: client.marks)
+      recorder = r
+      recordingToClipboard = toClipboard
+      recordingRegion = crop
+      client.record(to: r)
+      recordingSince = Date()
+      showToast(toClipboard ? "Recording to the clipboard" : "Recording")
+    } catch {
+      NSLog("continuum: recording failed: \(error)")
+      showToast("Couldn't start recording")
+    }
+  }
+
+  func stopRecording(reason: String? = nil) {
+    guard let r = recorder else { return }
+    recorder = nil
+    recordingSince = nil
+    recordingRegion = nil
+    client?.record(to: nil)
+    let folder = r.url.deletingLastPathComponent().lastPathComponent
+    let toClipboard = recordingToClipboard
+    r.finish { [weak self] ok in
+      MainActor.assumeIsolated {
+        if ok, toClipboard {
+          let pb = NSPasteboard.general
+          pb.clearContents()
+          pb.writeObjects([r.url as NSURL])
+        }
+        let what =
+          !ok
+          ? "Couldn't save the recording"
+          : toClipboard ? "Recording copied" : "Recording saved to \(folder)"
+        self?.showToast(reason.map { "\($0). \(what)" } ?? what)
+      }
+    }
+  }
+
+  /// A screenshot is being taken: mouse and keys aren't sent to the host
+  /// meanwhile, so nothing there moves under it.
+  @Published private(set) var shooting = false
+
+  func takeScreenshot(toClipboard: Bool = false) {
+    guard phase == .streaming, !shooting else { return }
+    shooting = true
+    showToast("Sharpening…")
+    sharpImage { [weak self] image in
+      guard let self else { return }
+      self.shooting = false
+      self.output(image, region: nil, toClipboard: toClipboard)
+    }
+  }
+
+  /// Drag out a region of a still picture of the stream (Escape cancels),
+  /// then copy it to the clipboard or save it. The picture freezes when
+  /// selection starts and sharpens in place once lossless tiles are in.
+  func takeRegionScreenshot(toClipboard: Bool = true) {
+    guard phase == .streaming, !shooting, let window = streamWindow,
+      let frozen = window.streamView?.renderer?.snapshot()
+    else { return }
+    shooting = true
+    let shot = RegionShot(image: frozen)
+    sharpImage { [weak self, weak window] sharp in
+      if let sharp {
+        shot.image = sharp
+        window?.updateFrozen(sharp)
+      }
+      shot.sharp = true
+      if let region = shot.pending {
+        self?.finishRegion(shot, region: region, toClipboard: toClipboard)
+      }
+    }
+    window.selectRegion(frozen: frozen) { [weak self] region in
+      guard let self else { return }
+      guard let region else {
+        self.shooting = false
+        return
+      }
+      if shot.sharp {
+        self.finishRegion(shot, region: region, toClipboard: toClipboard)
+      } else {
+        shot.pending = region
+        self.showToast("Sharpening…")
+      }
+    }
+  }
+
+  private func finishRegion(_ shot: RegionShot, region: CGRect, toClipboard: Bool) {
+    shooting = false
+    output(shot.image, region: region, toClipboard: toClipboard)
+  }
+
+  /// The stream as shown, at full resolution. With lossless tiles on, first
+  /// asks the host for exact pixels everywhere and waits (up to 3 s) until
+  /// they're in, or stop coming (moving parts never settle), so the shot is
+  /// sharp rather than the video's compression.
+  private func sharpImage(_ done: @escaping @MainActor (CGImage?) -> Void) {
+    guard let client, let renderer = streamWindow?.streamView?.renderer else {
+      done(nil)
+      return
+    }
+    let snap = {
+      DispatchQueue.global(qos: .userInitiated).async {
+        let image = renderer.snapshot()
+        DispatchQueue.main.async { MainActor.assumeIsolated { done(image) } }
+      }
+    }
+    guard UserDefaults.standard.object(forKey: "losslessTiles") as? Bool ?? true else {
+      snap()
       return
     }
     client.sharpenAll()
-    showToast("Sharpening…")
     let start = Date()
-    var last = renderer.tileProgress(in: region).received
+    var last = renderer.tileProgress(in: nil).received
     var lastChange = start
     func poll() {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
         guard let self, self.phase == .streaming else { return }
-        let p = renderer.tileProgress(in: region)
+        let p = renderer.tileProgress(in: nil)
         let now = Date()
         if p.received != last {
           last = p.received
           lastChange = now
         }
-        let done =
+        let settled =
           p.held >= p.total
           || now.timeIntervalSince(start) > 3
           || (now.timeIntervalSince(start) > 0.6 && now.timeIntervalSince(lastChange) > 0.4)
-        if done {
-          self.save(region: region, toClipboard: toClipboard)
-        } else {
-          poll()
-        }
+        if settled { snap() } else { poll() }
       }
     }
     poll()
   }
 
-  private func save(region: CGRect?, toClipboard: Bool) {
-    guard phase == .streaming, let renderer = streamWindow?.streamView?.renderer else { return }
+  /// Save (as macOS saves screenshots: the Desktop unless changed) or copy
+  /// `image`, cropped to `region` (stream pixels, top-left origin).
+  private func output(_ image: CGImage?, region: CGRect?, toClipboard: Bool) {
+    var image = image
+    if let region, let full = image {
+      image = full.cropping(to: region.integral)
+    }
     let name = "Continuum \(hostName) \(Self.screenshotDate.string(from: Date())).png"
       .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
     let folder = Self.screenshotFolder()
     let url = folder.appendingPathComponent(name)
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      var image = renderer.snapshot()
-      if let region, let full = image {
-        image = full.cropping(to: region.integral)
-      }
       var png: Data?
       if let image {
         let data = NSMutableData()
@@ -484,6 +633,9 @@ final class AppModel: ObservableObject {
     statsTimer = Timer.scheduledTimer(withTimeInterval: log ? 1 : 0.5, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, let client = self.client else { return }
+        if self.recorder?.sizeChanged == true {
+          self.stopRecording(reason: "The picture changed size")
+        }
         if self.hudVisible || !self.fullScreen {
           let t = (client.targetMbps() * 10).rounded() / 10
           if t != self.targetMbps { self.targetMbps = t }
@@ -529,4 +681,14 @@ final class AppModel: ObservableObject {
       UserDefaults.standard.set(data, forKey: Self.recentsKey)
     }
   }
+}
+
+/// A region screenshot in progress: the frozen picture (sharpened once the
+/// tiles are in) and a selection waiting for that.
+@MainActor
+private final class RegionShot {
+  var image: CGImage
+  var sharp = false
+  var pending: CGRect?
+  init(image: CGImage) { self.image = image }
 }

@@ -25,6 +25,10 @@ final class StreamClient {
   private let decoder = VideoDecoder()
   private var raw: OpaquePointer?
   private var audio: AudioPlayer?
+  private var recorder: Recorder?
+  /// The host cursor, clicks and keys, for recordings.
+  let marks = RecordingMarks()
+  private let recorderLock = NSLock()
 
   private let lock = NSLock()
   private var frames: UInt32 = 0
@@ -99,11 +103,13 @@ final class StreamClient {
         else { return }
         let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
         let hot = CGPoint(x: Int(s.hot_x), y: Int(s.hot_y))
+        me.marks.setCursor(image, hotspot: hot)
         DispatchQueue.main.async { me.onCursorShape?(image, hot) }
       },
-      on_cursor_state: { ctx, _, visible, _, _ in
+      on_cursor_state: { ctx, _, visible, x, y in
         guard let ctx else { return }
         let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+        me.marks.setCursor(visible: visible, x: x, y: y)
         DispatchQueue.main.async { me.onCursorVisible?(visible) }
       },
       on_clipboard: { ctx, kind, data, len in
@@ -134,7 +140,20 @@ final class StreamClient {
     return raw != nil
   }
 
+  /// Frames (and host audio, if playing) go to `recorder` too; nil stops.
+  func record(to recorder: Recorder?) {
+    recorderLock.lock()
+    self.recorder = recorder
+    recorderLock.unlock()
+    if let recorder {
+      audio?.tap { buffer, time in recorder.append(buffer, hostTime: time) }
+    } else {
+      audio?.tap(nil)
+    }
+  }
+
   func stop() {
+    record(to: nil)
     // The audio render thread reads through `raw`: stop it first.
     audio?.stop()
     audio = nil
@@ -199,6 +218,10 @@ final class StreamClient {
       lock.unlock()
     }
     renderer.submit(out.pixelBuffer, captureLocalUs: capture)
+    recorderLock.lock()
+    let rec = recorder
+    recorderLock.unlock()
+    rec?.append(out.pixelBuffer)
     cn_report_decode_time(raw, out.decodeMicros)
 
     lock.lock()

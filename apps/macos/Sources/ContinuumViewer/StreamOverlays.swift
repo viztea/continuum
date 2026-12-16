@@ -90,6 +90,15 @@ struct StreamControls: View {
         model.togglePointerLock()
       }
       HUDButton(
+        systemImage: model.keyboardCaptured ? "keyboard.fill" : "keyboard",
+        help: model.keyboardCaptured
+          ? "Keys go to the host: click to keep them on this Mac (or click the toolbar)"
+          : "Keys stay on this Mac: click to send them to the host (or click the stream)",
+        active: model.keyboardCaptured
+      ) {
+        model.toggleKeyboardCapture()
+      }
+      HUDButton(
         systemImage: model.audioMuted ? "speaker.slash" : "speaker.wave.2",
         help: model.audioMuted ? "Unmute host audio (⌃⌥⌘A)" : "Mute host audio (⌃⌥⌘A)",
         active: model.audioMuted
@@ -124,6 +133,35 @@ struct StreamControls: View {
       .menuIndicator(.hidden)
       .frame(width: 30, height: 28)
       .help("Screenshot of the stream")
+      if model.recordingSince == nil {
+        Menu {
+          Button("Record to File  ⌃⌥⌘V") { model.toggleRecording() }
+          Button("Record to Clipboard  ⌃⌥⇧⌘V") { model.toggleRecording(toClipboard: true) }
+          Divider()
+          Button("Record Region to File…  ⌃⌥⌘B") { model.toggleRecording(region: true) }
+          Button("Record Region to Clipboard…  ⌃⌥⇧⌘B") {
+            model.toggleRecording(toClipboard: true, region: true)
+          }
+          Divider()
+          RecordingOptionToggles()
+        } label: {
+          Image(systemName: "record.circle")
+            .font(.system(size: 13, weight: .medium))
+            .frame(width: 30, height: 28)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .frame(width: 30, height: 28)
+        .help("Record the stream")
+      } else {
+        HUDButton(
+          systemImage: "stop.circle.fill", help: "Stop recording and save (⌃⌥⌘V)", tint: .red
+        ) {
+          model.stopRecording()
+        }
+      }
       HUDButton(
         systemImage: model.fullScreen
           ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
@@ -172,13 +210,17 @@ struct ToolbarControls: View {
 
   var body: some View {
     HStack(spacing: 10) {
-      Image(systemName: model.keyboardCaptured ? "keyboard.fill" : "keyboard")
-        .font(.system(size: 13))
-        .foregroundStyle(model.keyboardCaptured ? Color.accentColor : Color.secondary)
-        .help(
-          model.keyboardCaptured
-            ? "Keys go to the host. Click the toolbar to keep them on this Mac."
-            : "Keys stay on this Mac. Click the stream to send them to the host.")
+      if let since = model.recordingSince {
+        TimelineView(.periodic(from: since, by: 1)) { context in
+          let s = max(Int(context.date.timeIntervalSince(since)), 0)
+          Label(
+            String(format: "%d:%02d", s / 60, s % 60), systemImage: "record.circle.fill"
+          )
+          .font(.system(size: 11, weight: .semibold, design: .monospaced))
+          .foregroundStyle(.red)
+        }
+        .help("Recording (⌃⌥⌘V stops)")
+      }
       Button {
         model.showStats.toggle()
       } label: {
@@ -417,5 +459,52 @@ struct StreamToast: View {
     }
     .animation(.easeOut(duration: 0.2), value: model.toast)
     .preferredColorScheme(.dark)
+  }
+}
+
+/// Recording options, as checkable menu items.
+struct RecordingOptionToggles: View {
+  @AppStorage("recordCursor") private var cursor = true
+  @AppStorage("recordClicks") private var clicks = false
+  @AppStorage("recordKeys") private var keys = false
+  @AppStorage("recordAudio") private var audio = true
+
+  var body: some View {
+    Toggle("Show Cursor", isOn: $cursor)
+    Toggle("Show Clicks", isOn: $clicks)
+    Toggle("Show Keystrokes", isOn: $keys)
+    Toggle("Include Audio", isOn: $audio)
+  }
+}
+
+/// Over a recording: a red dot, how long, and Stop.
+struct RecordingPill: View {
+  @EnvironmentObject var model: AppModel
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Circle().fill(.red).frame(width: 8, height: 8)
+      if let since = model.recordingSince {
+        TimelineView(.periodic(from: since, by: 1)) { context in
+          let s = max(Int(context.date.timeIntervalSince(since)), 0)
+          Text(String(format: "%d:%02d", s / 60, s % 60))
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+        }
+      }
+      Button("Stop") { model.stopRecording() }
+        .buttonStyle(.borderless)
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(.red))
+    }
+    .foregroundStyle(.white)
+    .padding(.leading, 12)
+    .padding(.trailing, 5)
+    .padding(.vertical, 5)
+    .background(Capsule().fill(.black.opacity(0.75)))
+    .overlay(Capsule().strokeBorder(.white.opacity(0.15)))
+    .fixedSize()
   }
 }
