@@ -78,6 +78,29 @@ away:
 open apps/macos/Continuum.app --args 192.168.1.20:9870
 ```
 
+A stream window's toolbar has the host and display, a live summary
+(click it for stats) and the controls. Keys go to the host once you click
+the stream; clicking the toolbar, or its keyboard button, keeps them on
+the Mac. With pointer lock on, the host's cursor is still drawn wherever
+the host shows one (on a desktop, not in a game that hides it).
+
+**Screenshots** (the camera button, the Stream menu or ⌃⌥⌘P / ⌃⌥⌘R)
+save to where macOS saves screenshots, the Desktop unless changed, or
+copy to the clipboard. With exact pixels for still regions on, the host
+first sends exact pixels for the whole screen, so text is sharp. For a
+region, the picture freezes while you drag one out (Escape cancels), and
+nothing is sent to the host until the shot is taken.
+
+**Recording** (the record button, the Stream menu or ⌃⌥⌘V / ⌃⌥⌘B) makes
+a movie of the stream or a region: HEVC from the Mac's encoder, with the
+host audio in AAC. It goes to Movies, or to the clipboard as a movie file
+to paste into Finder or a chat. While a region is recorded, the rest of
+the stream is dimmed, with the time and Stop beside it (none of that is
+in the movie). The record menu's options draw the host cursor (on by
+default), clicks and keys pressed into the movie, and leave the audio
+out. A recording stops when you switch to a display of another size, or
+disconnect, and keeps what it has.
+
 Full screen is edge to edge by default, covering the notch strip, with the
 menu bar and Dock hidden. It shows frames about 8 ms after they're
 decoded, against 25–68 ms in a window.

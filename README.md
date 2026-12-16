@@ -1,12 +1,11 @@
 # Continuum
 
-A local-first remote desktop built for very low latency. Use the computer
-next to you, or across the house, from your Mac or Linux PC as if you were
-sitting at it.
+A low-latency remote desktop for computers on your local network, viewed
+from a Mac or a Linux PC.
 
-There are no accounts, cloud services or relays. Hosts announce themselves
-on your network, each side recognises the other by a pinned key, and video
-travels over an encrypted UDP transport with forward error correction.
+It doesn't use accounts, cloud services or relays. Hosts announce
+themselves on the network, each side checks the other against a pinned
+key, and video goes over encrypted UDP with forward error correction.
 
 | | View from | Host |
 |---|---|---|
@@ -14,23 +13,26 @@ travels over an encrypted UDP transport with forward error correction.
 | **macOS** 14+ | the Mac app | the Mac app, or the command line |
 | Windows | | planned |
 
-## Highlights
+## Features
 
-- **Fast.** In full screen, frames reach the display about 2 ms (Linux) or
-  8 ms (Mac) after they're decoded. On an NVIDIA host, frames go from
-  capture to the encoder without leaving the GPU (about 2.5 ms per 1440p
-  frame).
-- **Sharp.** Once the screen settles, changed areas are re-encoded at higher
-  quality, then replaced by their exact pixels.
-- **Resilient.** Forward error correction repairs most losses, the stream
-  recovers without waiting for a keyframe (NVIDIA), and the bitrate adapts
-  to the network.
-- **One app to view and host,** on the Mac and on Linux. It runs in the
-  menu bar or the tray, and can start at login.
-- **Virtual display (KDE).** Stream a display sized to your window, even
-  with the PC's monitors off.
-- Audio, two-way clipboard (text and images), multiple displays, pointer
-  lock for games.
+- In full screen, frames are on the display about 2 ms (Linux) or 8 ms
+  (Mac) after the viewer decodes them. On an NVIDIA host, frames stay on the GPU
+  from capture to the encoder (about 2.5 ms per 1440p frame).
+- Once part of the screen stops changing, the host re-encodes it at
+  higher quality, then sends its exact pixels.
+- Forward error correction repairs most packet loss, the stream recovers
+  without a keyframe (NVIDIA), and the host adjusts the bitrate to the
+  network.
+- The same app views and hosts, on the Mac and on Linux. It runs in the
+  menu bar or the tray and can start at login.
+- On KDE, a virtual display sized to the viewer's window, even with the
+  PC's monitors off.
+- The Mac app takes screenshots and recordings of the stream or a region,
+  to a file or the clipboard. Screenshots use exact pixels from the host.
+  Recordings include host audio, and can show the cursor, clicks and keys
+  pressed.
+- Audio, two-way clipboard (text and images), multiple displays, and
+  pointer lock for games.
 
 ## Getting started
 
@@ -83,40 +85,49 @@ virtual display and hosting on a Mac.
 
 ## While streaming
 
-Move the pointer to the top edge of a stream window for its controls. The
-shortcuts stay on the viewer:
+On the Mac, a stream window's controls are in its toolbar; in full screen,
+and on Linux, move the pointer to the top edge for them. On the Mac, keys
+go to the host after you click the stream, and stay on the Mac after you
+click the toolbar. The viewer handles these shortcuts and doesn't send
+them to the host:
 
 | Mac | Linux | |
 |---|---|---|
 | ⌃⌥⌘F | Ctrl+Alt+Shift+F | Full screen |
-| ⌃⌥⌘1–9 | Ctrl+Alt+Shift+1–9 | Switch display |
+| ⌃⌥⌘1 to 9 | Ctrl+Alt+Shift+1 to 9 | Switch display |
 | ⌃⌥⌘M | Ctrl+Alt+Shift+M | Show controls |
 | ⌃⌥⌘S | Ctrl+Alt+Shift+S | Stats (latency, bitrate, loss) |
 | ⌃⌥⌘L | Ctrl+Alt+Shift+L | Pointer lock |
 | ⌃⌥⌘A | Ctrl+Alt+Shift+A | Mute host audio |
 | ⌃⌥⌘C | Ctrl+Alt+Shift+C | Clipboard sync |
 | ⌃⌥⌘0 | Ctrl+Alt+Shift+0 | Reset the host's desktop zoom |
+| ⌃⌥⌘P | | Screenshot to a file, or with ⇧ to the clipboard |
+| ⌃⌥⌘R | | Screenshot of a region to the clipboard, or with ⇧ to a file |
+| ⌃⌥⌘V | | Start recording to a file, or with ⇧ to the clipboard. Press again to stop |
+| ⌃⌥⌘B | | Start recording a region to a file, or with ⇧ to the clipboard |
 | ⌃⌥⌘D | Ctrl+Alt+Shift+D | Disconnect |
 
-**Full screen is fastest:** the desktop doesn't composite the window, so
-frames show up to a refresh or more sooner than in a window.
+Full screen has the lowest latency. The desktop doesn't composite a full
+screen window, so frames show a refresh or more sooner than in a window.
 
 ## Troubleshooting
 
-- **"… isn't paired yet":** see [Pairing](#pairing).
-- **A Mac host can't be seen or controlled:** it's missing Screen Recording
-  or Accessibility. Settings → Hosting shows which.
-- **The host doesn't start:** open Host Log from the menu bar or tray item.
+- If the viewer says "… isn't paired yet", pair it with the host first
+  (see [Pairing](#pairing)).
+- If you can't see or control a Mac host, it's missing the Screen
+  Recording or Accessibility permission. Settings → Hosting shows which.
+- If the host doesn't start, open Host Log from the menu bar or tray item.
 
-More in the [guide](docs/GUIDE.md#troubleshooting).
+The [guide](docs/GUIDE.md#troubleshooting) has more.
 
 ## More
 
-- [User guide](docs/GUIDE.md): the apps in detail, hosting, host options,
-  performance.
-- [Development](docs/DEVELOPMENT.md): layout, tests, test tools.
-- [Architecture](docs/ARCHITECTURE.md): the design, and the measurements
-  behind each decision.
+- The [user guide](docs/GUIDE.md) covers the apps in detail, hosting,
+  host options and performance.
+- [Development](docs/DEVELOPMENT.md) covers the repository layout, tests
+  and test tools.
+- [Architecture](docs/ARCHITECTURE.md) describes the design and the
+  measurements behind it.
 
 Licensed under the MPL 2.0 (declared in `Cargo.toml`; there's no LICENSE
 file yet).

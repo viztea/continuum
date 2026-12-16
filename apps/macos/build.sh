@@ -15,7 +15,9 @@ CONTINUUM_RUST_PROFILE="$profile" swift build -c "$profile"
 
 app=Continuum.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# The icon: icon/make-icon.swift draws it (run it after changing the design).
+cp icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 # SwiftPM records the deployment target as the SDK version (sdk 14.0), and
 # macOS then gives the app its pre-Liquid Glass look (flat sidebars, borderless
 # toolbars). Record the SDK it was really built with; it still runs on 14.
@@ -29,6 +31,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>Continuum</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>dev.continuum.viewer</string>
   <key>CFBundleName</key><string>Continuum</string>
   <key>CFBundlePackageType</key><string>APPL</string>
