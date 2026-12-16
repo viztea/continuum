@@ -19,7 +19,7 @@ mkdir -p "$app/Contents/MacOS"
 # SwiftPM records the deployment target as the SDK version (sdk 14.0), and
 # macOS then gives the app its pre-Liquid Glass look (flat sidebars, borderless
 # toolbars). Record the SDK it was really built with; it still runs on 14.
-sdk="$(xcrun --show-sdk-version)"
+sdk="$(xcrun --sdk macosx --show-sdk-version)"
 xcrun vtool -set-build-version macos 14.0 "$sdk" -replace \
   -output "$app/Contents/MacOS/Continuum" ".build/$profile/ContinuumViewer"
 cp "../../target/$profile/continuum-host" "$app/Contents/MacOS/continuum-host"
