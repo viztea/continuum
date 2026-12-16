@@ -1,53 +1,92 @@
 import AppKit
+import Combine
 import SwiftUI
 
-/// The main window: a compact list of hosts on the window background, with
-/// a toolbar for connecting by address, refreshing discovery, settings and
-/// quitting. Streams open in their own window.
+/// The main window, laid out like Apple's own: a sidebar (All Hosts, This
+/// Network, Recents) and a gallery of host tiles, each showing the last
+/// frame seen from that host. A toolbar switches between icons and a list,
+/// connects by address and searches. Streams open in their own window.
 @MainActor
 final class HomeWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
   private let model: AppModel
+  let state = HomeState()
+  private var viewMode: NSToolbarItemGroup?
+  private var watchers: Set<AnyCancellable> = []
 
   init(model: AppModel) {
     self.model = model
-    let host = NSHostingController(rootView: HomeView().environmentObject(model))
-    // SwiftUI's .navigationTitle sets the window title and subtitle. The
-    // toolbar is AppKit's: bordered items get Liquid Glass capsules on
-    // macOS 26+ (SwiftUI's bridged toolbar items come out borderless).
-    host.sceneBridgingOptions = [.title]
-    let window = NSWindow(contentViewController: host)
-    // Fixed size: wide enough for the title and both toolbar groups, not
-    // wider. Not resizable.
-    window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+    let split = NSSplitViewController()
+    let sidebarHost = NSHostingController(
+      rootView: HomeSidebar(discovery: model.discovery).environmentObject(model).environmentObject(state))
+    sidebarHost.sizingOptions = []
+    let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
+    sidebar.minimumThickness = 170
+    sidebar.maximumThickness = 260
+    sidebar.canCollapse = true
+    let galleryHost = NSHostingController(
+      rootView: HomeGallery(discovery: model.discovery).environmentObject(model).environmentObject(state))
+    galleryHost.sizingOptions = []
+    let gallery = NSSplitViewItem(viewController: galleryHost)
+    gallery.minimumThickness = 360
+    split.addSplitViewItem(sidebar)
+    split.addSplitViewItem(gallery)
+    split.splitView.autosaveName = "ContinuumHomeSplit"
+
+    let window = NSWindow(contentViewController: split)
+    window.title = "Continuum"
+    window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
     window.toolbarStyle = .unified
-    window.titlebarAppearsTransparent = true
     window.isReleasedWhenClosed = false
-    window.center()
-    // Remember where it was, but always at the fixed size.
-    window.setFrameAutosaveName("ContinuumHomeWindow")
-    window.setContentSize(Self.size)
+    window.contentMinSize = NSSize(width: 580, height: 360)
+    if !window.setFrameUsingName("ContinuumHome") {
+      window.setContentSize(NSSize(width: 780, height: 520))
+      window.center()
+    }
+    window.setFrameAutosaveName("ContinuumHome")
     super.init(window: window)
     window.delegate = self
+
     let toolbar = NSToolbar(identifier: "ContinuumHome")
     toolbar.delegate = self
     toolbar.displayMode = .iconOnly
     toolbar.allowsUserCustomization = false
     window.toolbar = toolbar
+
+    // Subtitle: what's happening, or how many hosts are around.
+    Publishers.CombineLatest3(model.$phase, model.$hostName, model.discovery.$hosts)
+      .sink { [weak window] phase, name, hosts in
+        let name = name.replacingOccurrences(of: ":9870", with: "")
+        window?.subtitle =
+          switch phase {
+          case .connecting: "Connecting to \(name)…"
+          case .streaming: "Streaming \(name)"
+          case .home:
+            switch hosts.count {
+            case 0: "Looking for hosts"
+            case 1: "1 host on this network"
+            default: "\(hosts.count) hosts on this network"
+            }
+          }
+      }
+      .store(in: &watchers)
+    state.$asList
+      .sink { [weak self] list in self?.viewMode?.selectedIndex = list ? 1 : 0 }
+      .store(in: &watchers)
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-  static let size = NSSize(width: 440, height: 600)
-
   // MARK: toolbar
 
-  private enum Item: String, CaseIterable {
-    case connect, refresh, settings, quit
-    var id: NSToolbarItem.Identifier { .init("continuum.\(rawValue)") }
-  }
+  private static let viewModeID = NSToolbarItem.Identifier("continuum.viewMode")
+  private static let connectID = NSToolbarItem.Identifier("continuum.connect")
+  private static let searchID = NSToolbarItem.Identifier("continuum.search")
 
   func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [.flexibleSpace, Item.connect.id, Item.refresh.id, .space, Item.settings.id, Item.quit.id]
+    [
+      .toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace,
+      Self.viewModeID, Self.connectID, Self.searchID,
+    ]
   }
 
   func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -58,33 +97,54 @@ final class HomeWindowController: NSWindowController, NSWindowDelegate, NSToolba
     _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
     willBeInsertedIntoToolbar flag: Bool
   ) -> NSToolbarItem? {
-    guard let item = Item.allCases.first(where: { $0.id == id }) else { return nil }
-    let (label, symbol, tip, action): (String, String, String, Selector) =
-      switch item {
-      case .connect: ("Connect", "plus", "Connect to a host by name or address", #selector(connect))
-      case .refresh: ("Refresh", "arrow.clockwise", "Look for hosts on this network again", #selector(refresh))
-      case .settings: ("Settings", "gearshape", "Settings", #selector(settings))
-      case .quit: ("Quit", "power", "Quit Continuum", #selector(quit))
-      }
-    let t = NSToolbarItem(itemIdentifier: id)
-    t.label = label
-    t.toolTip = tip
-    t.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-    t.isBordered = true
-    t.target = self
-    t.action = action
-    return t
+    switch id {
+    case Self.viewModeID:
+      let group = NSToolbarItemGroup(
+        itemIdentifier: id,
+        images: [
+          NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "Icons")!,
+          NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "List")!,
+        ],
+        selectionMode: .selectOne, labels: ["Icons", "List"], target: self,
+        action: #selector(viewModeChanged(_:)))
+      group.label = "View"
+      group.toolTip = "Show hosts as icons or a list"
+      group.selectedIndex = state.asList ? 1 : 0
+      viewMode = group
+      return group
+    case Self.connectID:
+      let item = NSToolbarItem(itemIdentifier: id)
+      item.label = "Connect"
+      item.toolTip = "Connect to a host by name or address"
+      item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Connect")
+      item.isBordered = true
+      item.target = self
+      item.action = #selector(connect)
+      return item
+    case Self.searchID:
+      let item = NSSearchToolbarItem(itemIdentifier: id)
+      item.searchField.placeholderString = "Search"
+      item.searchField.sendsSearchStringImmediately = true
+      item.searchField.target = self
+      item.searchField.action = #selector(search(_:))
+      return item
+    default:
+      return nil
+    }
   }
 
-  @objc private func connect() { model.askAddress = true }
-
-  @objc private func refresh() {
-    model.discovery.stop()
-    model.discovery.start()
+  @objc private func viewModeChanged(_ sender: NSToolbarItemGroup) {
+    state.asList = sender.selectedIndex == 1
   }
 
-  @objc private func settings() { SettingsWindowController.shared.show() }
-  @objc private func quit() { NSApp.terminate(nil) }
+  @objc private func search(_ sender: NSSearchField) {
+    state.search = sender.stringValue
+  }
+
+  @objc func connect() {
+    show()
+    model.askAddress = true
+  }
 
   func show() {
     showWindow(nil)
@@ -93,44 +153,144 @@ final class HomeWindowController: NSWindowController, NSWindowDelegate, NSToolba
   }
 }
 
-struct HomeView: View {
-  @EnvironmentObject var model: AppModel
+// MARK: - State
 
-  var body: some View {
-    HostList(discovery: model.discovery)
-      .onAppear { model.discovery.start() }
+/// What the main window shows: the sidebar section, search, layout and the
+/// selected host.
+@MainActor
+final class HomeState: ObservableObject {
+  enum Section: String, CaseIterable, Identifiable {
+    case all, network, recents
+    var id: String { rawValue }
+    var title: String {
+      switch self {
+      case .all: "All Hosts"
+      case .network: "This Network"
+      case .recents: "Recents"
+      }
+    }
+    var symbol: String {
+      switch self {
+      case .all: "square.grid.2x2"
+      case .network: "network"
+      case .recents: "clock"
+      }
+    }
+  }
+
+  @Published var section: Section? = .all
+  @Published var search = ""
+  @Published var asList = UserDefaults.standard.bool(forKey: "homeAsList") {
+    didSet { UserDefaults.standard.set(asList, forKey: "homeAsList") }
+  }
+  @Published var selection: String?
+  @Published var info: HostItem?
+  @Published var renaming: HostItem?
+}
+
+/// A host as the main window shows it: found on the network, remembered,
+/// or both.
+struct HostItem: Identifiable, Hashable {
+  let name: String
+  var found: Discovery.Host?
+  var recent: RecentHost?
+
+  var id: String { name }
+  var online: Bool { found != nil }
+  var title: String { name.replacingOccurrences(of: ":9870", with: "") }
+  var address: String? { recent.map { $0.address.replacingOccurrences(of: ":9870", with: "") } }
+  var fingerprint: String? { found?.fingerprint ?? recent?.fingerprint }
+  var detail: String { online ? "On this network" : address ?? "" }
+
+  /// Hosts on the network first (by name), then remembered ones (latest
+  /// first).
+  @MainActor
+  static func all(_ discovery: Discovery, _ recents: [RecentHost]) -> [HostItem] {
+    var items = discovery.hosts.map { h in
+      HostItem(name: h.name, found: h, recent: recents.first { $0.name == h.name })
+    }
+    for r in recents where !items.contains(where: { $0.name == r.name }) {
+      items.append(HostItem(name: r.name, recent: r))
+    }
+    return items
   }
 }
 
-private struct HostList: View {
+// MARK: - Sidebar
+
+private struct HomeSidebar: View {
   @EnvironmentObject var model: AppModel
+  @EnvironmentObject var state: HomeState
   @ObservedObject var discovery: Discovery
 
-  /// Recents that aren't also on the network right now.
-  private var recents: [RecentHost] {
-    model.recents.filter { r in !discovery.hosts.contains { $0.name == r.name } }
+  var body: some View {
+    let items = HostItem.all(discovery, model.recents)
+    List(selection: $state.section) {
+      Section("Hosts") {
+        ForEach(HomeState.Section.allCases) { section in
+          Label(section.title, systemImage: section.symbol)
+            .badge(count(section, items))
+            .tag(section)
+        }
+      }
+    }
+    .listStyle(.sidebar)
+    // A section is always selected (clicking empty space would clear it).
+    .onChange(of: state.section) { old, new in
+      if new == nil { state.section = old ?? .all }
+    }
+  }
+
+  private func count(_ section: HomeState.Section, _ items: [HostItem]) -> Int {
+    switch section {
+    case .all: items.count
+    case .network: items.filter(\.online).count
+    case .recents: items.filter { $0.recent != nil }.count
+    }
+  }
+}
+
+// MARK: - Gallery
+
+private struct HomeGallery: View {
+  @EnvironmentObject var model: AppModel
+  @EnvironmentObject var state: HomeState
+  @ObservedObject var discovery: Discovery
+  @State private var columns = 1
+
+  private static let tileWidth: CGFloat = 190
+  private static let spacing: CGFloat = 20
+
+  private var items: [HostItem] {
+    let all = HostItem.all(discovery, model.recents)
+    let shown: [HostItem] =
+      switch state.section ?? .all {
+      case .all: all
+      case .network: all.filter(\.online)
+      case .recents:
+        model.recents.compactMap { r in all.first { $0.name == r.name } }
+      }
+    let query = state.search.trimmingCharacters(in: .whitespaces)
+    guard !query.isEmpty else { return shown }
+    return shown.filter {
+      $0.title.localizedCaseInsensitiveContains(query)
+        || ($0.address ?? "").localizedCaseInsensitiveContains(query)
+    }
   }
 
   var body: some View {
-    ZStack {
-      Color(nsColor: .windowBackgroundColor).ignoresSafeArea()
-      if discovery.hosts.isEmpty && recents.isEmpty {
-        emptyState
+    let items = self.items
+    Group {
+      if items.isEmpty {
+        empty
+      } else if state.asList {
+        list(items)
       } else {
-        list
+        grid(items)
       }
     }
-    .safeAreaInset(edge: .top, spacing: 0) {
-      if let error = model.error {
-        ErrorBanner(text: error) { withAnimation { model.error = nil } }
-          .padding(.horizontal, 14)
-          .padding(.top, 6)
-          .transition(.move(edge: .top).combined(with: .opacity))
-      }
-    }
-    .animation(.smooth(duration: 0.25), value: model.error)
-    .navigationTitle("Continuum")
-    .navigationSubtitle(subtitle)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .onAppear { model.discovery.start() }
     .sheet(isPresented: $model.askAddress) {
       ConnectSheet(recents: model.recents) { address in
         model.askAddress = false
@@ -139,172 +299,271 @@ private struct HostList: View {
         model.askAddress = false
       }
     }
-  }
-
-  private var subtitle: String {
-    switch model.phase {
-    case .connecting: "Connecting to \(model.hostName)…"
-    case .streaming: "Streaming \(model.hostName)"
-    case .home:
-      discovery.hosts.isEmpty
-        ? "Looking for hosts"
-        : "\(discovery.hosts.count) on this network"
+    .sheet(item: $state.info) { item in
+      HostInfoSheet(item: item) { state.info = nil }
+    }
+    .sheet(item: $state.renaming) { item in
+      RenameSheet(name: item.title) { name in
+        if let recent = item.recent { model.rename(recent, to: name) }
+        state.renaming = nil
+      } cancel: {
+        state.renaming = nil
+      }
+    }
+    .alert(
+      model.errorTitle.isEmpty ? "Connection Problem" : model.errorTitle,
+      isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
+    ) {
+      Button("OK") { model.error = nil }
+    } message: {
+      Text(model.error ?? "")
     }
   }
 
-  private var list: some View {
-    // Each row is its own glass shape: grouped in a GlassEffectContainer the
-    // rows (8 pt apart, under its blend distance) pinched together into dark
-    // blobs and rims.
-    ScrollView {
-      LazyVStack(alignment: .leading, spacing: 8, pinnedViews: []) {
-        if !discovery.hosts.isEmpty {
-          SectionHeader("On this network")
-          ForEach(discovery.hosts) { host in
-            HostRow(
-              name: host.name,
-              detail: host.fingerprint.map { "Key \($0)" } ?? "Continuum host",
-              symbol: "desktopcomputer",
-              live: true,
-              connecting: model.phase == .connecting && model.hostName == host.name
-            ) {
-              model.connect(to: host)
-            }
+  // MARK: icons
+
+  private func grid(_ items: [HostItem]) -> some View {
+    GeometryReader { geo in
+      ScrollView {
+        LazyVGrid(
+          columns: [
+            GridItem(.adaptive(minimum: Self.tileWidth, maximum: 280), spacing: Self.spacing)
+          ],
+          spacing: 24
+        ) {
+          ForEach(items) { item in
+            HostTile(item: item, selected: state.selection == item.id, connecting: connecting(item))
+              .onTapGesture(count: 2) { open(item) }
+              .simultaneousGesture(TapGesture().onEnded { state.selection = item.id })
+              .contextMenu { menu(item) }
           }
         }
-        if !recents.isEmpty {
-          SectionHeader("Recent")
-            .padding(.top, discovery.hosts.isEmpty ? 0 : 10)
-          ForEach(recents) { host in
-            HostRow(
-              name: host.name.replacingOccurrences(of: ":9870", with: ""),
-              detail: host.name == host.address ? "Entered address" : host.address,
-              symbol: "clock.arrow.circlepath",
-              live: false,
-              connecting: model.phase == .connecting && model.hostName == host.name
-            ) {
-              model.connect(address: host.address, name: host.name)
-            }
-            .contextMenu {
-              Button("Forget", role: .destructive) { model.forget(host) }
-            }
-          }
-        }
+        .padding(Self.spacing)
       }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 12)
+      .contentShape(Rectangle())
+      .onTapGesture { state.selection = nil }
+      .focusable()
+      .focusEffectDisabled()
+      .onKeyPress(.return) {
+        guard let item = items.first(where: { $0.id == state.selection }) else { return .ignored }
+        open(item)
+        return .handled
+      }
+      .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { press in
+        move(press.key, in: items)
+        return .handled
+      }
+      .onAppear { columns = Self.columns(geo.size.width) }
+      .onChange(of: geo.size.width) { _, w in columns = Self.columns(w) }
     }
-    .scrollIndicators(.automatic)
   }
 
-  private var emptyState: some View {
-    VStack(spacing: 14) {
-      Image(systemName: "antenna.radiowaves.left.and.right")
-        .font(.system(size: 30, weight: .regular))
-        .symbolEffect(.variableColor.iterative, options: .repeating, isActive: discovery.failed == nil)
-        .foregroundStyle(.secondary)
-        .frame(width: 76, height: 76)
-        .liquidGlass(in: Circle(), tint: .blue.opacity(0.25))
-      VStack(spacing: 4) {
-        Text(discovery.failed == nil ? "Looking for hosts" : "Discovery unavailable")
-          .font(.title3.weight(.semibold))
-        Text(
-          discovery.failed
-            ?? "Computers running continuum-host on this network appear here."
-        )
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-        .frame(maxWidth: 260)
-      }
-      Button("Connect to Address…") { model.askAddress = true }
-        .glassButton(prominent: true)
-        .controlSize(.large)
+  /// How many tiles the adaptive grid fits in a row.
+  private static func columns(_ width: CGFloat) -> Int {
+    max(1, Int((width - spacing) / (tileWidth + spacing)))
+  }
+
+  private func move(_ key: KeyEquivalent, in items: [HostItem]) {
+    guard let current = items.firstIndex(where: { $0.id == state.selection }) else {
+      state.selection = items.first?.id
+      return
     }
-    .padding(28)
-    .liquidGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-    .padding(24)
+    let step =
+      switch key {
+      case .leftArrow: -1
+      case .rightArrow: 1
+      case .upArrow: -columns
+      default: columns
+      }
+    let next = current + step
+    if items.indices.contains(next) { state.selection = items[next].id }
+  }
+
+  // MARK: list
+
+  private func list(_ items: [HostItem]) -> some View {
+    List(selection: $state.selection) {
+      ForEach(items) { item in
+        HStack(spacing: 12) {
+          HostPicture(item: item, cornerRadius: 4)
+            .frame(width: 64, height: 40)
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+              if item.online { OnlineDot() }
+              Text(item.title).lineLimit(1)
+            }
+            Text(item.detail)
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+          Spacer()
+          if connecting(item) {
+            ProgressView().controlSize(.small)
+          } else if let date = item.recent?.lastConnected {
+            Text(date, format: .relative(presentation: .named))
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+          }
+        }
+        .padding(.vertical, 3)
+        .tag(item.id)
+      }
+    }
+    .listStyle(.inset)
+    .alternatingRowBackgrounds()
+    .contextMenu(forSelectionType: String.self) { ids in
+      if let id = ids.first, let item = items.first(where: { $0.id == id }) {
+        menu(item)
+      }
+    } primaryAction: { ids in
+      if let id = ids.first, let item = items.first(where: { $0.id == id }) { open(item) }
+    }
+  }
+
+  // MARK: shared
+
+  @ViewBuilder
+  private func menu(_ item: HostItem) -> some View {
+    Button("Connect") { open(item) }
+      .disabled(model.phase != .home)
+    Divider()
+    Button("Get Info") { state.info = item }
+    if item.recent != nil {
+      Button("Rename…") { state.renaming = item }
+    }
+    if let address = item.address {
+      Button("Copy Address") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(address, forType: .string)
+      }
+    }
+    if let recent = item.recent {
+      Divider()
+      Button("Remove from Recents") { model.forget(recent) }
+    }
+  }
+
+  private func connecting(_ item: HostItem) -> Bool {
+    model.phase == .connecting && model.hostName == item.name
+  }
+
+  private func open(_ item: HostItem) {
+    guard model.phase == .home else { return }
+    state.selection = item.id
+    if let found = item.found {
+      model.connect(to: found)
+    } else if let recent = item.recent {
+      model.connect(address: recent.address, name: recent.name)
+    }
+  }
+
+  @ViewBuilder
+  private var empty: some View {
+    if !state.search.trimmingCharacters(in: .whitespaces).isEmpty {
+      ContentUnavailableView.search(text: state.search)
+    } else if state.section == .recents {
+      ContentUnavailableView(
+        "No Recent Hosts", systemImage: "clock",
+        description: Text("Hosts you connect to appear here."))
+    } else {
+      ContentUnavailableView {
+        Label(
+          discovery.failed == nil ? "No Hosts Found" : "Discovery Unavailable",
+          systemImage: "desktopcomputer")
+      } description: {
+        Text(discovery.failed ?? "Computers running the Continuum host on this network appear here.")
+      } actions: {
+        Button("Connect to Address…") { model.askAddress = true }
+      }
+    }
   }
 }
 
-private struct SectionHeader: View {
-  let title: String
-  init(_ title: String) { self.title = title }
+// MARK: - Tiles
 
-  var body: some View {
-    Text(title)
-      .font(.subheadline.weight(.semibold))
-      .foregroundStyle(.secondary)
-      .padding(.leading, 6)
-      .padding(.bottom, 2)
-  }
-}
-
-private struct HostRow: View {
-  let name: String
-  let detail: String
-  let symbol: String
-  /// Found on the network right now (vs a remembered address).
-  let live: Bool
+private struct HostTile: View {
+  let item: HostItem
+  let selected: Bool
   let connecting: Bool
-  let action: () -> Void
-  @State private var hovering = false
 
   var body: some View {
-    Button(action: action) {
-      HStack(spacing: 12) {
-        ZStack(alignment: .bottomTrailing) {
-          // A plain tile: glass on glass (the row) renders dark lensed rims.
-          Image(systemName: symbol)
-            .font(.system(size: 17, weight: .medium))
-            .foregroundStyle(live ? .white : .secondary)
-            .frame(width: 40, height: 40)
-            .background(
-              live
-                ? AnyShapeStyle(
-                  .linearGradient(
-                    colors: [Color(red: 0.25, green: 0.55, blue: 1.0), Color(red: 0.1, green: 0.4, blue: 0.95)],
-                    startPoint: .top, endPoint: .bottom))
-                : AnyShapeStyle(.quaternary),
-              in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-          if live {
-            Circle()
-              .fill(.green)
-              .frame(width: 9, height: 9)
-              .overlay(Circle().strokeBorder(.background, lineWidth: 1.5))
-              .offset(x: 2, y: 2)
+    VStack(spacing: 6) {
+      HostPicture(item: item, cornerRadius: 8)
+        .aspectRatio(16 / 10, contentMode: .fit)
+        .overlay {
+          if connecting {
+            ZStack {
+              RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.ultraThinMaterial)
+              ProgressView()
+            }
           }
         }
-        VStack(alignment: .leading, spacing: 2) {
-          Text(name)
-            .font(.body.weight(.medium))
-            .lineLimit(1)
-          Text(detail)
-            .font(.caption.monospaced())
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-        }
-        Spacer(minLength: 8)
-        if connecting {
-          ProgressView().controlSize(.small)
-        } else {
-          Image(systemName: "chevron.right")
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(.tertiary)
-            .opacity(hovering ? 1 : 0.6)
-        }
+        .padding(3)
+        .overlay(
+          RoundedRectangle(cornerRadius: 11, style: .continuous)
+            .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 3))
+      HStack(spacing: 5) {
+        if item.online { OnlineDot() }
+        Text(item.title)
+          .lineLimit(1)
+          .truncationMode(.middle)
       }
-      .padding(.horizontal, 10)
-      .padding(.vertical, 9)
-      .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-      .liquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 1)
+      .foregroundStyle(selected ? Color.white : Color.primary)
+      .background(
+        selected ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+      Text(item.detail)
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .truncationMode(.middle)
     }
-    .buttonStyle(.plain)
-    .onHover { h in withAnimation(.snappy(duration: 0.15)) { hovering = h } }
-    .accessibilityLabel("Connect to \(name)")
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
   }
 }
+
+/// The host's last frame, or a computer symbol before there is one. Offline
+/// hosts are drawn muted.
+private struct HostPicture: View {
+  let item: HostItem
+  let cornerRadius: CGFloat
+  @ObservedObject private var thumbnails = Thumbnails.shared
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    ZStack {
+      shape.fill(.quaternary)
+      if let image = thumbnails.image(for: item.name) {
+        Image(nsImage: image)
+          .resizable()
+          .scaledToFill()
+          .saturation(item.online ? 1 : 0.35)
+          .opacity(item.online ? 1 : 0.8)
+      } else {
+        Image(systemName: "desktopcomputer")
+          .font(.system(size: 28, weight: .light))
+          .foregroundStyle(.secondary)
+      }
+    }
+    .clipShape(shape)
+    .overlay(shape.strokeBorder(.separator, lineWidth: 0.5))
+  }
+}
+
+private struct OnlineDot: View {
+  var body: some View {
+    Circle()
+      .fill(.green)
+      .frame(width: 7, height: 7)
+      .accessibilityLabel("Online")
+  }
+}
+
+// MARK: - Sheets
 
 private struct ConnectSheet: View {
   let recents: [RecentHost]
@@ -318,26 +577,21 @@ private struct ConnectSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text("Connect to Host").font(.headline)
-      TextField("Name or address, e.g. 10.0.0.60", text: $address)
+      Text("Enter the host's name or IP address.")
+        .foregroundStyle(.secondary)
+      TextField("Name or address", text: $address, prompt: Text("desk-pc or 10.0.0.60"))
         .textFieldStyle(.roundedBorder)
-        .font(.body.monospaced())
         .focused($focused)
         .onSubmit { if !trimmed.isEmpty { connect(trimmed) } }
-      if !recents.isEmpty {
-        VStack(alignment: .leading, spacing: 4) {
-          Text("Recent").font(.caption).foregroundStyle(.secondary)
-          ForEach(recents.prefix(4)) { r in
-            Button {
-              address = r.address
-            } label: {
-              Label("\(r.name) — \(r.address)", systemImage: "clock")
-                .lineLimit(1)
-            }
-            .buttonStyle(.link)
-          }
-        }
-      }
       HStack {
+        if !recents.isEmpty {
+          Menu("Recent") {
+            ForEach(recents.prefix(8)) { r in
+              Button(r.name.replacingOccurrences(of: ":9870", with: "")) { address = r.address }
+            }
+          }
+          .fixedSize()
+        }
         Spacer()
         Button("Cancel", role: .cancel, action: cancel)
           .keyboardShortcut(.cancelAction)
@@ -347,77 +601,75 @@ private struct ConnectSheet: View {
       }
     }
     .padding(20)
-    .frame(width: 360)
+    .frame(width: 380)
     .onAppear { focused = true }
   }
 }
 
-private struct ErrorBanner: View {
-  let text: String
-  let dismiss: () -> Void
+private struct HostInfoSheet: View {
+  let item: HostItem
+  let done: () -> Void
 
   var body: some View {
-    HStack(alignment: .top, spacing: 10) {
-      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-      Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
-      Spacer(minLength: 4)
-      Button(action: dismiss) {
-        Image(systemName: "xmark").font(.caption.weight(.semibold))
+    VStack(spacing: 16) {
+      HostPicture(item: item, cornerRadius: 8)
+        .aspectRatio(16 / 10, contentMode: .fit)
+        .frame(width: 300)
+      Text(item.title).font(.title3.weight(.semibold))
+      Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 6) {
+        row("Status:", item.online ? "On this network" : "Not found on this network")
+        if let address = item.address { row("Address:", address) }
+        if let fp = item.fingerprint { row("Host key:", fp, mono: true) }
+        if let date = item.recent?.lastConnected {
+          row("Last connected:", date.formatted(date: .abbreviated, time: .shortened))
+        }
       }
-      .buttonStyle(.plain)
-      .foregroundStyle(.secondary)
-      .accessibilityLabel("Dismiss")
+      HStack {
+        Spacer()
+        Button("OK", action: done).keyboardShortcut(.defaultAction)
+      }
     }
-    .padding(12)
-    .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: .orange.opacity(0.18))
-  }
-}
-
-// MARK: Liquid Glass (macOS 26+), with a material fallback
-
-extension View {
-  /// Liquid Glass in `shape`; regular material before macOS 26.
-  @ViewBuilder
-  func liquidGlass(in shape: some Shape, tint: Color? = nil, interactive: Bool = false) -> some View {
-    if #available(macOS 26, *) {
-      self.glassEffect(
-        { () -> Glass in
-          var g = Glass.regular
-          if let tint { g = g.tint(tint) }
-          if interactive { g = g.interactive() }
-          return g
-        }(), in: shape)
-    } else {
-      self.background(.regularMaterial, in: shape)
-    }
+    .padding(20)
+    .frame(width: 360)
   }
 
-  @ViewBuilder
-  func glassButton(prominent: Bool = false) -> some View {
-    if #available(macOS 26, *) {
-      if prominent {
-        self.buttonStyle(.glassProminent)
-      } else {
-        self.buttonStyle(.glass)
-      }
-    } else if prominent {
-      self.buttonStyle(.borderedProminent)
-    } else {
-      self.buttonStyle(.bordered)
+  private func row(_ label: String, _ value: String, mono: Bool = false) -> some View {
+    GridRow {
+      Text(label)
+        .foregroundStyle(.secondary)
+        .gridColumnAlignment(.trailing)
+      Text(value)
+        .font(mono ? .body.monospaced() : .body)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
     }
   }
 }
 
-/// Groups glass shapes so they blend and morph together (macOS 26+).
-struct GlassGroup<Content: View>: View {
-  let spacing: CGFloat
-  @ViewBuilder let content: Content
+private struct RenameSheet: View {
+  @State var name: String
+  let rename: (String) -> Void
+  let cancel: () -> Void
+  @FocusState private var focused: Bool
 
   var body: some View {
-    if #available(macOS 26, *) {
-      GlassEffectContainer(spacing: spacing) { content }
-    } else {
-      content
+    VStack(alignment: .leading, spacing: 14) {
+      Text("Rename Host").font(.headline)
+      TextField("Name", text: $name)
+        .textFieldStyle(.roundedBorder)
+        .focused($focused)
+        .onSubmit { rename(name) }
+      HStack {
+        Spacer()
+        Button("Cancel", role: .cancel, action: cancel)
+          .keyboardShortcut(.cancelAction)
+        Button("Rename") { rename(name) }
+          .keyboardShortcut(.defaultAction)
+          .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+      }
     }
+    .padding(20)
+    .frame(width: 320)
+    .onAppear { focused = true }
   }
 }

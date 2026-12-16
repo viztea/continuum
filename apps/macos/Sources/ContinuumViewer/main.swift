@@ -57,6 +57,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     SettingsWindowController.shared.show()
   }
 
+  @objc private func newConnection(_ sender: Any?) { home?.connect() }
+
+  @objc private func showAsIcons(_ sender: Any?) {
+    home?.state.asList = false
+    home?.show()
+  }
+
+  @objc private func showAsList(_ sender: Any?) {
+    home?.state.asList = true
+    home?.show()
+  }
+
+  private func menuItem(_ title: String, _ action: Selector, _ key: String) -> NSMenuItem {
+    let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+    item.target = self
+    return item
+  }
+
   private func installMenu() {
     let main = NSMenu()
     let appItem = NSMenuItem()
@@ -71,6 +89,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       withTitle: "Quit Continuum", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = appMenu
 
+    let fileItem = NSMenuItem()
+    main.addItem(fileItem)
+    let file = NSMenu(title: "File")
+    file.addItem(menuItem("New Connection…", #selector(newConnection(_:)), "n"))
+    file.addItem(.separator())
+    file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    fileItem.submenu = file
+
     // Standard edit menu so ⌘C/⌘V work in the address field.
     let editItem = NSMenuItem()
     main.addItem(editItem)
@@ -80,6 +106,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
     edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     editItem.submenu = edit
+
+    let viewItem = NSMenuItem()
+    main.addItem(viewItem)
+    let view = NSMenu(title: "View")
+    view.addItem(menuItem("as Icons", #selector(showAsIcons(_:)), "1"))
+    view.addItem(menuItem("as List", #selector(showAsList(_:)), "2"))
+    view.addItem(.separator())
+    let sidebar = NSMenuItem(
+      title: "Show Sidebar", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
+    sidebar.keyEquivalentModifierMask = [.control, .command]
+    view.addItem(sidebar)
+    viewItem.submenu = view
     streamMenu.install(in: main)
     NSApp.mainMenu = main
   }

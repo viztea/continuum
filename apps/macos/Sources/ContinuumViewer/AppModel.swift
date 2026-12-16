@@ -18,6 +18,9 @@ struct RemoteDisplay: Identifiable, Equatable {
 struct RecentHost: Codable, Hashable, Identifiable {
   var name: String
   var address: String
+  /// The host key's fingerprint when last connected.
+  var fingerprint: String? = nil
+  var lastConnected: Date? = nil
   var id: String { address }
 }
 
@@ -32,6 +35,8 @@ final class AppModel: ObservableObject {
 
   @Published private(set) var phase: Phase = .home
   @Published var error: String?
+  /// The error alert's title ("Couldn't connect to …").
+  @Published private(set) var errorTitle = ""
   @Published private(set) var hostName = ""
   @Published private(set) var hostFingerprint = ""
   @Published private(set) var displays: [RemoteDisplay] = []
@@ -171,7 +176,8 @@ final class AppModel: ObservableObject {
     error = nil
     Task {
       guard let address = await Discovery.resolve(host.endpoint) else {
-        self.error = "Couldn't resolve \(host.name) on the network."
+        self.errorTitle = "Couldn't connect to \(host.name)"
+        self.error = "\(host.name) didn't answer on the network. Check that it's turned on and running the Continuum host."
         return
       }
       self.connect(address: address, name: host.name)
@@ -190,7 +196,12 @@ final class AppModel: ObservableObject {
       hostFingerprint = message
       keyboardCaptured = true
       phase = .streaming
-      remember(RecentHost(name: hostName, address: address))
+      remember(
+        RecentHost(
+          name: hostName, address: address, fingerprint: message.isEmpty ? nil : message,
+          lastConnected: Date()))
+      // A picture for the host's tile, in case the stream doesn't end cleanly.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.saveThumbnail() }
       showHint = true
       DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.showHint = false }
       startStats()
@@ -211,11 +222,14 @@ final class AppModel: ObservableObject {
   }
 
   private func fail(_ message: String?) {
+    let name = hostName.replacingOccurrences(of: ":9870", with: "")
+    errorTitle = phase == .streaming ? "Lost the connection to \(name)" : "Couldn't connect to \(name)"
     endStream()
     error = message
   }
 
   private func endStream() {
+    saveThumbnail()
     stopRecording()
     generation += 1
     statsTimer?.invalidate()
@@ -654,6 +668,12 @@ final class AppModel: ObservableObject {
     }
   }
 
+  /// The current frame, kept as the host's tile picture.
+  private func saveThumbnail() {
+    guard phase == .streaming, let image = streamWindow?.streamView?.renderer?.snapshot() else { return }
+    Thumbnails.shared.save(image, for: hostName)
+  }
+
   // MARK: recents
 
   private static let recentsKey = "recentHosts"
@@ -669,7 +689,7 @@ final class AppModel: ObservableObject {
   private func remember(_ host: RecentHost) {
     recents.removeAll { $0.address == host.address }
     recents.insert(host, at: 0)
-    recents = Array(recents.prefix(6))
+    recents = Array(recents.prefix(12))
     if let data = try? JSONEncoder().encode(recents) {
       UserDefaults.standard.set(data, forKey: Self.recentsKey)
     }
@@ -677,6 +697,20 @@ final class AppModel: ObservableObject {
 
   func forget(_ host: RecentHost) {
     recents.removeAll { $0 == host }
+    saveRecents()
+    Thumbnails.shared.remove(host.name)
+  }
+
+  /// Give a remembered host another name (its tile picture follows).
+  func rename(_ host: RecentHost, to name: String) {
+    let name = name.trimmingCharacters(in: .whitespaces)
+    guard !name.isEmpty, let i = recents.firstIndex(of: host) else { return }
+    Thumbnails.shared.rename(host.name, to: name)
+    recents[i].name = name
+    saveRecents()
+  }
+
+  private func saveRecents() {
     if let data = try? JSONEncoder().encode(recents) {
       UserDefaults.standard.set(data, forKey: Self.recentsKey)
     }
