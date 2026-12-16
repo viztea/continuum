@@ -340,6 +340,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     window.level = saved.level
     window.setFrame(saved.frame, display: true)
     NSApp.presentationOptions = []
+    addToolbar(to: window)
     if let streamView { window.makeFirstResponder(streamView) }
     reportViewerSize(immediately: true)
     fullScreenChanged()
@@ -348,6 +349,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   // MARK: region select
 
   private var regionView: RegionSelectView?
+  private var toolbarSizing: AnyCancellable?
   private var recordingView: RecordingOverlayView?
 
   /// While recording: a region's surroundings dimmed and its edge marked,
@@ -406,6 +408,13 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   /// The toolbar: title bar accessories either side of the window buttons'
   /// space (dragging the empty part moves the window, as usual).
   private func addToolbar(to window: NSWindow) {
+    // Built again after edge-to-edge full screen: going borderless tears
+    // down the title bar, and the one AppKit builds after doesn't bring the
+    // accessories' contents back.
+    while !window.titlebarAccessoryViewControllers.isEmpty {
+      window.removeTitlebarAccessoryViewController(at: 0)
+    }
+    toolbarSizing = nil
     let title = NSTitlebarAccessoryViewController()
     title.layoutAttribute = .leading
     // Both sides as tall as the title bar, so their contents centre on the
@@ -424,7 +433,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     window.addTitlebarAccessoryViewController(controls)
     // Its width follows its contents (the display picker and the recording
     // timer come and go).
-    model.$displays
+    toolbarSizing = model.$displays
       .map { $0.count > 1 }
       .combineLatest(model.$recordingSince.map { $0 != nil })
       .map { "\($0)\($1)" }
@@ -435,7 +444,6 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
         v.layoutSubtreeIfNeeded()
         v.frame.size = NSSize(width: v.fittingSize.width, height: barHeight)
       }
-      .store(in: &subscriptions)
   }
 
   /// Full screen: hide the title bar container (not just the buttons) so it
@@ -515,6 +523,11 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
 final class StreamContainer: NSView {
   let streamView = StreamView(frame: .zero)
   private var subscriptions = Set<AnyCancellable>()
+  /// The controls bar and the hint sit this far below the top: the notch's
+  /// height when the stream reaches the top of a notched screen (edge to
+  /// edge full screen), else nothing.
+  private var hudTop: NSLayoutConstraint!
+  private var hintTop: NSLayoutConstraint!
 
   init(model: AppModel) {
     super.init(frame: .zero)
@@ -532,19 +545,21 @@ final class StreamContainer: NSView {
       v.translatesAutoresizingMaskIntoConstraints = false
       addSubview(v)
     }
+    hudTop = hud.topAnchor.constraint(equalTo: topAnchor)
+    hintTop = hint.topAnchor.constraint(equalTo: topAnchor, constant: 18)
     NSLayoutConstraint.activate([
       streamView.leadingAnchor.constraint(equalTo: leadingAnchor),
       streamView.trailingAnchor.constraint(equalTo: trailingAnchor),
       streamView.topAnchor.constraint(equalTo: topAnchor),
       streamView.bottomAnchor.constraint(equalTo: bottomAnchor),
       hud.centerXAnchor.constraint(equalTo: centerXAnchor),
-      hud.topAnchor.constraint(equalTo: topAnchor),
+      hudTop,
       stats.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
       stats.topAnchor.constraint(equalTo: topAnchor, constant: 12),
       status.centerXAnchor.constraint(equalTo: centerXAnchor),
       status.centerYAnchor.constraint(equalTo: centerYAnchor),
       hint.centerXAnchor.constraint(equalTo: centerXAnchor),
-      hint.topAnchor.constraint(equalTo: topAnchor, constant: 18),
+      hintTop,
       toast.centerXAnchor.constraint(equalTo: centerXAnchor),
       toast.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -24),
     ])
@@ -570,6 +585,19 @@ final class StreamContainer: NSView {
     bind(hint, model.$showHint.eraseToAnyPublisher(), hideDelay: 0.4)
     bind(toast, model.$toast.map { $0 != nil }.eraseToAnyPublisher(), hideDelay: 0.3)
     bind(status, model.$phase.map { $0 == .connecting }.eraseToAnyPublisher(), hideDelay: 0)
+  }
+
+  override func layout() {
+    super.layout()
+    var inset: CGFloat = 0
+    if let window, let screen = window.screen {
+      let top = window.convertToScreen(convert(bounds, to: nil)).maxY
+      if top >= screen.frame.maxY - 1 { inset = screen.safeAreaInsets.top }
+    }
+    if hudTop.constant != inset {
+      hudTop.constant = inset
+      hintTop.constant = inset + 18
+    }
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
