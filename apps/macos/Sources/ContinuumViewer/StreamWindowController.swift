@@ -2,8 +2,8 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// The stream's own window, one per connection. In a window, the title bar
-/// is the toolbar (host, live summary, controls) and the remote desktop
+/// The stream's own window, one per connection. In a window, a standard
+/// toolbar sits under the host's name and display, and the remote desktop
 /// fills the rest, so its top edge is free for input. Full screen is the
 /// desktop edge to edge, with a floating bar revealed at the top edge.
 /// Closing it disconnects; the main window stays.
@@ -20,6 +20,8 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   private static let streamSizeKey = "streamContentSize"
   /// Edge-to-edge full screen: the window state to restore.
   private var edgeSaved: (frame: NSRect, style: NSWindow.StyleMask, level: NSWindow.Level)?
+  private let streamToolbar: StreamToolbar
+  private var infoPanel: ConnectionInfoPanel?
 
   /// Either full-screen mode is on.
   var isFullScreen: Bool {
@@ -33,18 +35,42 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
       styleMask: [.titled, .closable, .miniaturizable, .resizable],
       backing: .buffered, defer: false)
     window.appearance = NSAppearance(named: .darkAqua)
-    window.titleVisibility = .hidden
     window.titlebarSeparatorStyle = .line
-    window.title = title
+    // Compact: about as tall as a title bar, leaving the stream the room.
+    window.toolbarStyle = .unifiedCompact
+    // The bar takes the window's black, not a grey strip above the stream.
+    window.titlebarAppearsTransparent = true
+    window.title = title.replacingOccurrences(of: ":9870", with: "")
     window.backgroundColor = .black
     window.collectionBehavior.insert(.fullScreenPrimary)
     // Wide enough for the toolbar's controls.
     window.minSize = NSSize(width: 760, height: 360)
     window.isReleasedWhenClosed = false
     window.center()
+    streamToolbar = StreamToolbar(model: model)
     super.init(window: window)
     window.delegate = self
-    addToolbar(to: window)
+    window.toolbar = streamToolbar.toolbar
+
+    // Subtitle: the display, its size and the bitrate; or how long a
+    // recording has run.
+    model.$activeDisplay.combineLatest(model.$displays, model.$targetMbps, model.$recordingSince)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _, _, _, _ in self?.updateSubtitle() }
+      .store(in: &subscriptions)
+    Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+      .sink { [weak self] _ in
+        if self?.model.recordingSince != nil { self?.updateSubtitle() }
+      }
+      .store(in: &subscriptions)
+    // Connection Info: a window of its own; in full screen the stats sit
+    // over the stream instead.
+    model.$showStats.combineLatest(model.$fullScreen, model.$phase)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] show, full, phase in
+        self?.showInfo(show && !full && phase == .streaming)
+      }
+      .store(in: &subscriptions)
 
     // A click anywhere in this window but the stream (toolbar, controls,
     // title bar) gives the keyboard back to this Mac.
@@ -325,6 +351,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     model.fullScreen = full
     if !full { model.hudVisible = false }
     streamView?.hudVisible = full && model.hudVisible
+    window?.toolbar?.isVisible = !full
     setTitlebarHidden(full)
   }
 
@@ -340,16 +367,54 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     window.level = saved.level
     window.setFrame(saved.frame, display: true)
     NSApp.presentationOptions = []
-    addToolbar(to: window)
+    window.toolbar = streamToolbar.toolbar
     if let streamView { window.makeFirstResponder(streamView) }
     reportViewerSize(immediately: true)
     fullScreenChanged()
   }
 
+  // MARK: title and info
+
+  private func updateSubtitle() {
+    guard let window else { return }
+    if let since = model.recordingSince {
+      let s = max(Int(Date().timeIntervalSince(since)), 0)
+      window.subtitle = String(format: "Recording %d:%02d", s / 60, s % 60)
+    } else if let d = model.activeDisplayInfo {
+      window.subtitle =
+        model.targetMbps > 0
+        ? "\(d.name) · \(d.sizeLabel) · \(String(format: "%.1f", model.targetMbps)) Mbps"
+        : "\(d.name) · \(d.sizeLabel)"
+    } else {
+      window.subtitle = ""
+    }
+  }
+
+  private func showInfo(_ show: Bool) {
+    if show {
+      if infoPanel == nil {
+        let panel = ConnectionInfoPanel(model: model)
+        panel.onClose = { [weak self] in
+          guard let self, self.infoPanel != nil else { return }
+          self.infoPanel = nil
+          self.model.showStats = false
+        }
+        if let window, !panel.setFrameUsingName("ContinuumConnectionInfo") {
+          let f = window.frame
+          panel.setFrameTopLeftPoint(NSPoint(x: f.maxX + 12, y: f.maxY))
+        }
+        infoPanel = panel
+      }
+      infoPanel?.orderFront(nil)
+    } else if let panel = infoPanel {
+      infoPanel = nil
+      panel.close()
+    }
+  }
+
   // MARK: region select
 
   private var regionView: RegionSelectView?
-  private var toolbarSizing: AnyCancellable?
   private var recordingView: RecordingOverlayView?
 
   /// While recording: a region's surroundings dimmed and its edge marked,
@@ -405,47 +470,6 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
 
   // MARK: chrome
 
-  /// The toolbar: title bar accessories either side of the window buttons'
-  /// space (dragging the empty part moves the window, as usual).
-  private func addToolbar(to window: NSWindow) {
-    // Built again after edge-to-edge full screen: going borderless tears
-    // down the title bar, and the one AppKit builds after doesn't bring the
-    // accessories' contents back.
-    while !window.titlebarAccessoryViewControllers.isEmpty {
-      window.removeTitlebarAccessoryViewController(at: 0)
-    }
-    toolbarSizing = nil
-    let title = NSTitlebarAccessoryViewController()
-    title.layoutAttribute = .leading
-    // Both sides as tall as the title bar, so their contents centre on the
-    // window buttons.
-    let barHeight = max(
-      window.frame.height - window.contentRect(forFrameRect: window.frame).height, 28)
-    let titleView = NSHostingView(rootView: ToolbarTitle().environmentObject(model))
-    titleView.frame.size = NSSize(width: 420, height: barHeight)
-    title.view = titleView
-    window.addTitlebarAccessoryViewController(title)
-
-    let controls = NSTitlebarAccessoryViewController()
-    controls.layoutAttribute = .trailing
-    let controlsView = NSHostingView(rootView: ToolbarControls().environmentObject(model))
-    controls.view = controlsView
-    window.addTitlebarAccessoryViewController(controls)
-    // Its width follows its contents (the display picker and the recording
-    // timer come and go).
-    toolbarSizing = model.$displays
-      .map { $0.count > 1 }
-      .combineLatest(model.$recordingSince.map { $0 != nil })
-      .map { "\($0)\($1)" }
-      .removeDuplicates()
-      .receive(on: DispatchQueue.main)
-      .sink { [weak controlsView] _ in
-        guard let v = controlsView else { return }
-        v.layoutSubtreeIfNeeded()
-        v.frame.size = NSSize(width: v.fittingSize.width, height: barHeight)
-      }
-  }
-
   /// Full screen: hide the title bar container (not just the buttons) so it
   /// doesn't slide down or eat clicks along the top of the stream.
   private func setTitlebarHidden(_ hidden: Bool) {
@@ -476,6 +500,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   }
 
   func windowWillClose(_ notification: Notification) {
+    showInfo(false)
     if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
     clickMonitor = nil
     // The user closed the stream window: disconnect (the main window stays).
@@ -581,7 +606,10 @@ final class StreamContainer: NSView {
     }
     let streaming = model.$phase.map { $0 == .streaming }
     bind(hud, model.$hudVisible.combineLatest(streaming).map { $0 && $1 }.eraseToAnyPublisher(), hideDelay: 0.35)
-    bind(stats, model.$showStats.combineLatest(streaming).map { $0 && $1 }.eraseToAnyPublisher(), hideDelay: 0)
+    bind(
+      stats,
+      model.$showStats.combineLatest(streaming, model.$fullScreen).map { $0 && $1 && $2 }
+        .eraseToAnyPublisher(), hideDelay: 0)
     bind(hint, model.$showHint.eraseToAnyPublisher(), hideDelay: 0.4)
     bind(toast, model.$toast.map { $0 != nil }.eraseToAnyPublisher(), hideDelay: 0.3)
     bind(status, model.$phase.map { $0 == .connecting }.eraseToAnyPublisher(), hideDelay: 0)

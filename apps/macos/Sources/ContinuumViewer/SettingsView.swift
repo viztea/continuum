@@ -9,114 +9,97 @@ import SwiftUI
 // MARK: - Panes
 
 private struct GeneralPane: View {
-  @AppStorage("audioMuted") private var audioMuted = false
   @AppStorage("clipboardSync") private var clipboardSync = true
+  @AppStorage("audioMuted") private var audioMuted = false
   @AppStorage("preferLAN") private var preferLAN = true
+  @AppStorage("captureSystemShortcuts") private var captureSystemShortcuts = false
+  @AppStorage("scrollLikeMac") private var scrollLikeMac = true
+  @AppStorage("scrollSpeed") private var scrollSpeed = 0.6
 
   var body: some View {
     Pane {
       Heading("While streaming:") {
         Check(
-          "Mute host audio", $audioMuted,
-          "The host stops capturing audio while muted.")
-        Check(
-          "Sync clipboard", $clipboardSync,
+          "Share the clipboard", $clipboardSync,
           "Text and images copied on either side can be pasted on the other.")
+        Check("Mute the host's audio", $audioMuted)
+        Check(
+          "Send system shortcuts to the host", $captureSystemShortcuts,
+          "⌘Tab, ⌘Space, Mission Control and similar go to the host while the stream window is in front. Needs Accessibility permission.")
       }
       Check(
         "Prefer the local network", $preferLAN,
         "When a host is reachable both directly and over a VPN such as Tailscale, connect directly.")
+      Heading("Scrolling:") {
+        Check("Scroll in the same direction as this Mac", $scrollLikeMac)
+        HStack {
+          Text("Speed:")
+          Slider(value: $scrollSpeed, in: 0.25...2, step: 0.05) {
+            Text("Speed")
+          } minimumValueLabel: {
+            Text("Slow")
+          } maximumValueLabel: {
+            Text("Fast")
+          }
+          .labelsHidden()
+          .frame(width: 240)
+        }
+      }
     }
   }
 }
 
 private struct DisplayPane: View {
-  @AppStorage("presentSmooth") private var presentSmooth = false
   @AppStorage("nativeFullScreen") private var nativeFullScreen = false
+  @AppStorage("presentSmooth") private var presentSmooth = false
   @AppStorage("losslessTiles") private var losslessTiles = true
-  @AppStorage("frameTiming") private var frameTiming = false
 
   var body: some View {
     Pane {
-      Check(
-        "Smooth presentation in a window", $presentSmooth,
-        "Present frames in step with this display's refresh. Avoids tearing in a window but adds latency. Full screen always presents immediately.")
       Check(
         "Use macOS full screen", $nativeFullScreen,
         "Full screen in its own Space, below the notch. Off: edge to edge, covering the menu bar and notch.")
       Check(
+        "Smooth presentation in a window", $presentSmooth,
+        "Present frames in step with this display's refresh. Avoids tearing in a window but adds latency. Full screen always presents immediately.")
+      Check(
         "Exact pixels when the screen is still", $losslessTiles,
         "Once a region stops changing, the host sends its exact pixels. Applies from the next connection.")
-      Check(
-        "Align frames to this display", $frameTiming,
-        "Experimental. The host sends each refresh the newest frame that still makes it. Uses more GPU on the host.")
     }
   }
 }
 
-private struct InputPane: View {
-  @AppStorage("captureSystemShortcuts") private var captureSystemShortcuts = false
-  @AppStorage("scrollLikeMac") private var scrollLikeMac = true
-  @AppStorage("scrollAcceleration") private var scrollAcceleration = 1
-  @AppStorage("scrollSpeed") private var scrollSpeed = 0.6
-
-  var body: some View {
-    Pane {
-      Check(
-        "Send system shortcuts to the host", $captureSystemShortcuts,
-        "⌘Tab, ⌘Space, Mission Control and similar go to the host while the stream window is focused. Needs Accessibility permission.")
-      Check(
-        "Scroll in the same direction as this Mac", $scrollLikeMac,
-        "Off: scrolling on the host goes the opposite way.")
-      Heading("Trackpad scroll acceleration:") {
-        Picker("Trackpad scroll acceleration", selection: $scrollAcceleration) {
-          Text("Flat").tag(0)
-          Text("Reduced").tag(1)
-          Text("macOS").tag(2)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .fixedSize()
-        Help("Apps on the host add their own acceleration, so the full macOS curve can overshoot.")
-      }
-      Heading("Trackpad scroll speed:") {
-        HStack {
-          Slider(value: $scrollSpeed, in: 0.25...2, step: 0.05)
-            .frame(width: 220)
-          Text(String(format: "%.2f×", scrollSpeed))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-        }
-      }
-    }
-  }
-}
-
-private struct HostingPane: View {
+private struct SharingPane: View {
   @AppStorage(HostDefaults.enabled) private var hostEnabled = false
   @AppStorage(HostDefaults.acceptNew) private var hostAcceptNew = false
   @AppStorage(HostDefaults.name) private var hostName = ""
   @AppStorage(HostDefaults.advertise) private var hostAdvertise = true
+  @AppStorage(HostDefaults.audio) private var hostAudio = true
+  @AppStorage(HostDefaults.clipboard) private var hostClipboard = true
 
   var body: some View {
     Pane {
       Check(
         "Allow connections to this Mac", $hostEnabled,
-        "Run the Continuum host in the background so other Macs can stream this one. Continuum stays in the menu bar while it's on.")
+        "Other Macs and PCs running Continuum can stream this Mac. Continuum stays in the menu bar while this is on.")
       HostStatusRow()
-      Check(
-        "Accept new viewers", $hostAcceptNew,
-        "The next viewer that connects is paired and remembered. Turns itself off once that viewer disconnects.")
-      Check(
-        "Show on the local network", $hostAdvertise,
-        "Viewers on your network find this Mac by name. Off: they connect by address.")
-      HostLoginRow()
       HStack {
         Text("Name on the network:")
         TextField("Name", text: $hostName, prompt: Text("This Mac's name"))
           .labelsHidden()
           .frame(width: 200)
       }
+      Heading("Viewers:") {
+        Check(
+          "Accept new viewers", $hostAcceptNew,
+          "The next viewer that connects is paired and remembered. Turns itself off once that viewer disconnects.")
+        Check(
+          "Show this Mac on the local network", $hostAdvertise,
+          "Off: viewers connect by address.")
+        Check("Share this Mac's audio", $hostAudio)
+        Check("Share this Mac's clipboard", $hostClipboard)
+      }
+      HostLoginRow()
       Heading("Permissions:") {
         HostPermissionRow(
           title: "Screen Recording",
@@ -136,40 +119,51 @@ private struct HostingPane: View {
   }
 }
 
-private struct EncodingPane: View {
+private struct AdvancedPane: View {
+  @AppStorage("scrollAcceleration") private var scrollAcceleration = 1
+  @AppStorage("frameTiming") private var frameTiming = false
   @AppStorage(HostDefaults.bitrateMbps) private var hostBitrate = 40
   @AppStorage(HostDefaults.fps) private var hostFPS = 120
   @AppStorage(HostDefaults.abr) private var hostABR = "sensitive"
-  @AppStorage(HostDefaults.audio) private var hostAudio = true
-  @AppStorage(HostDefaults.clipboard) private var hostClipboard = true
   @AppStorage(HostDefaults.captureYUV) private var hostCaptureYUV = false
   @AppStorage(HostDefaults.lowLatencyRC) private var hostLowLatencyRC = false
 
   var body: some View {
     Pane {
-      Text("When this Mac is the host. Changes apply when no viewer is connected.")
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
-      Grid(alignment: .leadingFirstTextBaseline, verticalSpacing: 10) {
-        GridRow {
-          Text("Maximum bitrate:").gridColumnAlignment(.trailing)
-          Picker("Maximum bitrate", selection: $hostBitrate) {
-            ForEach([10, 20, 40, 80, 150], id: \.self) { Text("\($0) Mbps").tag($0) }
-          }
-          .labelsHidden()
-          .fixedSize()
+      Heading("Trackpad scroll acceleration:") {
+        Picker("Trackpad scroll acceleration", selection: $scrollAcceleration) {
+          Text("Flat").tag(0)
+          Text("Reduced").tag(1)
+          Text("macOS").tag(2)
         }
-        GridRow {
-          Text("Maximum frame rate:")
-          Picker("Maximum frame rate", selection: $hostFPS) {
-            ForEach([30, 60, 120, 144], id: \.self) { Text("\($0) fps").tag($0) }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        Help("Apps on the host add their own acceleration, so the full macOS curve can overshoot.")
+      }
+      Check(
+        "Align frames to this display (experimental)", $frameTiming,
+        "The host sends each refresh the newest frame that still makes it. Uses more GPU on the host.")
+      Heading("When this Mac is the host:") {
+        Grid(alignment: .leadingFirstTextBaseline, verticalSpacing: 10) {
+          GridRow {
+            Text("Maximum bitrate:").gridColumnAlignment(.trailing)
+            Picker("Maximum bitrate", selection: $hostBitrate) {
+              ForEach([10, 20, 40, 80, 150], id: \.self) { Text("\($0) Mbps").tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
           }
-          .labelsHidden()
-          .fixedSize()
-        }
-        GridRow {
-          Text("Adaptive bitrate:")
-          VStack(alignment: .leading, spacing: 3) {
+          GridRow {
+            Text("Maximum frame rate:")
+            Picker("Maximum frame rate", selection: $hostFPS) {
+              ForEach([30, 60, 120, 144], id: \.self) { Text("\($0) fps").tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
+          }
+          GridRow {
+            Text("Adaptive bitrate:")
             Picker("Adaptive bitrate", selection: $hostABR) {
               Text("Sensitive").tag("sensitive")
               Text("Relaxed").tag("relaxed")
@@ -177,51 +171,16 @@ private struct EncodingPane: View {
             }
             .labelsHidden()
             .fixedSize()
-            Text("Relaxed rides out flaky Wi-Fi. Off keeps the maximum bitrate.")
-              .font(.subheadline)
-              .foregroundStyle(.secondary)
           }
         }
+        Check(
+          "Faster encoding", $hostCaptureYUV,
+          "Capture in 4:2:0, about 2 ms faster per frame, but still regions can't be sent as exact pixels.")
+        Check(
+          "Steady frame sizes", $hostLowLatencyRC,
+          "Every frame stays within its share of the bitrate, but each takes 3–4 ms longer to encode.")
+        Help("Changes apply when no viewer is connected.")
       }
-      Check(
-        "Faster encoding", $hostCaptureYUV,
-        "Capture in 4:2:0, about 2 ms faster per frame, but still regions can't be sent as exact pixels.")
-      Check(
-        "Steady frame sizes", $hostLowLatencyRC,
-        "Every frame stays within its share of the bitrate, but each takes 3–4 ms longer to encode.")
-      Check("Share this Mac's audio", $hostAudio, "Viewers hear what this Mac plays.")
-      Check(
-        "Share this Mac's clipboard", $hostClipboard,
-        "Text and images copied here can be pasted on viewers, and the other way round.")
-    }
-  }
-}
-
-private struct ShortcutsPane: View {
-  private static let shortcuts: [(String, String)] = [
-    ("M", "Show controls"), ("1–9", "Switch display"), ("S", "Show stats"),
-    ("L", "Pointer lock"), ("F", "Full screen"), ("D", "Disconnect"),
-    ("A", "Mute audio"), ("C", "Sync clipboard"), ("0", "Reset host zoom"),
-    ("P", "Save screenshot"), ("⇧P", "Copy screenshot"),
-    ("R", "Copy region"), ("⇧R", "Save region"),
-    ("V", "Record to file"), ("⇧V", "Record to clipboard"),
-    ("B", "Record region to file"), ("⇧B", "Record region to clipboard"),
-  ]
-
-  var body: some View {
-    Pane {
-      Text("While a stream window is in front:")
-      Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 6) {
-        ForEach(Self.shortcuts, id: \.0) { key, action in
-          GridRow {
-            Text(action)
-            Text("⌃⌥⌘\(key)")
-              .monospaced()
-              .foregroundStyle(.secondary)
-          }
-        }
-      }
-      .padding(.leading, 18)
     }
   }
 }
@@ -312,10 +271,8 @@ final class SettingsWindowController {
   private static let panes: [(String, String, () -> AnyView)] = [
     ("General", "gearshape", { AnyView(GeneralPane()) }),
     ("Display", "display", { AnyView(DisplayPane()) }),
-    ("Input", "keyboard", { AnyView(InputPane()) }),
-    ("Hosting", "desktopcomputer", { AnyView(HostingPane()) }),
-    ("Encoding", "slider.horizontal.3", { AnyView(EncodingPane()) }),
-    ("Shortcuts", "command", { AnyView(ShortcutsPane()) }),
+    ("Sharing", "person.2.wave.2", { AnyView(SharingPane()) }),
+    ("Advanced", "gearshape.2", { AnyView(AdvancedPane()) }),
   ]
 
   /// Open Settings on the pane titled `page`.

@@ -181,7 +181,7 @@ final class HostMenu: NSObject, NSMenuDelegate {
 
   @objc private func openSettings() {
     NSApp.setActivationPolicy(.regular)
-    SettingsWindowController.shared.show(page: "Hosting")
+    SettingsWindowController.shared.show(page: "Sharing")
   }
 
   @objc private func openLog() {

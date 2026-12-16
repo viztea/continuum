@@ -58,14 +58,15 @@ apps/macos/build.sh
 open apps/macos/Continuum.app
 ```
 
-To host, enable **Settings → Hosting → Allow connections to this Mac** and
+To host, enable **Settings → Sharing → Allow connections to this Mac** and
 grant the two permissions it lists. To keep them across rebuilds, see
 [signing](docs/GUIDE.md#signing-the-mac-app).
 
 ### Pairing
 
 Hosts only accept paired viewers. On the host, enable **Accept new
-viewers** (in Settings → Hosting, or from the menu bar or tray item), then
+viewers** (in Settings → Hosting on Linux, Settings → Sharing on a Mac, or
+from the menu bar or tray item), then
 connect from the viewer. Pairing mode turns off once that viewer
 disconnects.
 
@@ -83,8 +84,10 @@ display and hosting on a Mac.
 
 ## While streaming
 
-The Mac app puts a stream's controls in the window's toolbar. In full
-screen, and on Linux, move the pointer to the top edge to show them.
+The Mac app puts a stream's controls in the window's toolbar (View →
+Customize Toolbar… rearranges them) and its commands in the File, View and
+Connection menus. In full screen, and on Linux, move the pointer to the top
+edge to show the controls.
 
 On the Mac, keyboard input goes to the host once you click the stream, and
 back to the Mac once you click the toolbar.
@@ -96,7 +99,7 @@ These shortcuts are handled locally and never reach the host:
 | ⌃⌥⌘F | Ctrl+Alt+Shift+F | Full screen |
 | ⌃⌥⌘1…9 | Ctrl+Alt+Shift+1…9 | Switch display |
 | ⌃⌥⌘M | Ctrl+Alt+Shift+M | Show controls |
-| ⌃⌥⌘S | Ctrl+Alt+Shift+S | Stats (latency, bitrate, loss) |
+| ⌃⌥⌘S | Ctrl+Alt+Shift+S | Stats (latency, bitrate, loss); Connection Info on the Mac |
 | ⌃⌥⌘L | Ctrl+Alt+Shift+L | Pointer lock |
 | ⌃⌥⌘A | Ctrl+Alt+Shift+A | Mute host audio |
 | ⌃⌥⌘C | Ctrl+Alt+Shift+C | Clipboard sync |
@@ -120,7 +123,7 @@ window straight through, so frames show a refresh or more sooner.
 | Symptom | Fix |
 |---|---|
 | Viewer says "… isn't paired yet" | [Pair](#pairing) it with the host |
-| Can't see or control a Mac host | Grant Screen Recording or Accessibility; Settings → Hosting shows which is missing |
+| Can't see or control a Mac host | Grant Screen Recording or Accessibility; Settings → Sharing shows which is missing |
 | Host doesn't start | Open **Host Log** from the menu bar or tray item |
 
 More in the [guide](docs/GUIDE.md#troubleshooting).

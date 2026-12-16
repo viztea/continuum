@@ -69,29 +69,35 @@ apps/macos/build.sh
 open apps/macos/Continuum.app
 ```
 
-The main window lists hosts on your network and recent ones; click one to
-connect. **+** in the toolbar connects by name or address. Each stream
-opens in its own window, and closing it disconnects. To connect straight
-away:
+The main window shows hosts on your network and recent ones as tiles,
+each with a picture of that host's screen from your last session. The
+sidebar narrows them to This Network or Recents, the toolbar switches
+between icons and a list and searches, and **+** (or ⌘N) connects by name
+or address. Double-click a host, or select it and press Return, to
+connect; right-click it for Get Info, Rename and Remove from Recents. Each
+stream opens in its own window, and closing it disconnects. To connect
+straight away:
 
 ```sh
 open apps/macos/Continuum.app --args 192.168.1.20:9870
 ```
 
-A stream window's toolbar has the host and display, a live summary
-(click it for stats) and the controls. Keys go to the host once you click
-the stream; clicking the toolbar, or its keyboard button, keeps them on
-the Mac. With pointer lock on, the host's cursor is still drawn wherever
+A stream window's title is the host, with the display and bitrate under
+it. Its toolbar has a display menu, a live summary (click it, or the info
+button, for Connection Info: frame rate, bitrate, latency, loss, the host's
+encoder and the audio buffer) and the controls; View → Customize Toolbar…
+rearranges them. Keys go to the host once you click the stream; clicking
+the toolbar, or its keyboard button, keeps them on the Mac. With pointer lock on, the host's cursor is still drawn wherever
 the host shows one (on a desktop, not in a game that hides it).
 
-**Screenshots** (the camera button, the Stream menu or ⌃⌥⌘P / ⌃⌥⌘R)
+**Screenshots** (the camera button, the File menu or ⌃⌥⌘P / ⌃⌥⌘R)
 save to where macOS saves screenshots, the Desktop unless changed, or
 copy to the clipboard. With exact pixels for still regions on, the host
 first sends exact pixels for the whole screen, so text is sharp. For a
 region, the picture freezes while you drag one out (Escape cancels), and
 nothing is sent to the host until the shot is taken.
 
-**Recording** (the record button, the Stream menu or ⌃⌥⌘V / ⌃⌥⌘B) makes
+**Recording** (the record button, the File menu or ⌃⌥⌘V / ⌃⌥⌘B) makes
 a movie of the stream or a region: HEVC from the Mac's encoder, with the
 host audio in AAC. It goes to Movies, or to the clipboard as a movie file
 to paste into Finder or a chat. While a region is recorded, the rest of
@@ -105,12 +111,17 @@ Full screen is edge to edge by default, covering the notch strip, with the
 menu bar and Dock hidden. It shows frames about 8 ms after they're
 decoded, against 25–68 ms in a window.
 
-Settings (⌘,) has Display, Input, Audio & Clipboard, Network, Hosting and
-Shortcuts: smooth presentation in a window, macOS-style full screen in its
-own Space, exact pixels for still regions, sending ⌘Tab and other system
-shortcuts to the host (needs Accessibility), scroll direction,
-acceleration and speed, audio and clipboard sync, and preferring the
-local network over a VPN such as Tailscale.
+Settings (⌘,) has four panes:
+
+- **General:** clipboard sharing and muting while streaming, sending ⌘Tab
+  and other system shortcuts to the host (needs Accessibility), preferring
+  the local network over a VPN such as Tailscale, and scroll direction and
+  speed.
+- **Display:** macOS-style full screen in its own Space, smooth
+  presentation in a window, and exact pixels for still regions.
+- **Sharing:** hosting this Mac (see [On a Mac](#on-a-mac)).
+- **Advanced:** scroll acceleration, aligning frames to this display
+  (experimental), and the host's encoding options.
 
 ### Signing the Mac app
 
@@ -188,7 +199,7 @@ streamed, your windows move onto it, and back when the viewer disconnects
 
 The Mac app is a host too; `build.sh` bundles the host into it.
 
-1. In Continuum, open **Settings → Hosting** and turn on **Allow
+1. In Continuum, open **Settings → Sharing** and turn on **Allow
    connections to this Mac**. The host starts in the background.
 2. Grant the two permissions that page lists. Each has a button that asks
    macOS for it or opens the right pane of System Settings:
@@ -204,13 +215,13 @@ permissions, and the host log. Closing the last window keeps Continuum in
 the menu bar, without a Dock icon; with **Open at login** on, it starts
 there when you log in.
 
-Settings → Hosting also has the name viewers see and whether this Mac
-shows on the network; maximum bitrate, frame rate and adaptive bitrate;
-**Faster encoding** (4:2:0 capture, about 2 ms faster per frame, but no
-exact pixels for still regions); **Steady frame sizes** (VideoToolbox's
-low-latency rate control); audio and clipboard sharing; and the paired
-viewers, each with **Forget**. Quality changes wait until no viewer is
-connected, then restart the host.
+Settings → Sharing also has the name viewers see, whether this Mac shows
+on the network, audio and clipboard sharing, and the paired viewers, each
+with **Forget**. Settings → Advanced has the maximum bitrate, frame rate
+and adaptive bitrate; **Faster encoding** (4:2:0 capture, about 2 ms
+faster per frame, but no exact pixels for still regions); and **Steady
+frame sizes** (VideoToolbox's low-latency rate control). Quality changes
+wait until no viewer is connected, then restart the host.
 
 Viewers can switch between all of this Mac's displays, each captured at
 its native pixel size. The host keeps the displays awake while someone is
@@ -230,7 +241,8 @@ target/release/continuum-host --pair
 
 ### Host options
 
-The apps set these from Settings → Hosting. For a command-line host, the
+The apps set these from Settings (Hosting on Linux; Sharing and Advanced
+on a Mac). For a command-line host, the
 defaults suit a fast LAN.
 
 | Option | Default | |
@@ -304,8 +316,8 @@ they got (`encode thread: SCHED_FIFO 1`); see
 ## Troubleshooting
 
 - **A viewer is refused** ("… isn't paired yet"): on the host, turn on
-  **Accept new viewers** (Settings → Hosting, the menu bar item or the
-  tray item; for a command-line host, `--pair`), then connect again.
+  **Accept new viewers** (Settings → Hosting on Linux, Settings → Sharing
+  on a Mac, the menu bar item or the tray item; for a command-line host, `--pair`), then connect again.
 - **"Remote Control Requested" with the PC's monitors off.** The portal
   sometimes forgets its saved permission and asks again. Accept it over
   SSH:

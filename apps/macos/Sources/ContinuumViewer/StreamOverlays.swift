@@ -177,70 +177,6 @@ struct StreamControls: View {
   }
 }
 
-/// Toolbar, left of the title bar (after the window buttons): the host.
-struct ToolbarTitle: View {
-  @EnvironmentObject var model: AppModel
-
-  var body: some View {
-    // One line: two don't fit a title bar's height.
-    HStack(spacing: 6) {
-      Text(model.hostName).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-      if let d = model.activeDisplayInfo {
-        Text(
-          model.targetMbps > 0
-            ? "\(d.name) · \(d.sizeLabel) · \(String(format: "%.1f", model.targetMbps)) Mbps"
-            : "\(d.name) · \(d.sizeLabel)"
-        )
-        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
-        .help("Display, size, and the host's adaptive video bitrate")
-      }
-    }
-    .frame(maxWidth: 420, alignment: .leading)
-    .padding(.leading, 8)
-    .frame(maxHeight: .infinity)
-    .preferredColorScheme(.dark)
-  }
-}
-
-/// Toolbar, right of the title bar: a live summary (click for the full
-/// stats) and the controls.
-struct ToolbarControls: View {
-  @EnvironmentObject var model: AppModel
-  @State private var pickerOpen = false
-
-  var body: some View {
-    HStack(spacing: 10) {
-      if let since = model.recordingSince {
-        TimelineView(.periodic(from: since, by: 1)) { context in
-          let s = max(Int(context.date.timeIntervalSince(since)), 0)
-          Label(
-            String(format: "%d:%02d", s / 60, s % 60), systemImage: "record.circle.fill"
-          )
-          .font(.system(size: 11, weight: .semibold, design: .monospaced))
-          .foregroundStyle(.red)
-        }
-        .help("Recording (⌃⌥⌘V stops)")
-      }
-      Button {
-        model.showStats.toggle()
-      } label: {
-        Text(model.summary)
-          .font(.system(size: 11, weight: .medium, design: .monospaced))
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-          .frame(width: 200, alignment: .trailing)
-      }
-      .buttonStyle(.plain)
-      .help("Frame rate, bitrate and round trip. Click for all stats (⌃⌥⌘S)")
-      StreamControls(pickerOpen: $pickerOpen)
-    }
-    // As far from the right edge as the window buttons are from the left.
-    .padding(.trailing, 12)
-    .frame(maxHeight: .infinity)
-    .preferredColorScheme(.dark)
-  }
-}
-
 struct HUDButton: View {
   let systemImage: String
   let help: String
@@ -389,7 +325,7 @@ struct StatsPanel: View {
 
   var body: some View {
     VStack {
-      if model.showStats && model.phase == .streaming {
+      if model.showStats && model.fullScreen && model.phase == .streaming {
         Text(model.stats.isEmpty ? "…" : model.stats)
           .font(.system(size: 11, weight: .medium, design: .monospaced))
           .foregroundStyle(.white)
@@ -449,7 +385,7 @@ struct StreamToast: View {
   var body: some View {
     VStack {
       if let text = model.toast {
-        Label(text, systemImage: "camera")
+        Label(text, systemImage: model.toastSymbol)
           .font(.callout)
           .padding(.horizontal, 14)
           .padding(.vertical, 8)

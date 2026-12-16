@@ -295,73 +295,140 @@ final class StreamClient {
       format: "%.0f fps · %.1f Mbps · %.1f ms", s.fps, s.mbps, Double(s.rtt_us) / 1000)
   }
 
-  /// Text for the overlay; resets the local accumulators.
-  func statsText() -> String {
+  /// Everything about the stream since the last call; resets the local
+  /// accumulators (call from one place only).
+  func info() -> ConnectionInfo {
     var s = CnStats()
     cn_get_stats(raw, &s)
+    var info = ConnectionInfo()
     lock.lock()
     let n = max(frames, 1)
-    let decodeMs = Double(decodeSum) / Double(n) / 1000
-    // Nothing presented (e.g. window hidden): show a dash, not "nan".
+    info.decodeMs = Double(decodeSum) / Double(n) / 1000
     let shown = presentLatencies.sorted()
-    let e2e =
-      latencyCount > 0
-      ? String(
-        format: "%.2f ms (p95 %.2f)", Double(latencySum) / Double(latencyCount) / 1000,
-        Double(shown[shown.count * 95 / 100]) / 1000) : "–"
+    if latencyCount > 0, !shown.isEmpty {
+      info.captureToScreenMs = Double(latencySum) / Double(latencyCount) / 1000
+      info.captureToScreenP95 = Double(shown[shown.count * 95 / 100]) / 1000
+    }
     presentLatencies.removeAll(keepingCapacity: true)
     let d2s = decodedToShown.sorted()
     decodedToShown.removeAll(keepingCapacity: true)
-    let shownLine =
-      d2s.isEmpty
-      ? "" : String(format: "  decoded→shown %.2f ms (p95 %.2f)",
-        Double(d2s.reduce(0, +)) / Double(d2s.count) / 1000, Double(d2s[d2s.count * 95 / 100]) / 1000)
+    if !d2s.isEmpty {
+      info.decodedToShownMs = Double(d2s.reduce(0, +)) / Double(d2s.count) / 1000
+      info.decodedToShownP95 = Double(d2s[d2s.count * 95 / 100]) / 1000
+    }
     frames = 0
     decodeSum = 0
     latencySum = 0
     latencyCount = 0
-    lock.unlock()
-    // Loss as a rate since the last refresh; the running total in brackets.
-    let now = cn_now_us()
-    let secs = lastStatsUs > 0 ? max(Double(now - lastStatsUs) / 1e6, 0.001) : 1
-    let lostRate = Double(s.frames_lost &- lastLost) / secs
-    lastLost = s.frames_lost
-    lastStatsUs = now
-    lock.lock()
-    let decErrors = decodeErrors
+    info.decodeErrors = decodeErrors
     decodeErrors = 0
     lock.unlock()
-    let audioLine =
-      s.audio_target_ms > 0
-      ? String(
-        format: "\naudio %.0f ms (target %.0f)  concealed %u  recovered %u  underruns %u",
-        s.audio_buffered_ms, s.audio_target_ms, s.audio_concealed, s.audio_recovered,
-        s.audio_underruns)
-      : ""
-    let target = s.target_kbps > 0 ? String(format: " (target %.1f)", Double(s.target_kbps) / 1000) : ""
-    return String(
-      format:
-        "%.0f fps  %.1f Mbps%@  rtt %.2f ms%@\nnet %.2f ms  decode %.2f ms  capture→present %@\nlost %.0f/s (%u total)  recovered %u  decode errors %u",
-      s.fps, s.mbps, target, Double(s.rtt_us) / 1000, hostLine(), Double(s.network_latency_us) / 1000,
-      decodeMs, e2e, lostRate, s.frames_lost, s.frames_recovered, decErrors) + shownLine + audioLine
+    // Loss as a rate since the last call; the running total beside it.
+    let now = cn_now_us()
+    let secs = lastStatsUs > 0 ? max(Double(now - lastStatsUs) / 1e6, 0.001) : 1
+    info.lostPerSecond = Double(s.frames_lost &- lastLost) / secs
+    lastLost = s.frames_lost
+    lastStatsUs = now
+    info.fps = Double(s.fps)
+    info.mbps = Double(s.mbps)
+    info.targetMbps = Double(s.target_kbps) / 1000
+    info.roundTripMs = Double(s.rtt_us) / 1000
+    info.networkMs = Double(s.network_latency_us) / 1000
+    info.lostTotal = s.frames_lost
+    info.recovered = s.frames_recovered
+    if s.audio_target_ms > 0 {
+      info.audio = .init(
+        bufferedMs: Double(s.audio_buffered_ms), targetMs: Double(s.audio_target_ms), concealed: s.audio_concealed,
+        recovered: s.audio_recovered, underruns: s.audio_underruns)
+    }
+    info.host = hostInfo()
+    return info
   }
 
-  /// The host's side, from its reports ("" from a host that doesn't send
-  /// them), as a line of its own.
-  private func hostLine() -> String {
+  private func hostInfo() -> ConnectionInfo.Host? {
     var h = CnHostStats()
-    guard cn_get_host_stats(raw, &h) else { return "" }
+    guard cn_get_host_stats(raw, &h) else { return nil }
     let name = withUnsafePointer(to: h.encoder) {
       $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: h.encoder)) {
         String(cString: $0)
       }
     }
-    if h.fps == 0 {
-      return "\nhost \(name)  idle"
+    let fps = Double(h.fps)
+    let encode = Double(h.encode_avg_us) / 1000
+    let encodeMax = Double(h.encode_max_us) / 1000
+    let wait = Double(h.wait_avg_us) / 1000
+    let send = Double(h.send_max_us) / 1000
+    return ConnectionInfo.Host(
+      encoder: name, fps: fps, encodeMs: encode, encodeMaxMs: encodeMax, waitMs: wait, sendMs: send)
+  }
+}
+
+/// One reading of the stream's numbers, for Connection Info and the
+/// full-screen stats overlay.
+struct ConnectionInfo: Equatable {
+  struct Host: Equatable {
+    var encoder: String
+    var fps: Double
+    var encodeMs: Double
+    var encodeMaxMs: Double
+    var waitMs: Double
+    var sendMs: Double
+  }
+  struct Audio: Equatable {
+    var bufferedMs: Double
+    var targetMs: Double
+    var concealed: UInt32
+    var recovered: UInt32
+    var underruns: UInt32
+  }
+
+  var fps = 0.0
+  var mbps = 0.0
+  /// The host's adaptive target (0: not reported).
+  var targetMbps = 0.0
+  var roundTripMs = 0.0
+  var networkMs = 0.0
+  var decodeMs = 0.0
+  var captureToScreenMs: Double?
+  var captureToScreenP95: Double?
+  var decodedToShownMs: Double?
+  var decodedToShownP95: Double?
+  var lostPerSecond = 0.0
+  var lostTotal: UInt32 = 0
+  var recovered: UInt32 = 0
+  var decodeErrors: UInt32 = 0
+  var host: Host?
+  var audio: Audio?
+
+  /// The overlay's compact text.
+  var text: String {
+    let target = targetMbps > 0 ? String(format: " (target %.1f)", targetMbps) : ""
+    var lines = [
+      String(format: "%.0f fps  %.1f Mbps%@  rtt %.2f ms", fps, mbps, target, roundTripMs)
+    ]
+    if let h = host {
+      lines.append(
+        h.fps == 0
+          ? "host \(h.encoder)  idle"
+          : String(
+            format: "host %@  %.0f fps  encode %.2f ms (max %.2f)  wait %.2f ms  send %.2f ms",
+            h.encoder, h.fps, h.encodeMs, h.encodeMaxMs, h.waitMs, h.sendMs))
     }
-    return String(
-      format: "\nhost %@  %.0f fps  encode %.2f ms (max %.2f)  wait %.2f ms  send %.2f ms",
-      name, h.fps, Double(h.encode_avg_us) / 1000, Double(h.encode_max_us) / 1000,
-      Double(h.wait_avg_us) / 1000, Double(h.send_max_us) / 1000)
+    let e2e = captureToScreenMs.map { String(format: "%.2f ms (p95 %.2f)", $0, captureToScreenP95 ?? 0) } ?? "–"
+    lines.append(String(format: "net %.2f ms  decode %.2f ms  capture→present %@", networkMs, decodeMs, e2e))
+    var loss = String(
+      format: "lost %.0f/s (%u total)  recovered %u  decode errors %u", lostPerSecond, lostTotal,
+      recovered, decodeErrors)
+    if let d = decodedToShownMs {
+      loss += String(format: "  decoded→shown %.2f ms (p95 %.2f)", d, decodedToShownP95 ?? 0)
+    }
+    lines.append(loss)
+    if let a = audio {
+      lines.append(
+        String(
+          format: "audio %.0f ms (target %.0f)  concealed %u  recovered %u  underruns %u",
+          a.bufferedMs, a.targetMs, a.concealed, a.recovered, a.underruns))
+    }
+    return lines.joined(separator: "\n")
   }
 }

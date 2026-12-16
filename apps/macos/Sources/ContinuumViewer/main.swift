@@ -118,7 +118,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     sidebar.keyEquivalentModifierMask = [.control, .command]
     view.addItem(sidebar)
     viewItem.submenu = view
-    streamMenu.install(in: main)
+    streamMenu.install(file: file, view: view, in: main)
+
+    let windowItem = NSMenuItem()
+    main.addItem(windowItem)
+    let windows = NSMenu(title: "Window")
+    windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    windows.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+    windows.addItem(.separator())
+    windows.addItem(
+      withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+    windowItem.submenu = windows
+    NSApp.windowsMenu = windows
     NSApp.mainMenu = main
   }
 }

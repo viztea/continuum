@@ -1,129 +1,147 @@
 import AppKit
 
-/// The "Stream" menu: every ⌃⌥⌘ hotkey as a menu item, so they're
-/// discoverable and reachable with the mouse. While streaming, StreamView's
-/// key monitor consumes ⌃⌥⌘ combos before menu key equivalents are looked
-/// at, so each shortcut acts once; the equivalents here are for display and
-/// for when the stream view isn't handling keys.
+/// The stream's commands, where a Mac app keeps them: screenshots and
+/// recording in File, what's shown in View, and the connection's own
+/// switches in a Connection menu. Each keeps its ⌃⌥⌘ shortcut: while
+/// streaming, keys go to the host, and StreamView's key monitor takes ⌃⌥⌘
+/// combos before menu key equivalents are looked at, so each acts once.
 @MainActor
-final class StreamMenu: NSObject, NSMenuDelegate {
+final class StreamMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
   private let model: AppModel
-  private let menu = NSMenu(title: "Stream")
+  private let connection = NSMenu(title: "Connection")
   private let displaysMenu = NSMenu(title: "Displays")
+  private let recordingOptions = NSMenu(title: "Recording Options")
   private static let hot: NSEvent.ModifierFlags = [.control, .option, .command]
 
   init(model: AppModel) {
     self.model = model
     super.init()
-    menu.delegate = self
-    menu.autoenablesItems = false
     displaysMenu.delegate = self
-    displaysMenu.autoenablesItems = false
+    recordingOptions.delegate = self
   }
 
-  func install(in main: NSMenu) {
+  /// Add the stream's items to File and View, and the Connection menu
+  /// after View.
+  func install(file: NSMenu, view: NSMenu, in main: NSMenu) {
+    file.addItem(.separator())
+    file.addItem(item("Save Screenshot", "p", #selector(screenshot)))
+    file.addItem(item("Copy Screenshot", "p", #selector(copyScreenshot), shift: true))
+    file.addItem(item("Copy Region…", "r", #selector(copyRegion)))
+    file.addItem(item("Save Region…", "r", #selector(saveRegion), shift: true))
+    file.addItem(.separator())
+    file.addItem(item("Record to File", "v", #selector(toggleRecording)))
+    file.addItem(item("Record to Clipboard", "v", #selector(recordToClipboard), shift: true))
+    file.addItem(item("Record Region to File…", "b", #selector(recordRegion)))
+    file.addItem(item("Record Region to Clipboard…", "b", #selector(recordRegionToClipboard), shift: true))
+    let options = NSMenuItem(title: "Recording Options", action: nil, keyEquivalent: "")
+    options.submenu = recordingOptions
+    file.addItem(options)
+
+    view.addItem(.separator())
+    view.addItem(item("Show Connection Info", "s", #selector(toggleStats)))
+    view.addItem(item("Show Controls", "m", #selector(toggleControls)))
+    view.addItem(item("Enter Full Screen", "f", #selector(toggleFullScreen)))
+    view.addItem(.separator())
+    view.addItem(
+      NSMenuItem(
+        title: "Show Toolbar", action: #selector(NSWindow.toggleToolbarShown(_:)), keyEquivalent: ""))
+    view.addItem(
+      NSMenuItem(
+        title: "Customize Toolbar…", action: #selector(NSWindow.runToolbarCustomizationPalette(_:)),
+        keyEquivalent: ""))
+
+    let displays = NSMenuItem(title: "Displays", action: nil, keyEquivalent: "")
+    displays.submenu = displaysMenu
+    connection.addItem(displays)
+    connection.addItem(.separator())
+    connection.addItem(item("Lock Pointer", "l", #selector(togglePointerLock)))
+    let keys = NSMenuItem(title: "Send Keys to Host", action: #selector(toggleKeyboard), keyEquivalent: "")
+    keys.target = self
+    connection.addItem(keys)
+    connection.addItem(.separator())
+    connection.addItem(item("Mute Audio", "a", #selector(toggleAudio)))
+    connection.addItem(item("Share Clipboard", "c", #selector(toggleClipboard)))
+    connection.addItem(item("Reset Host Zoom", "0", #selector(resetZoom)))
+    connection.addItem(.separator())
+    connection.addItem(item("Disconnect", "d", #selector(disconnect)))
     let item = NSMenuItem()
-    item.submenu = menu
+    item.submenu = connection
     main.addItem(item)
   }
 
-  func menuNeedsUpdate(_ menu: NSMenu) {
-    if menu === displaysMenu {
-      rebuildDisplays()
-    } else {
-      rebuild()
-    }
-  }
-
-  private func item(_ title: String, _ key: String, _ action: Selector, on: Bool = false) -> NSMenuItem {
+  private func item(_ title: String, _ key: String, _ action: Selector, shift: Bool = false)
+    -> NSMenuItem
+  {
     let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
-    i.keyEquivalentModifierMask = Self.hot
+    i.keyEquivalentModifierMask = shift ? Self.hot.union(.shift) : Self.hot
     i.target = self
-    i.state = on ? .on : .off
-    i.isEnabled = model.phase == .streaming
     return i
   }
 
-  private func rebuild() {
-    menu.removeAllItems()
-    menu.addItem(item("Disconnect", "d", #selector(disconnect)))
-    menu.addItem(.separator())
-    let displays = NSMenuItem(title: "Displays", action: nil, keyEquivalent: "")
-    displays.submenu = displaysMenu
-    displays.isEnabled = model.phase == .streaming && !model.displays.isEmpty
-    menu.addItem(displays)
-    menu.addItem(item("Show Stats", "s", #selector(toggleStats), on: model.showStats))
-    menu.addItem(item("Pointer Lock", "l", #selector(togglePointerLock), on: model.pointerLocked))
-    menu.addItem(item("Show Controls", "m", #selector(toggleControls), on: model.hudVisible))
-    menu.addItem(item("Mute Audio", "a", #selector(toggleAudio), on: model.audioMuted))
-    menu.addItem(item("Sync Clipboard", "c", #selector(toggleClipboard), on: model.clipboardSync))
-    menu.addItem(item("Reset Host Zoom", "0", #selector(resetZoom)))
-    menu.addItem(.separator())
-    menu.addItem(item("Save Screenshot", "p", #selector(screenshot)))
-    let copy = item("Copy Screenshot", "p", #selector(copyScreenshot))
-    copy.keyEquivalentModifierMask = Self.hot.union(.shift)
-    menu.addItem(copy)
-    menu.addItem(item("Copy Region…", "r", #selector(copyRegion)))
-    let saveRegion = item("Save Region…", "r", #selector(saveRegion))
-    saveRegion.keyEquivalentModifierMask = Self.hot.union(.shift)
-    menu.addItem(saveRegion)
-    menu.addItem(.separator())
-    if model.recordingSince != nil {
-      menu.addItem(item("Stop Recording", "v", #selector(toggleRecording)))
-    } else {
-      menu.addItem(item("Record to File", "v", #selector(toggleRecording)))
-      let clip = item("Record to Clipboard", "v", #selector(recordToClipboard))
-      clip.keyEquivalentModifierMask = Self.hot.union(.shift)
-      menu.addItem(clip)
-      menu.addItem(item("Record Region to File…", "b", #selector(recordRegion)))
-      let regionClip = item("Record Region to Clipboard…", "b", #selector(recordRegionToClipboard))
-      regionClip.keyEquivalentModifierMask = Self.hot.union(.shift)
-      menu.addItem(regionClip)
+  // MARK: state
+
+  func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    let streaming = model.phase == .streaming
+    let recording = model.recordingSince != nil
+    switch item.action {
+    case #selector(toggleStats):
+      item.title = model.showStats ? "Hide Connection Info" : "Show Connection Info"
+    case #selector(toggleControls):
+      item.state = model.hudVisible ? .on : .off
+      return streaming && model.fullScreen
+    case #selector(toggleFullScreen):
+      item.title = model.fullScreen ? "Exit Full Screen" : "Enter Full Screen"
+    case #selector(togglePointerLock):
+      item.title = model.pointerLocked ? "Unlock Pointer" : "Lock Pointer"
+    case #selector(toggleKeyboard):
+      item.state = model.keyboardCaptured ? .on : .off
+    case #selector(toggleAudio):
+      item.state = model.audioMuted ? .on : .off
+    case #selector(toggleClipboard):
+      item.state = model.clipboardSync ? .on : .off
+    case #selector(toggleRecording):
+      item.title = recording ? "Stop Recording" : "Record to File"
+    case #selector(recordToClipboard), #selector(recordRegion), #selector(recordRegionToClipboard):
+      return streaming && !recording
+    default:
+      break
     }
-    let options = NSMenu()
-    for (title, key, fallback) in [
-      ("Show Cursor", "recordCursor", true), ("Show Clicks", "recordClicks", false),
-      ("Show Keystrokes", "recordKeys", false), ("Include Audio", "recordAudio", true),
-    ] {
-      let i = NSMenuItem(title: title, action: #selector(toggleOption(_:)), keyEquivalent: "")
-      i.target = self
-      i.representedObject = key
-      i.state = (UserDefaults.standard.object(forKey: key) as? Bool ?? fallback) ? .on : .off
-      options.addItem(i)
-    }
-    let optionsItem = NSMenuItem(title: "Recording Options", action: nil, keyEquivalent: "")
-    optionsItem.submenu = options
-    menu.addItem(optionsItem)
-    let fullScreen = model.streamWindow?.isFullScreen == true
-    menu.addItem(
-      item(fullScreen ? "Exit Full Screen" : "Enter Full Screen", "f", #selector(toggleFullScreen)))
+    return streaming
   }
 
-  private func rebuildDisplays() {
-    displaysMenu.removeAllItems()
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    menu.removeAllItems()
+    if menu === recordingOptions {
+      for item in RecordingOptionMenu.menuItems() { menu.addItem(item) }
+      return
+    }
     for (index, d) in model.displays.enumerated() {
-      let key = index < 9 ? "\(index + 1)" : ""
       let title = d.width > 0 ? "\(d.name) (\(d.sizeLabel))" : d.name
-      let i = item(title, key, #selector(selectDisplay(_:)), on: d.id == model.activeDisplay)
-      if key.isEmpty { i.keyEquivalentModifierMask = [] }
+      let i = item(title, index < 9 ? "\(index + 1)" : "", #selector(selectDisplay(_:)))
+      if index >= 9 { i.keyEquivalentModifierMask = [] }
+      i.state = d.id == model.activeDisplay ? .on : .off
       i.tag = Int(d.id)
       if d.isVirtual { i.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil) }
-      displaysMenu.addItem(i)
+      menu.addItem(i)
+    }
+    if menu.items.isEmpty {
+      let none = NSMenuItem(title: "No Displays", action: nil, keyEquivalent: "")
+      none.isEnabled = false
+      menu.addItem(none)
     }
   }
+
+  // MARK: actions
 
   @objc private func disconnect() { model.disconnect() }
   @objc private func toggleStats() { model.showStats.toggle() }
   @objc private func togglePointerLock() { model.togglePointerLock() }
+  @objc private func toggleKeyboard() { model.setKeyboardCaptured(!model.keyboardCaptured) }
   @objc private func toggleControls() { model.toggleHUD() }
   @objc private func toggleFullScreen() { model.toggleFullScreen() }
   @objc private func resetZoom() { model.resetHostZoom() }
   @objc private func screenshot() { model.takeScreenshot() }
   @objc private func toggleRecording() { model.toggleRecording() }
-  @objc private func toggleOption(_ sender: NSMenuItem) {
-    guard let key = sender.representedObject as? String else { return }
-    UserDefaults.standard.set(sender.state != .on, forKey: key)
-  }
   @objc private func recordToClipboard() { model.toggleRecording(toClipboard: true) }
   @objc private func recordRegion() { model.toggleRecording(region: true) }
   @objc private func recordRegionToClipboard() {

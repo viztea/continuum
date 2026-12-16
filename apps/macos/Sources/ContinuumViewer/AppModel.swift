@@ -49,8 +49,11 @@ final class AppModel: ObservableObject {
   @Published private(set) var stats = ""
   /// Frame rate, bitrate and round trip, for the toolbar.
   @Published private(set) var summary = ""
+  /// The latest reading for Connection Info (while it or the stats show).
+  @Published private(set) var info: ConnectionInfo?
   /// Brief note over the stream ("Screenshot saved…").
   @Published private(set) var toast: String?
+  @Published private(set) var toastSymbol = "camera"
   private var toastWork: DispatchWorkItem?
   /// Host's adaptive video bitrate target (Mbit/s; 0 = unknown), for the HUD.
   @Published private(set) var targetMbps: Double = 0
@@ -314,7 +317,9 @@ final class AppModel: ObservableObject {
   }
 
   func pointerLockChanged(_ locked: Bool) {
+    guard locked != pointerLocked else { return }
     pointerLocked = locked
+    if locked { showToast("Pointer locked. Press ⌃⌥⌘L to release it.", symbol: "cursorarrow.square") }
   }
 
   /// Keys go to the host only after a click in the stream; a click anywhere
@@ -436,10 +441,10 @@ final class AppModel: ObservableObject {
       recordingRegion = crop
       client.record(to: r)
       recordingSince = Date()
-      showToast(toClipboard ? "Recording to the clipboard" : "Recording")
+      showToast(toClipboard ? "Recording to the clipboard" : "Recording", symbol: "record.circle")
     } catch {
       NSLog("continuum: recording failed: \(error)")
-      showToast("Couldn't start recording")
+      showToast("Couldn't start recording", symbol: "record.circle")
     }
   }
 
@@ -462,7 +467,7 @@ final class AppModel: ObservableObject {
           !ok
           ? "Couldn't save the recording"
           : toClipboard ? "Recording copied" : "Recording saved to \(folder)"
-        self?.showToast(reason.map { "\($0). \(what)" } ?? what)
+        self?.showToast(reason.map { "\($0). \(what)" } ?? what, symbol: "record.circle")
       }
     }
   }
@@ -623,8 +628,9 @@ final class AppModel: ObservableObject {
       ?? fm.homeDirectoryForCurrentUser
   }
 
-  func showToast(_ text: String) {
+  func showToast(_ text: String, symbol: String = "camera") {
     toastWork?.cancel()
+    toastSymbol = symbol
     toast = text
     let work = DispatchWorkItem { [weak self] in self?.toast = nil }
     toastWork = work
@@ -659,7 +665,9 @@ final class AppModel: ObservableObject {
           if s != self.summary { self.summary = s }
         }
         guard self.showStats || log else { return }
-        let text = client.statsText()
+        let info = client.info()
+        self.info = info
+        let text = info.text
         if log {
           NSLog("continuum stats: %@", text.replacingOccurrences(of: "\n", with: " | "))
         }
