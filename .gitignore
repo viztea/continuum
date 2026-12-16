@@ -2,3 +2,4 @@
 /apps/macos/.build
 /apps/macos/*.app
 .DS_Store
+.dev

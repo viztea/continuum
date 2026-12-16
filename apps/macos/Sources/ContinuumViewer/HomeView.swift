@@ -265,7 +265,7 @@ private struct HostRow: View {
                   .linearGradient(
                     colors: [Color(red: 0.25, green: 0.55, blue: 1.0), Color(red: 0.1, green: 0.4, blue: 0.95)],
                     startPoint: .top, endPoint: .bottom))
-                : AnyShapeStyle(.white.opacity(0.10)),
+                : AnyShapeStyle(.quaternary),
               in: RoundedRectangle(cornerRadius: 11, style: .continuous))
           if live {
             Circle()
