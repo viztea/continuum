@@ -2,15 +2,17 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// The stream's own window, one per connection: the remote desktop edge to
-/// edge with floating SwiftUI overlays. The title bar is removed from
-/// hit-testing while streaming so the top edge belongs to the remote desktop.
+/// The stream's own window, one per connection. In a window, the title bar
+/// is the toolbar (host, live summary, controls) and the remote desktop
+/// fills the rest, so its top edge is free for input. Full screen is the
+/// desktop edge to edge, with a floating bar revealed at the top edge.
 /// Closing it disconnects; the main window stays.
 @MainActor
 final class StreamWindowController: NSWindowController, NSWindowDelegate {
   let model: AppModel
   private(set) var streamView: StreamView?
   private var subscriptions = Set<AnyCancellable>()
+  private var clickMonitor: Any?
   private var sizeReport: DispatchWorkItem?
   private var lastReported: (UInt32, UInt32, Float, UInt16)?
   /// Settings → "Send system shortcuts to the host".
@@ -28,19 +30,40 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     self.model = model
     let window = StreamWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      styleMask: [.titled, .closable, .miniaturizable, .resizable],
       backing: .buffered, defer: false)
-    window.titlebarAppearsTransparent = true
+    window.appearance = NSAppearance(named: .darkAqua)
     window.titleVisibility = .hidden
-    window.titlebarSeparatorStyle = .none
+    window.titlebarSeparatorStyle = .line
     window.title = title
     window.backgroundColor = .black
     window.collectionBehavior.insert(.fullScreenPrimary)
-    window.minSize = NSSize(width: 480, height: 300)
+    // Wide enough for the toolbar's controls.
+    window.minSize = NSSize(width: 760, height: 360)
     window.isReleasedWhenClosed = false
     window.center()
     super.init(window: window)
     window.delegate = self
+    addToolbar(to: window)
+
+    // A click anywhere in this window but the stream (toolbar, controls,
+    // title bar) gives the keyboard back to this Mac.
+    clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
+      [weak self] event in
+      guard let self, let window = self.window, event.window === window,
+        self.model.phase == .streaming, let stream = self.streamView
+      else { return event }
+      let hit = (window.contentView?.superview ?? window.contentView)?
+        .hitTest(event.locationInWindow)
+      if hit !== stream, !(hit is RegionSelectView) {
+        self.model.setKeyboardCaptured(false)
+      }
+      return event
+    }
+    model.$keyboardCaptured
+      .removeDuplicates()
+      .sink { [weak self] _ in DispatchQueue.main.async { self?.updateKeyTap() } }
+      .store(in: &subscriptions)
 
     model.$hudVisible
       .removeDuplicates()
@@ -97,11 +120,10 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     window.isMovableByWindowBackground = false
     window.makeFirstResponder(container.streamView)
     streamView = container.streamView
-    setTitlebarHidden(true)
+    fullScreenChanged()
     if window.styleMask.contains(.fullScreen) {
       NSApp.presentationOptions = Self.streamingFullScreen
     }
-    container.streamView.renderer?.setFullScreen(isFullScreen)
     showWindow(nil)
     window.makeKeyAndOrderFront(nil)
     // CONTINUUM_FULLSCREEN (testing): go full screen once streaming starts.
@@ -158,9 +180,38 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     window.setFrame(frame, display: true, animate: false)
   }
 
-  /// The stream follows the window (virtual display): any size goes.
+  /// The stream follows the window (virtual display). The host makes it a
+  /// multiple of 8 pixels wide and an even number high, and the viewer
+  /// letterboxed the rest in black: keep the window to those steps so the
+  /// video fills it exactly.
   func followWindowSize() {
-    window?.contentResizeIncrements = NSSize(width: 1, height: 1)
+    guard let window else { return }
+    window.contentResizeIncrements = NSSize(width: 1, height: 1)
+    snapToHost = true
+    guard !isFullScreen else { return }
+    let content = window.contentRect(forFrameRect: window.frame).size
+    let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: snapped(content))).size
+    guard size != window.frame.size else { return }
+    var frame = window.frame
+    frame.origin.y += frame.height - size.height  // keep the top edge
+    frame.size = size
+    window.setFrame(frame, display: true)
+  }
+
+  /// The window follows the host's virtual display sizes (see above).
+  private var snapToHost = false
+
+  private func snapped(_ content: NSSize) -> NSSize {
+    let s = window?.backingScaleFactor ?? 2
+    return NSSize(
+      width: (content.width * s / 8).rounded(.down) * 8 / s,
+      height: (content.height * s / 2).rounded(.down) * 2 / s)
+  }
+
+  func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+    guard snapToHost, !isFullScreen else { return frameSize }
+    let content = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
+    return sender.frameRect(forContentRect: NSRect(origin: .zero, size: snapped(content))).size
   }
 
   /// Tell the host the stream area's pixel size, debounced while resizing.
@@ -211,6 +262,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     if native.width <= maxW, native.height <= maxH, native.width >= 640 {
       content = native
     }
+    snapToHost = false
     window.contentAspectRatio = size
     let current = window.frame
     var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: content))
@@ -253,11 +305,20 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   }
 
   /// Full screen presents immediately (see MetalRenderer.setFullScreen).
-  private func fullScreenChanged() {
-    streamView?.renderer?.setFullScreen(isFullScreen)
+  /// Full screen has no toolbar: the floating bar comes down at the top
+  /// edge instead. A window has no floating bar.
+  private func fullScreenChanged(_ full: Bool? = nil) {
+    let full = full ?? isFullScreen
+    streamView?.renderer?.setFullScreen(full)
+    model.fullScreen = full
+    if !full { model.hudVisible = false }
+    streamView?.hudVisible = full && model.hudVisible
+    setTitlebarHidden(full)
   }
 
+  func windowWillEnterFullScreen(_ notification: Notification) { fullScreenChanged(true) }
   func windowDidEnterFullScreen(_ notification: Notification) { fullScreenChanged() }
+  func windowWillExitFullScreen(_ notification: Notification) { fullScreenChanged(false) }
   func windowDidExitFullScreen(_ notification: Notification) { fullScreenChanged() }
 
   private func exitEdgeFullScreen() {
@@ -267,16 +328,81 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     window.level = saved.level
     window.setFrame(saved.frame, display: true)
     NSApp.presentationOptions = []
-    setTitlebarHidden(!model.hudVisible)
     if let streamView { window.makeFirstResponder(streamView) }
     reportViewerSize(immediately: true)
     fullScreenChanged()
   }
 
+  // MARK: region select
+
+  private var regionView: RegionSelectView?
+
+  /// Let the user drag out a region of the stream; `done` gets it in stream
+  /// pixels (top-left origin), or nil if cancelled.
+  func selectRegion(_ done: @escaping (CGRect?) -> Void) {
+    guard regionView == nil, let window, let container = window.contentView,
+      let streamView, let (video, pixels) = streamView.videoFrame()
+    else { return }
+    streamView.setPointerLock(false)
+    let rect = streamView.convert(video, to: container)
+    let view = RegionSelectView(frame: container.bounds, video: rect, videoPixels: pixels)
+    view.autoresizingMask = [.width, .height]
+    let end: (CGRect?) -> Void = { [weak self, weak view] region in
+      guard let self, let view, self.regionView === view else { return }
+      self.regionView = nil
+      view.removeFromSuperview()
+      streamView.selecting = false
+      streamView.cancelSelection = nil
+      window.makeFirstResponder(streamView)
+      // Let the overlay leave the screen before the frame is read.
+      DispatchQueue.main.async { done(region) }
+    }
+    view.finish = end
+    streamView.cancelSelection = { end(nil) }
+    streamView.selecting = true
+    model.client?.releaseAll()
+    container.addSubview(view)
+    regionView = view
+    window.makeFirstResponder(view)
+    window.invalidateCursorRects(for: view)
+  }
+
   // MARK: chrome
 
-  /// Hiding the title bar container (not just making it transparent) stops
-  /// it from eating clicks along the top of the stream.
+  /// The toolbar: title bar accessories either side of the window buttons'
+  /// space (dragging the empty part moves the window, as usual).
+  private func addToolbar(to window: NSWindow) {
+    let title = NSTitlebarAccessoryViewController()
+    title.layoutAttribute = .leading
+    // Both sides as tall as the title bar, so their contents centre on the
+    // window buttons.
+    let barHeight = max(
+      window.frame.height - window.contentRect(forFrameRect: window.frame).height, 28)
+    let titleView = NSHostingView(rootView: ToolbarTitle().environmentObject(model))
+    titleView.frame.size = NSSize(width: 420, height: barHeight)
+    title.view = titleView
+    window.addTitlebarAccessoryViewController(title)
+
+    let controls = NSTitlebarAccessoryViewController()
+    controls.layoutAttribute = .trailing
+    let controlsView = NSHostingView(rootView: ToolbarControls().environmentObject(model))
+    controls.view = controlsView
+    window.addTitlebarAccessoryViewController(controls)
+    // Its width follows the buttons (the display picker comes and goes).
+    model.$displays
+      .map { $0.count > 1 }
+      .removeDuplicates()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak controlsView] _ in
+        guard let v = controlsView else { return }
+        v.layoutSubtreeIfNeeded()
+        v.frame.size = NSSize(width: v.fittingSize.width, height: barHeight)
+      }
+      .store(in: &subscriptions)
+  }
+
+  /// Full screen: hide the title bar container (not just the buttons) so it
+  /// doesn't slide down or eat clicks along the top of the stream.
   private func setTitlebarHidden(_ hidden: Bool) {
     guard let window else { return }
     for b in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
@@ -286,8 +412,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   }
 
   private func hudVisibilityChanged(_ visible: Bool) {
-    setTitlebarHidden(!visible)
-    streamView?.hudVisible = visible
+    streamView?.hudVisible = visible && isFullScreen
   }
 
   /// Full screen while streaming: no menu bar (and so no Dock, which macOS
@@ -306,6 +431,8 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   }
 
   func windowWillClose(_ notification: Notification) {
+    if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+    clickMonitor = nil
     // The user closed the stream window: disconnect (the main window stays).
     if !closing { model.disconnect() }
   }
@@ -315,7 +442,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   private func updateKeyTap() {
     let want =
       UserDefaults.standard.bool(forKey: "captureSystemShortcuts") && model.phase == .streaming
-      && window?.isKeyWindow == true
+      && window?.isKeyWindow == true && model.keyboardCaptured
     if want, !keyTap.isRunning {
       keyTap.start()
     } else if !want, keyTap.isRunning {
@@ -323,13 +450,25 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     }
   }
 
-  func windowDidBecomeKey(_ notification: Notification) { updateKeyTap() }
+  private var capturedBeforeResign = false
+
+  func windowDidBecomeKey(_ notification: Notification) {
+    if capturedBeforeResign, model.phase == .streaming {
+      capturedBeforeResign = false
+      model.setKeyboardCaptured(true)
+    }
+    updateKeyTap()
+  }
 
   func windowDidResignKey(_ notification: Notification) {
     updateKeyTap()
     if model.phase == .streaming {
       model.client?.releaseAll()
       streamView?.setPointerLock(false)
+      // Back to this window (⌘Tab, a click): as it was, unless that click
+      // is outside the stream.
+      capturedBeforeResign = model.keyboardCaptured
+      model.setKeyboardCaptured(false)
     }
   }
 }
@@ -351,7 +490,8 @@ final class StreamContainer: NSView {
     let stats = PassthroughHostingView(rootView: StatsPanel().environmentObject(model))
     let status = NSHostingView(rootView: StreamStatus().environmentObject(model))
     let hint = PassthroughHostingView(rootView: StreamHint().environmentObject(model))
-    for v in [hint, hud, stats, status] as [NSView] {
+    let toast = PassthroughHostingView(rootView: StreamToast().environmentObject(model))
+    for v in [hint, hud, stats, status, toast] as [NSView] {
       v.translatesAutoresizingMaskIntoConstraints = false
       addSubview(v)
     }
@@ -368,6 +508,8 @@ final class StreamContainer: NSView {
       status.centerYAnchor.constraint(equalTo: centerYAnchor),
       hint.centerXAnchor.constraint(equalTo: centerXAnchor),
       hint.topAnchor.constraint(equalTo: topAnchor, constant: 18),
+      toast.centerXAnchor.constraint(equalTo: centerXAnchor),
+      toast.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -24),
     ])
 
     streamView.model = model
@@ -389,6 +531,7 @@ final class StreamContainer: NSView {
     bind(hud, model.$hudVisible.combineLatest(streaming).map { $0 && $1 }.eraseToAnyPublisher(), hideDelay: 0.35)
     bind(stats, model.$showStats.combineLatest(streaming).map { $0 && $1 }.eraseToAnyPublisher(), hideDelay: 0)
     bind(hint, model.$showHint.eraseToAnyPublisher(), hideDelay: 0.4)
+    bind(toast, model.$toast.map { $0 != nil }.eraseToAnyPublisher(), hideDelay: 0.3)
     bind(status, model.$phase.map { $0 == .connecting }.eraseToAnyPublisher(), hideDelay: 0)
   }
 
@@ -405,4 +548,103 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
 final class StreamWindow: NSWindow {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
+}
+
+/// Drag out a rectangle over the stream (Escape or a click cancels).
+/// Reports it in stream pixels, top-left origin.
+final class RegionSelectView: NSView {
+  private let video: CGRect
+  private let videoPixels: CGSize
+  private var start: NSPoint?
+  private var current: NSPoint?
+  var finish: ((CGRect?) -> Void)?
+
+  init(frame: NSRect, video: CGRect, videoPixels: CGSize) {
+    self.video = video
+    self.videoPixels = videoPixels
+    super.init(frame: frame)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+  override var acceptsFirstResponder: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+
+  private var selection: NSRect? {
+    guard let a = start, let b = current else { return nil }
+    let r = NSRect(
+      x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+    return r.intersection(video)
+  }
+
+  private func clamp(_ p: NSPoint) -> NSPoint {
+    NSPoint(x: min(max(p.x, video.minX), video.maxX), y: min(max(p.y, video.minY), video.maxY))
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    start = clamp(convert(event.locationInWindow, from: nil))
+    current = start
+    needsDisplay = true
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    current = clamp(convert(event.locationInWindow, from: nil))
+    needsDisplay = true
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    current = clamp(convert(event.locationInWindow, from: nil))
+    guard let r = selection, r.width >= 4, r.height >= 4 else {
+      finish?(nil)
+      return
+    }
+    let sx = videoPixels.width / video.width
+    let sy = videoPixels.height / video.height
+    finish?(
+      CGRect(
+        x: (r.minX - video.minX) * sx, y: (video.maxY - r.maxY) * sy,
+        width: r.width * sx, height: r.height * sy))
+  }
+
+  override func rightMouseDown(with event: NSEvent) { finish?(nil) }
+
+  override func draw(_ dirtyRect: NSRect) {
+    NSColor.black.withAlphaComponent(0.35).setFill()
+    let dim = NSBezierPath(rect: bounds)
+    if let r = selection {
+      dim.append(NSBezierPath(rect: r).reversed)
+    }
+    dim.fill()
+    if let r = selection {
+      NSColor.white.withAlphaComponent(0.9).setStroke()
+      let border = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
+      border.lineWidth = 1
+      border.stroke()
+      let label = "\(Int((r.width * videoPixels.width / video.width).rounded())) × \(Int((r.height * videoPixels.height / video.height).rounded()))" as NSString
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+        .foregroundColor: NSColor.white,
+      ]
+      let size = label.size(withAttributes: attrs)
+      let box = NSRect(
+        x: r.maxX - size.width - 10, y: max(r.minY - size.height - 10, 4),
+        width: size.width + 8, height: size.height + 4)
+      NSColor.black.withAlphaComponent(0.6).setFill()
+      NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+      label.draw(at: NSPoint(x: box.minX + 4, y: box.minY + 2), withAttributes: attrs)
+    } else {
+      let hint = "Drag to select a region  ·  Esc to cancel" as NSString
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.white,
+      ]
+      let size = hint.size(withAttributes: attrs)
+      let box = NSRect(
+        x: bounds.midX - size.width / 2 - 12, y: bounds.maxY - size.height - 40,
+        width: size.width + 24, height: size.height + 12)
+      NSColor.black.withAlphaComponent(0.6).setFill()
+      NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2).fill()
+      hint.draw(at: NSPoint(x: box.minX + 12, y: box.minY + 6), withAttributes: attrs)
+    }
+  }
 }

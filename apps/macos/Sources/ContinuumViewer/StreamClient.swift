@@ -242,6 +242,8 @@ final class StreamClient {
   func releaseAll() { cn_release_all(raw) }
   func selectDisplay(_ id: UInt32) { cn_select_display(raw, id) }
   func resetZoom() { cn_reset_zoom(raw) }
+  /// Exact pixels over the whole screen now (before a screenshot).
+  func sharpenAll() { cn_sharpen_all(raw) }
   /// Video area in pixels plus backing scale (the host sizes its virtual
   /// display to it).
   func viewerSize(width: UInt32, height: UInt32, scale: Float, refreshHz: UInt16) {
@@ -256,6 +258,16 @@ final class StreamClient {
     var s = CnStats()
     cn_get_stats(raw, &s)
     return Double(s.target_kbps) / 1000
+  }
+
+  /// One line for the toolbar (frame rate, bitrate, round trip); unlike
+  /// `statsText`, resets nothing.
+  func summaryText() -> String {
+    guard let raw else { return "" }
+    var s = CnStats()
+    cn_get_stats(raw, &s)
+    return String(
+      format: "%.0f fps · %.1f Mbps · %.1f ms", s.fps, s.mbps, Double(s.rtt_us) / 1000)
   }
 
   /// Text for the overlay; resets the local accumulators.

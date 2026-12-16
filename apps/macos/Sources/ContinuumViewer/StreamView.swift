@@ -6,7 +6,8 @@ import QuartzCore
 ///
 /// Local hotkeys (⌃⌥⌘ + key): M controls, 1–9 display, S stats, L pointer
 /// lock, F full screen, D disconnect, A mute host audio, C clipboard sync,
-/// 0 reset host zoom, Q quit.
+/// P screenshot (⇧ copies), R region to the clipboard (⇧ saves), 0 reset
+/// host zoom, Q quit.
 final class StreamView: NSView {
   var client: StreamClient?
   weak var model: AppModel?
@@ -16,6 +17,28 @@ final class StreamView: NSView {
   /// Set by the window controller; shows the local cursor while the HUD is up.
   var hudVisible = false {
     didSet { updateCursor() }
+  }
+
+  /// A region is being selected over the stream: show the local cursor,
+  /// keep keys here (Escape calls `cancelSelection`).
+  var selecting = false {
+    didSet { updateCursor() }
+  }
+  var cancelSelection: (() -> Void)?
+
+  /// Where the video is drawn, in view points (bottom-left origin), and the
+  /// video's size in pixels.
+  func videoFrame() -> (CGRect, CGSize)? {
+    guard let renderer else { return nil }
+    let video = renderer.videoSize
+    let s = backingScale
+    let fit = MetalRenderer.fitRect(
+      video: video, in: CGSize(width: bounds.width * s, height: bounds.height * s))
+    guard fit.width > 0, fit.height > 0, video.width > 0 else { return nil }
+    // fitRect is top-left origin in pixels.
+    let rect = CGRect(
+      x: fit.minX / s, y: bounds.height - fit.maxY / s, width: fit.width / s, height: fit.height / s)
+    return (rect, video)
   }
 
   /// Height of the HUD region at the top: no input is forwarded under it
@@ -156,12 +179,19 @@ final class StreamView: NSView {
       return event
     }
 
-    let hot: NSEvent.ModifierFlags = [.control, .option, .command]
-    if event.type == .keyDown,
-      event.modifierFlags.intersection(.deviceIndependentFlagsMask).isSuperset(of: hot)
-    {
-      if handleHotkey(event.keyCode) { return nil }
+    // Selecting a region: keys stay here; Escape cancels.
+    if selecting {
+      if event.type == .keyDown, event.keyCode == 0x35 { cancelSelection?() }
+      return nil
     }
+
+    let hot: NSEvent.ModifierFlags = [.control, .option, .command]
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    if event.type == .keyDown, flags.isSuperset(of: hot) {
+      if handleHotkey(event.keyCode, shift: flags.contains(.shift)) { return nil }
+    }
+    // Keys are this Mac's until the stream is clicked (menu shortcuts work).
+    guard model?.keyboardCaptured == true else { return event }
 
     guard let client, model?.phase == .streaming else { return nil }
     switch event.type {
@@ -190,7 +220,7 @@ final class StreamView: NSView {
     return nil
   }
 
-  private func handleHotkey(_ keyCode: UInt16) -> Bool {
+  private func handleHotkey(_ keyCode: UInt16, shift: Bool) -> Bool {
     guard let model else { return false }
     let digits: [UInt16: Int] = [
       0x12: 0, 0x13: 1, 0x14: 2, 0x15: 3, 0x17: 4, 0x16: 5, 0x1A: 6, 0x1C: 7, 0x19: 8,
@@ -209,6 +239,8 @@ final class StreamView: NSView {
     case 0x1D: model.resetHostZoom()  // 0
     case 0x00: model.toggleAudio()  // A
     case 0x08: model.toggleClipboardSync()  // C
+    case 0x23: model.takeScreenshot(toClipboard: shift)  // P (⇧: copy)
+    case 0x0F: model.takeRegionScreenshot(toClipboard: !shift)  // R (⇧: save)
     default: return false
     }
     return true
@@ -245,7 +277,8 @@ final class StreamView: NSView {
   private func updateCursor() {
     let streaming = model?.phase == .streaming
     let local = remoteImage != nil && remoteVisible
-    let hide = pointerLocked || (pointerInside && !hudVisible && streaming && !local)
+    let hide =
+      !selecting && (pointerLocked || (pointerInside && !hudVisible && streaming && !local))
     if hide != cursorHidden {
       cursorHidden = hide
       if hide { NSCursor.hide() } else { NSCursor.unhide() }
@@ -254,7 +287,7 @@ final class StreamView: NSView {
   }
 
   override func resetCursorRects() {
-    if let c = scaledRemoteCursor(), remoteVisible, !hudVisible, !pointerLocked {
+    if let c = scaledRemoteCursor(), remoteVisible, !hudVisible, !pointerLocked, !selecting {
       addCursorRect(visibleRect, cursor: c)
     }
   }
@@ -327,7 +360,9 @@ final class StreamView: NSView {
   }
 
   override func mouseMoved(with event: NSEvent) {
-    if !pointerLocked, let model, model.phase == .streaming {
+    // Full screen only: a window has its toolbar, and the top of the
+    // stream belongs to the remote desktop.
+    if !pointerLocked, let model, model.phase == .streaming, model.fullScreen {
       let top = distanceFromTop(event)
       if top <= 2 {
         model.revealHUD()
@@ -342,14 +377,18 @@ final class StreamView: NSView {
   override func rightMouseDragged(with event: NSEvent) { sendMotion(event) }
   override func otherMouseDragged(with event: NSEvent) { sendMotion(event) }
 
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
   override func mouseDown(with event: NSEvent) {
     window?.makeFirstResponder(self)
+    model?.setKeyboardCaptured(true)
     guard !overHUD(event) else { return }
     sendMotion(event)
     client?.button(1, down: true)
   }
   override func mouseUp(with event: NSEvent) { client?.button(1, down: false) }
   override func rightMouseDown(with event: NSEvent) {
+    model?.setKeyboardCaptured(true)
     guard !overHUD(event) else { return }
     client?.button(2, down: true)
   }

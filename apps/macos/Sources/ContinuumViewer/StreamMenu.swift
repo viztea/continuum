@@ -58,6 +58,15 @@ final class StreamMenu: NSObject, NSMenuDelegate {
     menu.addItem(item("Mute Audio", "a", #selector(toggleAudio), on: model.audioMuted))
     menu.addItem(item("Sync Clipboard", "c", #selector(toggleClipboard), on: model.clipboardSync))
     menu.addItem(item("Reset Host Zoom", "0", #selector(resetZoom)))
+    menu.addItem(.separator())
+    menu.addItem(item("Save Screenshot", "p", #selector(screenshot)))
+    let copy = item("Copy Screenshot", "p", #selector(copyScreenshot))
+    copy.keyEquivalentModifierMask = Self.hot.union(.shift)
+    menu.addItem(copy)
+    menu.addItem(item("Copy Region…", "r", #selector(copyRegion)))
+    let saveRegion = item("Save Region…", "r", #selector(saveRegion))
+    saveRegion.keyEquivalentModifierMask = Self.hot.union(.shift)
+    menu.addItem(saveRegion)
     let fullScreen = model.streamWindow?.isFullScreen == true
     menu.addItem(
       item(fullScreen ? "Exit Full Screen" : "Enter Full Screen", "f", #selector(toggleFullScreen)))
@@ -82,6 +91,10 @@ final class StreamMenu: NSObject, NSMenuDelegate {
   @objc private func toggleControls() { model.toggleHUD() }
   @objc private func toggleFullScreen() { model.toggleFullScreen() }
   @objc private func resetZoom() { model.resetHostZoom() }
+  @objc private func screenshot() { model.takeScreenshot() }
+  @objc private func copyScreenshot() { model.takeScreenshot(toClipboard: true) }
+  @objc private func copyRegion() { model.takeRegionScreenshot(toClipboard: true) }
+  @objc private func saveRegion() { model.takeRegionScreenshot(toClipboard: false) }
   @objc private func toggleAudio() { model.toggleAudio() }
   @objc private func toggleClipboard() { model.toggleClipboardSync() }
   @objc private func selectDisplay(_ sender: NSMenuItem) { model.selectDisplay(UInt32(sender.tag)) }

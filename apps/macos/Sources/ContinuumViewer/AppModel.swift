@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ImageIO
 
 struct RemoteDisplay: Identifiable, Equatable {
   let id: UInt32
@@ -35,9 +36,17 @@ final class AppModel: ObservableObject {
   @Published private(set) var hostFingerprint = ""
   @Published private(set) var displays: [RemoteDisplay] = []
   @Published private(set) var activeDisplay: UInt32 = 0
+  /// Floating controls (full screen only; a window has its toolbar).
   @Published var hudVisible = false
+  /// The stream window is full screen (set by its controller).
+  @Published var fullScreen = false
   @Published var showStats = false
   @Published private(set) var stats = ""
+  /// Frame rate, bitrate and round trip, for the toolbar.
+  @Published private(set) var summary = ""
+  /// Brief note over the stream ("Screenshot saved…").
+  @Published private(set) var toast: String?
+  private var toastWork: DispatchWorkItem?
   /// Host's adaptive video bitrate target (Mbit/s; 0 = unknown), for the HUD.
   @Published private(set) var targetMbps: Double = 0
   @Published private(set) var pointerLocked = false
@@ -179,6 +188,7 @@ final class AppModel: ObservableObject {
       break
     case .connected:
       hostFingerprint = message
+      keyboardCaptured = true
       phase = .streaming
       remember(RecentHost(name: hostName, address: address))
       showHint = true
@@ -292,6 +302,18 @@ final class AppModel: ObservableObject {
     pointerLocked = locked
   }
 
+  /// Keys go to the host only after a click in the stream; a click anywhere
+  /// else in the window (toolbar, controls) or leaving the window gives
+  /// them back to this Mac.
+  @Published private(set) var keyboardCaptured = true
+
+  func setKeyboardCaptured(_ captured: Bool) {
+    guard captured != keyboardCaptured else { return }
+    keyboardCaptured = captured
+    // Nothing stays held on the host while keys are ours.
+    if !captured { client?.releaseAll() }
+  }
+
   func toggleClipboardSync() {
     setClipboardSync(!clipboardSync)
   }
@@ -322,6 +344,130 @@ final class AppModel: ObservableObject {
 
   /// Undo an accidental desktop zoom on the host (⌘ + scroll arrives as
   /// Meta + scroll, which zooms KDE).
+  /// Screenshot of the stream as shown (full resolution, lossless tiles
+  /// included): saved as a PNG where macOS saves screenshots (the Desktop
+  /// unless changed), or copied to the clipboard.
+  func takeScreenshot(toClipboard: Bool = false) {
+    capture(region: nil, toClipboard: toClipboard)
+  }
+
+  /// Drag out a region of the stream (Escape cancels), then copy it to the
+  /// clipboard or save it.
+  func takeRegionScreenshot(toClipboard: Bool = true) {
+    guard phase == .streaming else { return }
+    streamWindow?.selectRegion { [weak self] region in
+      guard let region else { return }
+      self?.capture(region: region, toClipboard: toClipboard)
+    }
+  }
+
+  /// `region` in stream pixels (top-left origin); nil for all of it.
+  /// With lossless tiles on, first asks the host for exact pixels there and
+  /// waits (up to 3 s) until they're in, or stop coming (moving parts
+  /// never settle): the shot is sharp, not the video's compression.
+  private func capture(region: CGRect?, toClipboard: Bool) {
+    guard phase == .streaming, let client, let renderer = streamWindow?.streamView?.renderer
+    else { return }
+    let tiles = UserDefaults.standard.object(forKey: "losslessTiles") as? Bool ?? true
+    guard tiles else {
+      save(region: region, toClipboard: toClipboard)
+      return
+    }
+    client.sharpenAll()
+    showToast("Sharpening…")
+    let start = Date()
+    var last = renderer.tileProgress(in: region).received
+    var lastChange = start
+    func poll() {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        guard let self, self.phase == .streaming else { return }
+        let p = renderer.tileProgress(in: region)
+        let now = Date()
+        if p.received != last {
+          last = p.received
+          lastChange = now
+        }
+        let done =
+          p.held >= p.total
+          || now.timeIntervalSince(start) > 3
+          || (now.timeIntervalSince(start) > 0.6 && now.timeIntervalSince(lastChange) > 0.4)
+        if done {
+          self.save(region: region, toClipboard: toClipboard)
+        } else {
+          poll()
+        }
+      }
+    }
+    poll()
+  }
+
+  private func save(region: CGRect?, toClipboard: Bool) {
+    guard phase == .streaming, let renderer = streamWindow?.streamView?.renderer else { return }
+    let name = "Continuum \(hostName) \(Self.screenshotDate.string(from: Date())).png"
+      .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
+    let folder = Self.screenshotFolder()
+    let url = folder.appendingPathComponent(name)
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      var image = renderer.snapshot()
+      if let region, let full = image {
+        image = full.cropping(to: region.integral)
+      }
+      var png: Data?
+      if let image {
+        let data = NSMutableData()
+        if let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) {
+          CGImageDestinationAddImage(dest, image, nil)
+          if CGImageDestinationFinalize(dest) { png = data as Data }
+        }
+      }
+      DispatchQueue.main.async {
+        guard let self else { return }
+        guard let png else {
+          self.showToast("Couldn't take the screenshot")
+          return
+        }
+        if toClipboard {
+          let pb = NSPasteboard.general
+          pb.clearContents()
+          pb.setData(png, forType: .png)
+          NSSound(named: "Grab")?.play()
+          self.showToast("Screenshot copied")
+        } else if (try? png.write(to: url)) != nil {
+          NSSound(named: "Grab")?.play()
+          self.showToast("Screenshot saved to \(folder.lastPathComponent)")
+        } else {
+          self.showToast("Couldn't save the screenshot")
+        }
+      }
+    }
+  }
+
+  private static let screenshotDate: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+    return f
+  }()
+
+  /// macOS's screenshot folder (Screenshot app → Options → Save to).
+  private static func screenshotFolder() -> URL {
+    let fm = FileManager.default
+    if let path = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location") {
+      let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+      var dir: ObjCBool = false
+      if fm.fileExists(atPath: url.path, isDirectory: &dir), dir.boolValue { return url }
+    }
+    return fm.urls(for: .desktopDirectory, in: .userDomainMask).first
+      ?? fm.homeDirectoryForCurrentUser
+  }
+
+  func showToast(_ text: String) {
+    toastWork?.cancel()
+    toast = text
+    let work = DispatchWorkItem { [weak self] in self?.toast = nil }
+    toastWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+  }
+
   func resetHostZoom() {
     client?.resetZoom()
   }
@@ -338,9 +484,13 @@ final class AppModel: ObservableObject {
     statsTimer = Timer.scheduledTimer(withTimeInterval: log ? 1 : 0.5, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, let client = self.client else { return }
-        if self.hudVisible {
+        if self.hudVisible || !self.fullScreen {
           let t = (client.targetMbps() * 10).rounded() / 10
           if t != self.targetMbps { self.targetMbps = t }
+        }
+        if !self.fullScreen {
+          let s = client.summaryText()
+          if s != self.summary { self.summary = s }
         }
         guard self.showStats || log else { return }
         let text = client.statsText()

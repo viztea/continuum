@@ -1,13 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// Floating control bar, revealed at the top edge (or ⌃⌥⌘M).
+/// Floating control bar in full screen, revealed at the top edge (or
+/// ⌃⌥⌘M). A window has the same controls in its toolbar.
 struct StreamHUD: View {
   @EnvironmentObject var model: AppModel
 
   var body: some View {
     VStack {
-      if model.hudVisible && model.phase == .streaming {
+      if model.hudVisible && model.fullScreen && model.phase == .streaming {
         bar
           .transition(.move(edge: .top).combined(with: .opacity))
       }
@@ -23,27 +24,59 @@ struct StreamHUD: View {
         .overlay(Image(systemName: "line.3.horizontal").foregroundStyle(.secondary).allowsHitTesting(false))
         .help("Drag to move the window")
 
-      VStack(alignment: .leading, spacing: 0) {
-        Text(model.hostName).font(.callout.weight(.semibold)).lineLimit(1)
-        if let d = model.activeDisplayInfo {
-          Text(
-            model.targetMbps > 0
-              ? "\(d.name) · \(d.sizeLabel) · \(String(format: "%.1f", model.targetMbps)) Mbps"
-              : "\(d.name) · \(d.sizeLabel)"
-          )
-          .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-          .help("Display, size, and the host's adaptive video bitrate")
-        }
-      }
-      .padding(.trailing, 6)
+      StreamTitle()
+        .padding(.trailing, 6)
 
       Divider().frame(height: 22)
 
+      StreamControls(pickerOpen: $model.displayPickerOpen)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 6)
+    .background(.ultraThinMaterial, in: Capsule())
+    .overlay(Capsule().strokeBorder(Color.white.opacity(0.12)))
+    .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+    .padding(.top, 10)
+    .padding(.horizontal, 10)
+    .onHover { inside in
+      if inside { model.revealHUD() }
+    }
+  }
+}
+
+/// Host name over display, size and the adaptive bitrate.
+struct StreamTitle: View {
+  @EnvironmentObject var model: AppModel
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text(model.hostName).font(.callout.weight(.semibold)).lineLimit(1)
+      if let d = model.activeDisplayInfo {
+        Text(
+          model.targetMbps > 0
+            ? "\(d.name) · \(d.sizeLabel) · \(String(format: "%.1f", model.targetMbps)) Mbps"
+            : "\(d.name) · \(d.sizeLabel)"
+        )
+        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        .help("Display, size, and the host's adaptive video bitrate")
+      }
+    }
+  }
+}
+
+/// The stream's buttons, shared by the toolbar and the full-screen bar.
+struct StreamControls: View {
+  @EnvironmentObject var model: AppModel
+  /// The display picker popover (its own per bar).
+  @Binding var pickerOpen: Bool
+
+  var body: some View {
+    HStack(spacing: 6) {
       if model.displays.count > 1 {
-        HUDButton(systemImage: "display.2", help: "Displays (⌃⌥⌘1–9)", active: model.displayPickerOpen) {
-          model.displayPickerOpen.toggle()
+        HUDButton(systemImage: "display.2", help: "Displays (⌃⌥⌘1–9)", active: pickerOpen) {
+          pickerOpen.toggle()
         }
-        .popover(isPresented: $model.displayPickerOpen, arrowEdge: .bottom) {
+        .popover(isPresented: $pickerOpen, arrowEdge: .bottom) {
           DisplayPicker().environmentObject(model)
         }
       }
@@ -74,7 +107,28 @@ struct StreamHUD: View {
       HUDButton(systemImage: "1.magnifyingglass", help: "Reset the host's desktop zoom (⌃⌥⌘0)") {
         model.resetHostZoom()
       }
-      HUDButton(systemImage: "arrow.up.left.and.arrow.down.right", help: "Full screen (⌃⌥⌘F)") {
+      Menu {
+        Button("Save Screenshot  ⌃⌥⌘P") { model.takeScreenshot() }
+        Button("Copy Screenshot  ⌃⌥⇧⌘P") { model.takeScreenshot(toClipboard: true) }
+        Divider()
+        Button("Copy Region…  ⌃⌥⌘R") { model.takeRegionScreenshot(toClipboard: true) }
+        Button("Save Region…  ⌃⌥⇧⌘R") { model.takeRegionScreenshot(toClipboard: false) }
+      } label: {
+        Image(systemName: "camera")
+          .font(.system(size: 13, weight: .medium))
+          .frame(width: 30, height: 28)
+          .contentShape(Rectangle())
+      }
+      .menuStyle(.button)
+      .buttonStyle(.plain)
+      .menuIndicator(.hidden)
+      .frame(width: 30, height: 28)
+      .help("Screenshot of the stream")
+      HUDButton(
+        systemImage: model.fullScreen
+          ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+        help: model.fullScreen ? "Exit full screen (⌃⌥⌘F)" : "Full screen (⌃⌥⌘F)"
+      ) {
         model.toggleFullScreen()
       }
       Divider().frame(height: 22)
@@ -82,20 +136,70 @@ struct StreamHUD: View {
         model.disconnect()
       }
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 6)
-    .background(.ultraThinMaterial, in: Capsule())
-    .overlay(Capsule().strokeBorder(Color.white.opacity(0.12)))
-    .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-    .padding(.top, 10)
-    .padding(.horizontal, 10)
-    .onHover { inside in
-      if inside { model.revealHUD() }
-    }
   }
 }
 
-private struct HUDButton: View {
+/// Toolbar, left of the title bar (after the window buttons): the host.
+struct ToolbarTitle: View {
+  @EnvironmentObject var model: AppModel
+
+  var body: some View {
+    // One line: two don't fit a title bar's height.
+    HStack(spacing: 6) {
+      Text(model.hostName).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+      if let d = model.activeDisplayInfo {
+        Text(
+          model.targetMbps > 0
+            ? "\(d.name) · \(d.sizeLabel) · \(String(format: "%.1f", model.targetMbps)) Mbps"
+            : "\(d.name) · \(d.sizeLabel)"
+        )
+        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+        .help("Display, size, and the host's adaptive video bitrate")
+      }
+    }
+    .frame(maxWidth: 420, alignment: .leading)
+    .padding(.leading, 8)
+    .frame(maxHeight: .infinity)
+    .preferredColorScheme(.dark)
+  }
+}
+
+/// Toolbar, right of the title bar: a live summary (click for the full
+/// stats) and the controls.
+struct ToolbarControls: View {
+  @EnvironmentObject var model: AppModel
+  @State private var pickerOpen = false
+
+  var body: some View {
+    HStack(spacing: 10) {
+      Image(systemName: model.keyboardCaptured ? "keyboard.fill" : "keyboard")
+        .font(.system(size: 13))
+        .foregroundStyle(model.keyboardCaptured ? Color.accentColor : Color.secondary)
+        .help(
+          model.keyboardCaptured
+            ? "Keys go to the host. Click the toolbar to keep them on this Mac."
+            : "Keys stay on this Mac. Click the stream to send them to the host.")
+      Button {
+        model.showStats.toggle()
+      } label: {
+        Text(model.summary)
+          .font(.system(size: 11, weight: .medium, design: .monospaced))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .frame(width: 200, alignment: .trailing)
+      }
+      .buttonStyle(.plain)
+      .help("Frame rate, bitrate and round trip. Click for all stats (⌃⌥⌘S)")
+      StreamControls(pickerOpen: $pickerOpen)
+    }
+    // As far from the right edge as the window buttons are from the left.
+    .padding(.trailing, 12)
+    .frame(maxHeight: .infinity)
+    .preferredColorScheme(.dark)
+  }
+}
+
+struct HUDButton: View {
   let systemImage: String
   let help: String
   var active = false
@@ -250,9 +354,6 @@ struct StatsPanel: View {
           .padding(.horizontal, 10)
           .padding(.vertical, 7)
           .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-          // Clear the traffic lights, which show while the HUD is up.
-          .padding(.top, model.hudVisible ? 26 : 0)
-          .animation(.easeOut(duration: 0.2), value: model.hudVisible)
       }
     }
   }
@@ -285,7 +386,7 @@ struct StreamHint: View {
 
   var body: some View {
     VStack {
-      if model.showHint && !model.hudVisible {
+      if model.showHint && model.fullScreen && !model.hudVisible {
         Label("Move the pointer to the top edge for controls  ·  ⌃⌥⌘M", systemImage: "chevron.compact.up")
           .font(.callout)
           .padding(.horizontal, 14)
@@ -295,6 +396,26 @@ struct StreamHint: View {
       }
     }
     .animation(.easeInOut(duration: 0.3), value: model.showHint)
+    .preferredColorScheme(.dark)
+  }
+}
+
+/// Brief note over the stream (e.g. a screenshot was saved). Never takes input.
+struct StreamToast: View {
+  @EnvironmentObject var model: AppModel
+
+  var body: some View {
+    VStack {
+      if let text = model.toast {
+        Label(text, systemImage: "camera")
+          .font(.callout)
+          .padding(.horizontal, 14)
+          .padding(.vertical, 8)
+          .background(.ultraThinMaterial, in: Capsule())
+          .transition(.opacity.combined(with: .scale(scale: 0.96)))
+      }
+    }
+    .animation(.easeOut(duration: 0.2), value: model.toast)
     .preferredColorScheme(.dark)
   }
 }
