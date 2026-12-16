@@ -450,6 +450,13 @@ pub extern "C" fn cn_reset_zoom(client: *const CnClient) {
   with(client, |c| c.reset_zoom());
 }
 
+/// Ask the host for exact pixels (lossless tiles) over the whole screen now,
+/// e.g. before a screenshot. Needs `on_tile`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_sharpen_all(client: *const CnClient) {
+  with(client, |c| c.sharpen_all());
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cn_request_keyframe(client: *const CnClient) {
   with(client, |c| c.request_keyframe());
