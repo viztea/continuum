@@ -16,7 +16,8 @@ final class StreamClient {
   /// Host cursor image + hotspot in image pixels (main thread).
   var onCursorShape: ((CGImage, CGPoint) -> Void)?
   /// Host cursor shown/hidden (main thread).
-  var onCursorVisible: ((Bool) -> Void)?
+  /// Host cursor shown or not, and where (normalized, top-left origin).
+  var onCursorState: ((Bool, CGPoint) -> Void)?
   /// Host clipboard content: kind (1 text, 2 PNG) and bytes (main thread).
   var onClipboard: ((UInt8, Data) -> Void)?
 
@@ -110,7 +111,8 @@ final class StreamClient {
         guard let ctx else { return }
         let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
         me.marks.setCursor(visible: visible, x: x, y: y)
-        DispatchQueue.main.async { me.onCursorVisible?(visible) }
+        let p = CGPoint(x: CGFloat(x), y: CGFloat(y))
+        DispatchQueue.main.async { me.onCursorState?(visible, p) }
       },
       on_clipboard: { ctx, kind, data, len in
         guard let ctx, let data else { return }

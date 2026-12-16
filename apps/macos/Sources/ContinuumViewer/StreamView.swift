@@ -51,6 +51,20 @@ final class StreamView: NSView {
   private var remoteCursor: NSCursor?
   private var remoteCursorScale: CGFloat = 0
   private var remoteVisible = true
+  /// Where the host cursor is (normalized, top-left origin).
+  private var remotePosition = CGPoint(x: 0.5, y: 0.5)
+  /// The host cursor drawn where the host has it, while the pointer is
+  /// locked (the local one is hidden and doesn't move): it shows when the
+  /// host shows one, as on a desktop, and not when the app hides it, as
+  /// games do.
+  private let lockedCursor: CALayer = {
+    let l = CALayer()
+    l.isHidden = true
+    l.zPosition = 100
+    l.contentsGravity = .resize
+    l.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "hidden": NSNull()]
+    return l
+  }()
 
   /// Keeps the panel at its maximum refresh while streaming (ProMotion would
   /// otherwise lower it and delay presents by up to a frame).
@@ -67,6 +81,7 @@ final class StreamView: NSView {
     super.init(frame: frame)
     wantsLayer = true
     layerContentsRedrawPolicy = .never
+    metalLayer.addSublayer(lockedCursor)
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -97,6 +112,7 @@ final class StreamView: NSView {
     super.setFrameSize(newSize)
     updateDrawableSize()
     window?.invalidateCursorRects(for: self)
+    updateLockedCursor()
   }
 
   override func viewDidChangeBackingProperties() {
@@ -280,6 +296,8 @@ final class StreamView: NSView {
   /// - host sends cursor metadata → show its shape as our own cursor (moves
   ///   with the local pointer, no round trip), hidden when the host hides it;
   /// - otherwise the cursor is baked into the video → hide ours.
+  /// Pointer locked: ours is hidden and still, so the host cursor is drawn
+  /// where the host has it, whenever the host shows one.
   /// The HUD always gets a normal arrow.
   private func updateCursor() {
     let streaming = model?.phase == .streaming
@@ -291,6 +309,30 @@ final class StreamView: NSView {
       if hide { NSCursor.hide() } else { NSCursor.unhide() }
     }
     window?.invalidateCursorRects(for: self)
+    updateLockedCursor()
+  }
+
+  private func updateLockedCursor() {
+    let show =
+      pointerLocked && remoteVisible && !hudVisible && !selecting
+      && model?.phase == .streaming
+    guard show, let (image, hot) = remoteImage, let (video, pixels) = videoFrame(),
+      pixels.width > 0
+    else {
+      if !lockedCursor.isHidden { lockedCursor.isHidden = true }
+      return
+    }
+    let scale = video.width / pixels.width  // points per host pixel
+    let size = CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+    let p = CGPoint(
+      x: video.minX + remotePosition.x * video.width,
+      y: video.maxY - remotePosition.y * video.height)
+    if lockedCursor.contents as! CGImage? !== image { lockedCursor.contents = image }
+    lockedCursor.contentsScale = backingScale
+    lockedCursor.frame = CGRect(
+      x: p.x - hot.x * scale, y: p.y + hot.y * scale - size.height, width: size.width,
+      height: size.height)
+    lockedCursor.isHidden = false
   }
 
   override func resetCursorRects() {
@@ -305,10 +347,14 @@ final class StreamView: NSView {
     updateCursor()
   }
 
-  func setRemoteCursorVisible(_ visible: Bool) {
-    guard visible != remoteVisible else { return }
-    remoteVisible = visible
-    updateCursor()
+  func setRemoteCursor(visible: Bool, at position: CGPoint) {
+    if visible { remotePosition = position }
+    if visible != remoteVisible {
+      remoteVisible = visible
+      updateCursor()
+    } else if pointerLocked {
+      updateLockedCursor()
+    }
   }
 
   /// The host cursor at the size the remote screen is drawn (host pixels →
@@ -332,9 +378,32 @@ final class StreamView: NSView {
   func setPointerLock(_ locked: Bool) {
     guard locked != pointerLocked else { return }
     pointerLocked = locked
+    if let (video, _) = videoFrame() {
+      if locked {
+        // The Mac's pointer stays put (hidden) while locked, and clicks
+        // land under it: park it on the stream, not on the toolbar button
+        // that locked it (the next click would unlock) or off the window.
+        warpPointer(to: CGPoint(x: video.midX, y: video.midY))
+      } else if remoteVisible, remoteImage != nil {
+        // Back where the host cursor is.
+        warpPointer(
+          to: CGPoint(
+            x: video.minX + remotePosition.x * video.width,
+            y: video.maxY - remotePosition.y * video.height))
+      }
+    }
     CGAssociateMouseAndMouseCursorPosition(locked ? 0 : 1)
     updateCursor()
     model?.pointerLockChanged(locked)
+  }
+
+  /// Move the Mac's pointer to `point` (this view's coordinates).
+  private func warpPointer(to point: CGPoint) {
+    guard let window, let primary = NSScreen.screens.first else { return }
+    let inWindow = convert(point, to: nil)
+    let onScreen = window.convertPoint(toScreen: inWindow)
+    // Quartz display space: top-left origin of the primary display.
+    CGWarpMouseCursorPosition(CGPoint(x: onScreen.x, y: primary.frame.maxY - onScreen.y))
   }
 
   private func distanceFromTop(_ event: NSEvent) -> CGFloat {

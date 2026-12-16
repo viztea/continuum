@@ -148,8 +148,8 @@ final class AppModel: ObservableObject {
       NSLog("continuum: host cursor %dx%d hotspot %.0f,%.0f", image.width, image.height, hot.x, hot.y)
       self?.streamWindow?.streamView?.setRemoteCursor(image, hotspot: hot)
     }
-    client.onCursorVisible = { [weak self] visible in
-      self?.streamWindow?.streamView?.setRemoteCursorVisible(visible)
+    client.onCursorState = { [weak self] visible, position in
+      self?.streamWindow?.streamView?.setRemoteCursor(visible: visible, at: position)
     }
     let sync = ClipboardSync { [weak client] kind, data in client?.sendClipboard(kind: kind, data) }
     clipboard = sync
