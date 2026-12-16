@@ -222,7 +222,9 @@ struct Shared {
   /// a viewer connects or the encoder reopens, frames captured during the
   /// setup arrive late (46–408 ms measured), which isn't congestion but
   /// cut the bitrate to 2 Mbps, and it climbs back slowly.
-  abr_settle_until_us: AtomicU64
+  abr_settle_until_us: AtomicU64,
+  /// The viewer asked for the whole screen in lossless tiles, now.
+  sharpen: AtomicBool
 }
 
 /// Delay reports ignored after a viewer connects / the encoder reopens.
@@ -483,6 +485,10 @@ fn net_loop(
               }
               Some(Incoming::Control(Control::DisplayTiming(t))) => {
                 *shared.display_timing.lock().unwrap() = Some((t, Instant::now()));
+              }
+              Some(Incoming::Control(Control::SharpenAll)) => {
+                log::info!("viewer asked for the whole screen sharp (screenshot)");
+                shared.sharpen.store(true, Ordering::Relaxed);
               }
               Some(Incoming::Control(Control::LosslessTiles { enabled })) => {
                 log::info!(
@@ -1471,6 +1477,8 @@ fn video_loop(
   let mut tile_budget = 0f64;
   let mut tile_clock = Instant::now();
   let mut pass_start = Instant::now();
+  // The pass in progress is a screenshot's (SharpenAll).
+  let mut sharpening = false;
   let mut prefix: Vec<u8> = Vec::new();
   let mut joined: Vec<u8> = Vec::new();
   let mut recovery = EncoderRecovery::default();
@@ -1636,6 +1644,22 @@ fn video_loop(
         refine_cost = (0, refine_mask.coverage());
       }
     }
+    // A screenshot: every tile now, whatever is moving, and faster.
+    if shared.sharpen.swap(false, Ordering::Relaxed) &&
+      let Some(l) = lossless.as_mut() &&
+      frame_id != 0 &&
+      encoder.is_some()
+    {
+      match l.begin_all(frame, frame_id.wrapping_sub(1)) {
+        Ok(()) => {
+          tile_budget = 0.0;
+          tile_clock = now;
+          pass_start = now;
+          sharpening = true;
+        }
+        Err(e) => log::warn!("can't sharpen for a screenshot: {e:#}")
+      }
+    }
     if let (Some(l), Some(lc)) = (lossless.as_mut(), cfg.lossless) {
       // At most one pass start per quiet period: each downloads the frame.
       if !l.sending() &&
@@ -1664,8 +1688,14 @@ fn video_loop(
     if let (Some(l), Some(lc)) = (lossless.as_mut(), cfg.lossless) &&
       l.sending()
     {
-      // Paced at a multiple of the video bitrate; at most 256 KiB at once.
-      let rate = applied_bps as f64 * lc.rate_factor as f64 / 8.0;
+      // Paced at a multiple of the video bitrate (more for a screenshot);
+      // at most 256 KiB at once.
+      let factor = if sharpening {
+        lc.rate_factor.max(8.0)
+      } else {
+        lc.rate_factor
+      };
+      let rate = applied_bps as f64 * factor as f64 / 8.0;
       tile_budget =
         (tile_budget + rate * now.duration_since(tile_clock).as_secs_f64()).min(256.0 * 1024.0);
       tile_clock = now;
@@ -1690,6 +1720,7 @@ fn video_loop(
         out.push(Lane::Tiles, addr, false, &mut datagrams, &mut pool);
       }
       if !l.sending() {
+        sharpening = false;
         log::log!(
           if trace_qp {
             log::Level::Info

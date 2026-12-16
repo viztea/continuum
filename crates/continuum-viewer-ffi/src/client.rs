@@ -314,6 +314,11 @@ impl Client {
     self.send_control(Control::ResetZoom, true);
   }
 
+  /// Ask for lossless tiles over the whole screen now (a screenshot).
+  pub fn sharpen_all(&self) {
+    self.send_control(Control::SharpenAll, true);
+  }
+
   pub fn request_keyframe(&self) {
     self.send_control(Control::KeyframeRequest, true);
   }

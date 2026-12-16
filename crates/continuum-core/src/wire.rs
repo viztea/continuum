@@ -63,7 +63,8 @@ mod ctl {
   pub const TILE: u8 = 18;
   pub const LOSSLESS_TILES: u8 = 19;
   pub const DISPLAY_TIMING: u8 = 20;
-  pub const HOST_STATS: u8 = 21;
+  pub const SHARPEN_ALL: u8 = 21;
+  pub const HOST_STATS: u8 = 22;
 }
 
 mod inp {
@@ -391,6 +392,10 @@ pub enum Control {
   /// the viewer's display refreshes, so the host can send each refresh the
   /// newest frame that still makes it (see `DisplayTiming`).
   DisplayTiming(DisplayTiming),
+  /// Viewer → host (lossless tiles on): send exact pixels for the whole
+  /// screen now, not only where it has gone still, and faster (a
+  /// screenshot is waiting for them).
+  SharpenAll,
   /// Host → viewer, about once a second (unreliable): the host's side of
   /// the pipeline, for the viewer's stats.
   HostStats(HostStats)
@@ -750,6 +755,7 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u8(ctl::LOSSLESS_TILES);
       out.u8(*enabled as u8);
     }
+    Control::SharpenAll => out.u8(ctl::SHARPEN_ALL),
     Control::DisplayTiming(t) => {
       out.u8(ctl::DISPLAY_TIMING);
       out.u32(t.period_us);
@@ -890,6 +896,7 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       })
     }
     ctl::LOSSLESS_TILES => Control::LosslessTiles { enabled: r.u8()? != 0 },
+    ctl::SHARPEN_ALL => Control::SharpenAll,
     ctl::DISPLAY_TIMING => {
       let period_us = r.u32()?;
       if period_us == 0 {
@@ -1041,6 +1048,10 @@ mod tests {
     roundtrip(Message::Control {
       reliable_seq: Some(4),
       control: Control::LosslessTiles { enabled: true }
+    });
+    roundtrip(Message::Control {
+      reliable_seq: Some(5),
+      control: Control::SharpenAll
     });
     roundtrip(Message::Control {
       reliable_seq: None,

@@ -207,6 +207,22 @@ impl Lossless {
     Ok(())
   }
 
+  /// Start sending every tile of `frame` the viewer doesn't already hold,
+  /// still or not (a screenshot wants the whole screen sharp).
+  pub fn begin_all(&mut self, frame: &Frame, frame_id: u32) -> Result<()> {
+    if !self.fits(frame.width, frame.height) {
+      bail!("frame size changed");
+    }
+    self.stride = read_pixels(frame, &mut self.pixels)?;
+    self.bgr_order = matches!(frame.layout, PixelLayout::Bgra | PixelLayout::Bgrx);
+    self.frame_id = frame_id;
+    self.queue = (0..self.cols * self.rows)
+      .filter(|&i| !self.held[i as usize])
+      .collect();
+    self.pass = (0, 0);
+    Ok(())
+  }
+
   /// Compress the next tile of the pass and hand out its chunks. Returns the
   /// compressed size, or None when the pass is done.
   pub fn next(&mut self, mut emit: impl FnMut(TileChunk)) -> Option<usize> {
@@ -316,6 +332,32 @@ mod tests {
     let mut out = Vec::new();
     while l.next(|c| out.push(c)).is_some() {}
     out
+  }
+
+  #[test]
+  fn sharpen_sends_every_tile_not_held_even_moving_ones() {
+    let (w, h) = (150, 70); // 3×2 tiles
+    let mut l = Lossless::new(w, h);
+    let f = frame(w, h);
+    let t0 = Instant::now();
+    // nothing has been still: a normal pass would send nothing yet
+    assert!(!l.ready(t0, Duration::from_millis(100)));
+    l.begin_all(&f, 3).unwrap();
+    assert_eq!(send_all(&mut l).iter().filter(|c| c.offset == 0).count(), 6);
+    // one tile changes: only it is sent again
+    let mut m = RegionMask::new(w, h);
+    m.add(Rect { x: 70, y: 1, w: 2, h: 2 });
+    assert_eq!(
+      l.changed(Some(&m), t0),
+      Some(Invalidate::Tiles(vec![(1, 0)]))
+    );
+    l.begin_all(&f, 4).unwrap();
+    let again: Vec<_> = send_all(&mut l)
+      .into_iter()
+      .filter(|c| c.offset == 0)
+      .map(|c| (c.col, c.row, c.frame_id))
+      .collect();
+    assert_eq!(again, vec![(1, 0, 4)]);
   }
 
   #[test]

@@ -155,6 +155,9 @@ void cn_set_clipboard_sync(const CnClient *client, bool enabled);
 void cn_set_audio_enabled(const CnClient *client, bool enabled);
 // Reset the host desktop's zoom (KWin Zoom effect).
 void cn_reset_zoom(const CnClient *client);
+// Ask the host for exact pixels (lossless tiles) over the whole screen now,
+// e.g. before a screenshot.
+void cn_sharpen_all(const CnClient *client);
 // The viewer's video area in pixels plus backing scale; the host sizes its
 // virtual display to it. Send on connect and (debounced) on every change.
 // refresh_hz: the viewer screen's refresh rate (0 = unknown); a virtual display

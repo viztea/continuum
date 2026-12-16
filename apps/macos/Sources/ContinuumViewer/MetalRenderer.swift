@@ -15,7 +15,7 @@ import simd
 /// Presentation runs on its own thread with a latest-wins handoff:
 /// `nextDrawable()` can block (window occluded, compositor busy) and that
 /// must never stall the network thread that delivers frames.
-final class MetalRenderer {
+final class MetalRenderer: @unchecked Sendable {
   let layer: CAMetalLayer
   private let device: MTLDevice
   private let queue: MTLCommandQueue
@@ -52,6 +52,31 @@ final class MetalRenderer {
   private var maskCols = 1
   private var maskRows = 1
   private var maskChanged = false
+  private var tilesReceived = 0
+
+  /// Lossless tiles drawn over `region` (stream pixels; nil: everywhere)
+  /// out of all there, and tiles received so far (a screenshot waits for
+  /// them).
+  func tileProgress(in region: CGRect?) -> (held: Int, total: Int, received: Int) {
+    tileLock.lock()
+    defer { tileLock.unlock() }
+    let t = CGFloat(Self.tileSize)
+    var c0 = 0, r0 = 0, c1 = maskCols, r1 = maskRows
+    if let r = region {
+      c0 = max(Int(r.minX / t), 0)
+      r0 = max(Int(r.minY / t), 0)
+      c1 = min(Int((r.maxX / t).rounded(.up)), maskCols)
+      r1 = min(Int((r.maxY / t).rounded(.up)), maskRows)
+    }
+    var held = 0, total = 0
+    for row in r0..<max(r1, r0) {
+      for col in c0..<max(c1, c0) {
+        total += 1
+        if mask[row * maskCols + col] != 0 { held += 1 }
+      }
+    }
+    return (held, total, tilesReceived)
+  }
 
   /// Called once each new frame is on screen: its host capture time, when
   /// it was handed over decoded, and when it was shown (local `cn_now_us`
@@ -123,6 +148,7 @@ final class MetalRenderer {
       region: MTLRegionMake2D(x, y, width, height), mipmapLevel: 0, withBytes: bgra,
       bytesPerRow: width * 4)
     mask[row * maskCols + col] = 1
+    tilesReceived &+= 1
     maskChanged = true
     tileLock.unlock()
     redraw()
@@ -398,6 +424,83 @@ final class MetalRenderer {
     NSLog(
       "continuum: presentation %@",
       want ? "smooth (display-synced)" : fullScreen ? "immediate (full screen)" : "immediate")
+  }
+
+  /// The last frame as it's shown (lossless tiles included) at the
+  /// stream's full size, unscaled; nil before the first frame.
+  func snapshot() -> CGImage? {
+    pendingCond.lock()
+    let frame = lastFrame
+    pendingCond.unlock()
+    guard let frame, let cache = textureCache else { return nil }
+    let w = CVPixelBufferGetWidth(frame)
+    let h = CVPixelBufferGetHeight(frame)
+    let yuv = CVPixelBufferIsPlanar(frame) && CVPixelBufferGetPlaneCount(frame) == 2
+    var keep: [CVMetalTexture] = []
+    var textures: [MTLTexture] = []
+    if yuv {
+      guard let y = texture(frame, plane: 0, format: .r8Unorm, cache: cache),
+        let c = texture(frame, plane: 1, format: .rg8Unorm, cache: cache)
+      else { return nil }
+      textures = [y.0, c.0]
+      keep = [y.1, c.1]
+    } else {
+      guard let t = texture(frame, plane: 0, format: .bgra8Unorm, cache: cache) else { return nil }
+      textures = [t.0]
+      keep = [t.1]
+    }
+    let d = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+    d.usage = .renderTarget
+    d.storageMode = .shared
+    guard let target = device.makeTexture(descriptor: d), let cmd = queue.makeCommandBuffer()
+    else { return nil }
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = target
+    pass.colorAttachments[0].loadAction = .dontCare
+    pass.colorAttachments[0].storeAction = .store
+    guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+    enc.setViewport(
+      MTLViewport(originX: 0, originY: 0, width: Double(w), height: Double(h), znear: 0, zfar: 1))
+    tileLock.lock()
+    if maskChanged {
+      maskChanged = false
+      maskTexture.replace(
+        region: MTLRegionMake2D(0, 0, maskCols, maskRows), mipmapLevel: 0, withBytes: mask,
+        bytesPerRow: maskCols)
+    }
+    enc.setFragmentTexture(overlay, index: 2)
+    enc.setFragmentTexture(maskTexture, index: 3)
+    tileLock.unlock()
+    if yuv {
+      var m = Self.yuvMatrix(for: frame)
+      enc.setRenderPipelineState(yuvPipeline)
+      enc.setFragmentTexture(textures[0], index: 0)
+      enc.setFragmentTexture(textures[1], index: 1)
+      enc.setFragmentBytes(&m, length: MemoryLayout<simd_float4x4>.stride, index: 0)
+    } else {
+      enc.setRenderPipelineState(rgbPipeline)
+      enc.setFragmentTexture(textures[0], index: 0)
+    }
+    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    enc.endEncoding()
+    cmd.commit()
+    cmd.waitUntilCompleted()
+    _ = keep
+    let rowBytes = w * 4
+    var bytes = [UInt8](repeating: 0, count: rowBytes * h)
+    target.getBytes(
+      &bytes, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+    guard
+      let provider = CGDataProvider(data: Data(bytes) as CFData),
+      let space = CGColorSpace(name: CGColorSpace.sRGB)
+    else { return nil }
+    return CGImage(
+      width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
+      space: space,
+      bitmapInfo: CGBitmapInfo(
+        rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
   }
 
   /// Render and present (render thread).
