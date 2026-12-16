@@ -8,19 +8,18 @@ struct HostStatusRow: View {
   @AppStorage(HostDefaults.enabled) private var enabled = false
 
   var body: some View {
-    LabeledContent {
-      VStack(alignment: .trailing, spacing: 2) {
+    VStack(alignment: .leading, spacing: 3) {
+      HStack(spacing: 4) {
+        Text("Status:")
         Text(status).foregroundStyle(color)
-        if enabled, let fp = host.fingerprint {
-          Text("\(host.address) · \(fp)")
-            .font(.caption)
-            .monospaced()
-            .foregroundStyle(.secondary)
-            .textSelection(.enabled)
-        }
       }
-    } label: {
-      Text("Status")
+      if enabled, let fp = host.fingerprint {
+        Text("\(host.address) · \(fp)")
+          .font(.subheadline)
+          .monospaced()
+          .foregroundStyle(.secondary)
+          .textSelection(.enabled)
+      }
     }
   }
 
@@ -50,16 +49,18 @@ struct HostPermissionRow: View {
   @State private var isGranted = true
 
   var body: some View {
-    LabeledContent {
+    HStack(alignment: .firstTextBaseline) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+        Help(help)
+      }
+      Spacer()
       if isGranted {
         Label("Allowed", systemImage: "checkmark.circle.fill")
           .foregroundStyle(.green)
       } else {
         Button("Allow…", action: request)
       }
-    } label: {
-      Text(title)
-      Text(help)
     }
     .task {
       while !Task.isCancelled {
@@ -74,10 +75,10 @@ struct HostLoginRow: View {
   @State private var on = HostService.opensAtLogin
 
   var body: some View {
-    Toggle(isOn: $on) {
-      Text("Open at login")
-      Text("Start Continuum when you log in, so this Mac can be reached without opening it first. It starts in the menu bar.")
-    }
+    Check(
+      "Open at login", $on,
+      "Start Continuum in the menu bar when you log in, so this Mac can be reached without opening it first."
+    )
     .onChange(of: on) { _, new in
       HostService.opensAtLogin = new
       on = HostService.opensAtLogin
@@ -91,17 +92,16 @@ struct HostPairedViewers: View {
   var body: some View {
     let paired = host.pairedViewers()
     if paired.isEmpty {
-      Text("No paired viewers yet. Turn on Accept new viewers, then connect from the other Mac.")
-        .foregroundStyle(.secondary)
+      Help("None yet. Turn on Accept new viewers, then connect from the other Mac.")
     } else {
       ForEach(paired, id: \.self) { fp in
-        LabeledContent {
-          Button("Forget") { host.forget(fingerprint: fp) }
-        } label: {
+        HStack(alignment: .firstTextBaseline) {
           Text(fp).monospaced()
           if host.viewers.contains(where: { $0.fingerprint == fp }) {
-            Text("Connected")
+            Text("Connected").foregroundStyle(.secondary)
           }
+          Spacer()
+          Button("Forget") { host.forget(fingerprint: fp) }
         }
       }
     }

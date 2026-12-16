@@ -11,16 +11,12 @@ let rustLibDir = packageDir.appendingPathComponent("../../target/\(rustProfile)"
 let package = Package(
   name: "ContinuumViewer",
   platforms: [.macOS(.v14)],
-  dependencies: [
-    .package(url: "https://github.com/Aeastr/SettingsKit.git", from: "3.1.0"),
-  ],
   targets: [
     .systemLibrary(name: "CContinuum", path: "Sources/CContinuum"),
     .executableTarget(
       name: "ContinuumViewer",
       dependencies: [
         "CContinuum",
-        .product(name: "SettingsKit", package: "SettingsKit"),
       ],
       linkerSettings: [
         .unsafeFlags(["-L", rustLibDir]),
