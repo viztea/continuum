@@ -31,11 +31,11 @@ and a MacBook viewer on Wi-Fi.
 
 | Path | What |
 |---|---|
-| `crates/continuum-core` | Sans-IO protocol: wire format, Noise session, FEC, adaptive bitrate, audio jitter buffer, clipboard transfer, input codes, clock sync. Unit-tested. |
-| `crates/continuum-host` | The host: capture (`portal` on Linux, `screen` on macOS, `testpattern`), encoders (direct NVENC, direct VideoToolbox, FFmpeg), input sinks, the server loop. |
-| `crates/continuum-viewer-ffi` | The viewer core: socket, network thread, reassembly, decryption. A C ABI (`include/continuum.h`) for the Mac app; the Linux app uses its Rust API. |
-| `apps/macos` | The Mac app (SwiftPM): VideoToolbox decode, Metal presentation, input; hosting through the bundled `continuum-host`. |
-| `apps/linux` | The Linux app (`continuum`): FFmpeg decode, Vulkan presentation, GPUI windows; hosting through `continuum-host`. |
+| `continuum-core` | Sans-IO protocol: wire format, Noise session, FEC, adaptive bitrate, audio jitter buffer, clipboard transfer, input codes, clock sync. Unit-tested. |
+| `continuum-host` | The host: capture (`portal` on Linux, `screen` on macOS, `testpattern`), encoders (direct NVENC, direct VideoToolbox, FFmpeg), input sinks, the server loop. |
+| `continuum-viewer-ffi` | The viewer core: socket, network thread, reassembly, decryption. A C ABI (`include/continuum.h`) for the Mac app; the Linux app uses its Rust API. |
+| `continuum-desktop-macos` | The Mac app (SwiftPM): VideoToolbox decode, Metal presentation, input; hosting through the bundled `continuum-host`. |
+| `continuum-desktop-linux` | The Linux app (`continuum`): FFmpeg decode, Vulkan presentation, GPUI windows; hosting through `continuum-host`. |
 
 ## Latency budget
 
@@ -363,7 +363,7 @@ a monitor.
 
 ### macOS host
 
-`crates/continuum-host/src/macos/`, on the objc2 framework crates. The
+`continuum-host/src/macos/`, on the objc2 framework crates. The
 server loop is the Linux one.
 
 - **Capture:** one ScreenCaptureKit stream per display at its native pixel
@@ -486,7 +486,7 @@ nothing every ~500 ms while active, which no FEC covers. Use Ethernet, or
 
 ## The Linux app
 
-`apps/linux` builds `continuum`, a Wayland app that views and hosts, aimed
+`continuum-desktop-linux` builds `continuum`, a Wayland app that views and hosts, aimed
 at KDE Plasma.
 
 | Part | Choice | Why |

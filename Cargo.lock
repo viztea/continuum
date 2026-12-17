@@ -1304,6 +1304,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-desktop-linux"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "ash",
+ "continuum-core",
+ "continuum-viewer-ffi",
+ "cpal",
+ "dirs 6.0.0",
+ "env_logger",
+ "ffmpeg-next",
+ "fontdue",
+ "futures",
+ "gpui-kit",
+ "ksni",
+ "libc",
+ "log",
+ "mdns-sd",
+ "notify-rust",
+ "png",
+ "resvg",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit",
+ "wayland-backend",
+]
+
+[[package]]
 name = "continuum-host"
 version = "0.1.0"
 dependencies = [
@@ -1341,35 +1370,6 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "zstd",
-]
-
-[[package]]
-name = "continuum-linux"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "ash",
- "continuum-core",
- "continuum-viewer-ffi",
- "cpal",
- "dirs 6.0.0",
- "env_logger",
- "ffmpeg-next",
- "fontdue",
- "futures",
- "gpui-kit",
- "ksni",
- "libc",
- "log",
- "mdns-sd",
- "notify-rust",
- "png",
- "resvg",
- "serde",
- "serde_json",
- "smithay-client-toolkit",
- "wayland-backend",
 ]
 
 [[package]]

@@ -9,12 +9,12 @@
 # tray menu, and that the tray item registers once (quitting included).
 # A stub systemctl keeps a continuum-host user service you run out of it.
 #
-#   cargo build --release -p continuum-linux -p continuum-host
+#   cargo build --release -p continuum-desktop-linux -p continuum-host
 #   cargo build --release -p continuum-viewer-ffi --example probe
-#   apps/linux/tests/hosting_e2e.sh
+#   continuum-desktop-linux/tests/hosting_e2e.sh
 set -eu
-root=$(cd "$(dirname "$0")/../../.." && pwd)
-tests=$root/apps/linux/tests
+root=$(cd "$(dirname "$0")/../.." && pwd)
+tests=$root/continuum-desktop-linux/tests
 python3 -c 'import gi' 2>/dev/null || { echo "SKIP: needs PyGObject (python-gobject)"; exit 0; }
 out=$(mktemp -d)
 # Everything, the nested KWins included (they save their settings, output

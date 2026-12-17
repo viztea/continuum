@@ -14,7 +14,7 @@ needs a Vulkan driver, `glslc` (shaderc) to build the shaders, and FFmpeg
 with NVDEC (NVIDIA) or VAAPI (AMD/Intel) for hardware decoding.
 
 ```sh
-cargo build --release -p continuum-linux -p continuum-host
+cargo build --release -p continuum-desktop-linux -p continuum-host
 target/release/continuum
 ```
 
@@ -65,8 +65,8 @@ You need the Xcode command-line tools, Rust, FFmpeg and libopus
 (`brew install ffmpeg opus`).
 
 ```sh
-apps/macos/build.sh
-open apps/macos/Continuum.app
+continuum-desktop-macos/build.sh
+open continuum-desktop-macos/Continuum.app
 ```
 
 The main window shows hosts on your network and recent ones as tiles,
@@ -79,7 +79,7 @@ stream opens in its own window, and closing it disconnects. To connect
 straight away:
 
 ```sh
-open apps/macos/Continuum.app --args 192.168.1.20:9870
+open continuum-desktop-macos/Continuum.app --args 192.168.1.20:9870
 ```
 
 A stream window's title is the host, with the display and bitrate under
@@ -340,7 +340,7 @@ they got (`encode thread: SCHED_FIFO 1`); see
   [signing](#signing-the-mac-app).
 - **"Malware Blocked" when opening the Mac app:** it was signed with a
   revoked certificate. Rebuild it with a valid identity or ad hoc
-  (`CONTINUUM_SIGN_IDENTITY=- apps/macos/build.sh`).
+  (`CONTINUUM_SIGN_IDENTITY=- continuum-desktop-macos/build.sh`).
 - **The host doesn't start:** open Host Log from the menu bar item (Mac)
   or the tray item (Linux).
 - **Linux app: no hardware decoding,** or the stats say "+ copy": the

@@ -5,11 +5,11 @@
 # streaming it. Text copied on either side (examples/wl_copy.rs) must be
 # pasteable on the other (examples/wl_paste.rs).
 #
-#   cargo build --release -p continuum-linux -p continuum-host
+#   cargo build --release -p continuum-desktop-linux -p continuum-host
 #   cargo build --release -p continuum-host --examples
-#   apps/linux/tests/clipboard_e2e.sh
+#   continuum-desktop-linux/tests/clipboard_e2e.sh
 set -eu
-root=$(cd "$(dirname "$0")/../../.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(mktemp -d)
 # Everything, the nested KWins included (they save their settings, output
 # layout and shortcuts on exit), keeps its files in $out, not in yours.

@@ -1,5 +1,5 @@
 // C API for the Continuum viewer core (libcontinuum_viewer.a).
-// Mirrors crates/continuum-viewer-ffi/src/lib.rs — keep in sync.
+// Mirrors continuum-viewer-ffi/src/lib.rs — keep in sync.
 //
 // Threading: callbacks fire on the client's network thread. cn_send_* may be
 // called from any thread. cn_client_free must not be called from a callback.

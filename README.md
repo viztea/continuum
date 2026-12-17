@@ -41,7 +41,7 @@ Requires Rust, FFmpeg 7+ (with VAAPI and/or NVENC), PipeWire, libopus, a
 Vulkan driver and `glslc`. Hosting requires KDE Plasma 6.1+ or GNOME 45+.
 
 ```sh
-cargo build --release -p continuum-linux -p continuum-host
+cargo build --release -p continuum-desktop-linux -p continuum-host
 target/release/continuum
 ```
 
@@ -54,8 +54,8 @@ Allow connections to this PC**.
 Requires the Xcode command-line tools, Rust, and `brew install ffmpeg opus`.
 
 ```sh
-apps/macos/build.sh
-open apps/macos/Continuum.app
+continuum-desktop-macos/build.sh
+open continuum-desktop-macos/Continuum.app
 ```
 
 To host, enable **Settings → Sharing → Allow connections to this Mac** and

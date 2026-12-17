@@ -2,11 +2,11 @@
 
 | Path | |
 |---|---|
-| `crates/continuum-core` | Sans-IO protocol: wire format, Noise sessions, FEC, adaptive bitrate |
-| `crates/continuum-host` | Host binary: capture, encode, input, server loop |
-| `crates/continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
-| `apps/macos` | Mac app (SwiftPM): viewer, and host through the bundled host binary |
-| `apps/linux` | Linux app (Rust, GPUI, Vulkan): viewer, and host through `continuum-host` |
+| `continuum-core` | Sans-IO protocol: wire format, Noise sessions, FEC, adaptive bitrate |
+| `continuum-host` | Host binary: capture, encode, input, server loop |
+| `continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
+| `continuum-desktop-macos` | Mac app (SwiftPM): viewer, and host through the bundled host binary |
+| `continuum-desktop-linux` | Linux app (Rust, GPUI, Vulkan): viewer, and host through `continuum-host` |
 | `docs/ARCHITECTURE.md` | Design and measurements |
 
 ```sh
@@ -28,13 +28,13 @@ host you run:
 - **clipboard:** both ways, between two KWins.
 
 ```sh
-cargo build --release -p continuum-linux -p continuum-host
+cargo build --release -p continuum-desktop-linux -p continuum-host
 cargo build --release -p continuum-host --examples
 cargo build --release -p continuum-viewer-ffi --example probe
 cargo build -p continuum-host --example eis_inject
-apps/linux/tests/input_e2e.sh
-apps/linux/tests/hosting_e2e.sh
-apps/linux/tests/clipboard_e2e.sh
+continuum-desktop-linux/tests/input_e2e.sh
+continuum-desktop-linux/tests/hosting_e2e.sh
+continuum-desktop-linux/tests/clipboard_e2e.sh
 ```
 
 ## Testing on one computer
@@ -73,4 +73,4 @@ The probe also drives the host for input and clipboard tests
 | `CONTINUUM_TESTPATTERN_STILL=1` | Host test pattern: the bars stay still (lossless tiles get still areas) |
 | `CONTINUUM_TESTPATTERN_AUDIO=tone\|silence` | Host test pattern: send audio (a 440 Hz tone at −20 dBFS, or silence) |
 | `CONTINUUM_TESTPATTERN_CLIPBOARD=1` | Host test pattern (Linux): use this Wayland session's clipboard |
-| `CONTINUUM_SIGN_IDENTITY=<identity>` | `apps/macos/build.sh`: the code-signing identity (`-` for ad hoc) |
+| `CONTINUUM_SIGN_IDENTITY=<identity>` | `continuum-desktop-macos/build.sh`: the code-signing identity (`-` for ad hoc) |

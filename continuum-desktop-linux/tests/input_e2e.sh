@@ -5,11 +5,11 @@
 # input (examples/eis_inject.rs, through KWin's EIS interface) is typed
 # into the app, and the host's log must show the matching wire events.
 #
-#   cargo build --release -p continuum-linux -p continuum-host
+#   cargo build --release -p continuum-desktop-linux -p continuum-host
 #   cargo build -p continuum-host --example eis_inject
-#   apps/linux/tests/input_e2e.sh
+#   continuum-desktop-linux/tests/input_e2e.sh
 set -eu
-root=$(cd "$(dirname "$0")/../../.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(mktemp -d)
 # Everything, the nested KWins included (they save their settings, output
 # layout and shortcuts on exit), keeps its files in $out, not in yours.

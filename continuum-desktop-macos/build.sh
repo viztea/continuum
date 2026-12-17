@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Builds the Rust core + Swift viewer and bundles Continuum.app, with the
 # host binary (Contents/MacOS/continuum-host) for hosting.
-#   ./build.sh            release build → apps/macos/Continuum.app
+#   ./build.sh            release build → continuum-desktop-macos/Continuum.app
 #   ./build.sh debug      debug build
 set -euo pipefail
 cd "$(dirname "$0")"
 profile="${1:-release}"
 cargo_flags=(); [[ "$profile" == release ]] && cargo_flags=(--release)
 
-cargo build "${cargo_flags[@]}" -p continuum-viewer-ffi --lib --manifest-path ../../Cargo.toml
+cargo build "${cargo_flags[@]}" -p continuum-viewer-ffi --lib --manifest-path ../Cargo.toml
 # The host, bundled so the app can share this Mac too (Settings → Hosting).
-cargo build "${cargo_flags[@]}" -p continuum-host --manifest-path ../../Cargo.toml
+cargo build "${cargo_flags[@]}" -p continuum-host --manifest-path ../Cargo.toml
 CONTINUUM_RUST_PROFILE="$profile" swift build -c "$profile"
 
 app=Continuum.app
@@ -23,8 +23,8 @@ cp icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 # toolbars). Record the SDK it was really built with; it still runs on 14.
 sdk="$(xcrun --sdk macosx --show-sdk-version)"
 xcrun vtool -set-build-version macos 14.0 "$sdk" -replace \
-  -output "$app/Contents/MacOS/Continuum" ".build/$profile/ContinuumViewer"
-cp "../../target/$profile/continuum-host" "$app/Contents/MacOS/continuum-host"
+  -output "$app/Contents/MacOS/Continuum" ".build/$profile/Continuum"
+cp "../target/$profile/continuum-host" "$app/Contents/MacOS/continuum-host"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

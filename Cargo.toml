@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-  "apps/linux",
-  "crates/continuum-core",
-  "crates/continuum-host",
-  "crates/continuum-viewer-ffi"
+  "continuum-core",
+  "continuum-desktop-linux",
+  "continuum-host",
+  "continuum-viewer-ffi"
 ]
 
 [workspace.package]
@@ -13,7 +13,7 @@ edition = "2024"
 license = "MPL-2.0"
 
 [workspace.dependencies]
-continuum-core = { path = "crates/continuum-core" }
+continuum-core = { path = "continuum-core" }
 anyhow = "1"
 thiserror = "2"
 log = "0.4"
