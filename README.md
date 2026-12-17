@@ -18,6 +18,10 @@ UDP with forward error correction (FEC).
 | **macOS** 14+ | Mac app | Mac app or CLI |
 | **Windows** | | planned |
 
+<p align="center">
+  <img src="docs/images/linux-app.png" width="420" alt="The Linux app listing hosts on the network and recent connections">
+</p>
+
 ## Features
 
 - **Latency.** In full screen, frames hit the display ~2 ms (Linux) or
