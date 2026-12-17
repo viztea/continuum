@@ -35,10 +35,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
-
       # libopus is linked statically into the viewer; the host links FFmpeg.
       - run: brew install opus ffmpeg pkgconf
+
+      # Build scripts record Homebrew's versioned library paths
+      # (/opt/homebrew/Cellar/ffmpeg/<version>/lib) and don't rerun when
+      # they change, so a new FFmpeg or opus needs a fresh cache.
+      - name: Library versions
+        run: echo "BREW_LIBS=$(brew list --versions ffmpeg opus | tr ' \n' '-_')" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.BREW_LIBS }}
 
       - name: Test
         run: cargo test -p continuum-core -p continuum-host -p continuum-viewer
