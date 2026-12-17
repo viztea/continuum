@@ -1,5 +1,7 @@
 # Continuum
 
+<img src="docs/images/linux-app.png" align="right" width="300" alt="The Linux app listing hosts on the network and recent connections">
+
 Low-latency remote desktop for your local network. View from a Mac or a
 Linux PC; host on Linux or macOS.
 
@@ -17,10 +19,6 @@ UDP with forward error correction (FEC).
 | **Linux** (Wayland) | Linux app (KDE Plasma) | KDE Plasma, GNOME |
 | **macOS** 14+ | Mac app | Mac app or CLI |
 | **Windows** | | planned |
-
-<p align="center">
-  <img src="docs/images/linux-app.png" width="420" alt="The Linux app listing hosts on the network and recent connections">
-</p>
 
 ## Features
 
