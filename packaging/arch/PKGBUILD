@@ -1,0 +1,92 @@
+# Builds Continuum (the desktop app and the host) from the latest commit.
+#   cd packaging/arch && makepkg -si
+pkgname=continuum-git
+pkgver=r0
+pkgrel=1
+pkgdesc='Low-latency remote desktop for your local network'
+arch=('x86_64' 'aarch64')
+url='https://github.com/viztea/continuum'
+license=('MPL-2.0')
+depends=(
+  'alsa-lib'
+  'ffmpeg'
+  'fontconfig'
+  'freetype2'
+  'libpipewire'
+  'libx11'
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'opus'
+  'vulkan-icd-loader'
+  'wayland'
+  'xdg-desktop-portal'
+)
+makedepends=('cargo' 'clang' 'git' 'pkgconf' 'shaderc')
+optdepends=(
+  'xdg-desktop-portal-kde: hosting on KDE Plasma'
+  'xdg-desktop-portal-gnome: hosting on GNOME'
+)
+provides=('continuum')
+conflicts=('continuum')
+options=('!lto')
+source=('continuum::git+https://github.com/viztea/continuum.git')
+sha256sums=('SKIP')
+
+pkgver() {
+  cd continuum
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd continuum
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd continuum
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p continuum-desktop-linux -p continuum-host
+}
+
+check() {
+  cd continuum
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --release -p continuum-core
+}
+
+package() {
+  cd continuum
+  install -Dm755 target/release/continuum "$pkgdir/usr/bin/continuum"
+  install -Dm755 target/release/continuum-host "$pkgdir/usr/bin/continuum-host"
+  install -Dm644 continuum-desktop-linux/ui/icon.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.continuum.Continuum.svg"
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/dev.continuum.Continuum.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Continuum
+GenericName=Remote Desktop
+Comment=View other computers and host this one
+Exec=/usr/bin/continuum
+Icon=dev.continuum.Continuum
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;stream;host;viewer;
+StartupWMClass=dev.continuum.Continuum
+DESKTOP
+
+  # KWin only lets listed programs capture the screen, inject input and
+  # create virtual displays; it matches Exec against the host's path.
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/dev.continuum.host.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Continuum Host
+Comment=Low-latency remote desktop host
+Exec=/usr/bin/continuum-host
+NoDisplay=true
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input,ext_data_control_manager_v1
+DESKTOP
+}

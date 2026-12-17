@@ -1,8 +1,8 @@
 //! Test aid: inject input into a KWin session through its EIS interface
 //! (`org.kde.KWin.EIS.RemoteDesktop.connectToEIS`), the way krdp does.
 //! Used to drive the Linux viewer end to end inside a nested, virtual KWin
-//! with its own session bus (see `continuum-desktop-linux/tests/input_e2e.sh`); never
-//! point it at a desktop you're using.
+//! with its own session bus (see `continuum-desktop-linux/tests/input_e2e.sh`);
+//! never point it at a desktop you're using.
 //!
 //! With steps (`move X Y`, `click X Y`, `drag X1 Y1 X2 Y2`, `key ctrl+l`,
 //! `type 127.0.0.1:9870`, ...), does just those, a second apart. Otherwise

@@ -1,0 +1,48 @@
+name: Arch package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # pkgver counts the commits
+
+      - name: Build the package
+        # makepkg refuses to run as root. The PKGBUILD builds from GitHub;
+        # point it at this checkout and commit instead.
+        run: |
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          git config --system --add safe.directory '*'
+          cp -r packaging/arch /home/builder/pkg
+          sed -i "s|git+https://github.com/viztea/continuum.git|git+file://$GITHUB_WORKSPACE#commit=$GITHUB_SHA|" \
+            /home/builder/pkg/PKGBUILD
+          chown -R builder: /home/builder/pkg
+          cd /home/builder/pkg
+          sudo -u builder makepkg --syncdeps --noconfirm
+
+      - name: Check the package
+        run: |
+          pacman -U --noconfirm /home/builder/pkg/continuum-git-*.pkg.tar.zst
+          pacman -Ql continuum-git
+          continuum-host --help >/dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: continuum-git-pkg
+          path: /home/builder/pkg/continuum-git-*.pkg.tar.zst

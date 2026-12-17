@@ -1,0 +1,47 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    # The app builds against the macOS 26 SDK (Liquid Glass toolbars).
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      # libopus is linked statically into the viewer; the host links FFmpeg.
+      - run: brew install opus ffmpeg pkgconf
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Test
+        run: cargo test -p continuum-core -p continuum-host -p continuum-viewer-ffi
+
+      - name: Build Continuum.app
+        # Ad hoc signature: CI has no signing certificate.
+        env:
+          CONTINUUM_SIGN_IDENTITY: "-"
+        run: continuum-desktop-macos/build.sh
+
+      - name: Package
+        run: ditto -c -k --keepParent continuum-desktop-macos/Continuum.app Continuum-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Continuum-macOS
+          path: Continuum-macOS.zip

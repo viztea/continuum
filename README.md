@@ -3,6 +3,11 @@
 Low-latency remote desktop for your local network. View from a Mac or a
 Linux PC; host on Linux or macOS.
 
+> [!WARNING]
+> Most of this code was written with an LLM (Claude), directed and tested
+> by a human. It hasn't had an independent security review. Use it on
+> networks you trust.
+
 No accounts, cloud services or relays. Hosts advertise themselves over
 mDNS, peers authenticate with pinned keys, and video goes over encrypted
 UDP with forward error correction (FEC).
@@ -37,8 +42,18 @@ UDP with forward error correction (FEC).
 
 ### Linux
 
-Requires Rust, FFmpeg 7+ (with VAAPI and/or NVENC), PipeWire, libopus, a
-Vulkan driver and `glslc`. Hosting requires KDE Plasma 6.1+ or GNOME 45+.
+On Arch, build the package from the latest commit:
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
+It installs `continuum` and `continuum-host` with their launcher entries,
+including the one KWin needs before the host can capture the screen.
+
+To build it yourself, you need Rust, FFmpeg 7+ (with VAAPI and/or NVENC),
+PipeWire, libopus, a Vulkan driver and `glslc`. Hosting requires KDE
+Plasma 6.1+ or GNOME 45+.
 
 ```sh
 cargo build --release -p continuum-desktop-linux -p continuum-host
