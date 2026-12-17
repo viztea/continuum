@@ -10,7 +10,7 @@
 # A stub systemctl keeps a continuum-host user service you run out of it.
 #
 #   cargo build --release -p continuum-desktop-linux -p continuum-host
-#   cargo build --release -p continuum-viewer-ffi --example probe
+#   cargo build --release -p continuum-viewer --example probe
 #   continuum-desktop-linux/tests/hosting_e2e.sh
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)

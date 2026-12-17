@@ -1311,7 +1311,7 @@ dependencies = [
  "arboard",
  "ash",
  "continuum-core",
- "continuum-viewer-ffi",
+ "continuum-viewer",
  "cpal",
  "dirs 6.0.0",
  "env_logger",
@@ -1373,7 +1373,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "continuum-viewer-ffi"
+name = "continuum-viewer"
 version = "0.1.0"
 dependencies = [
  "anyhow",

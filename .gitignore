@@ -1,5 +1,5 @@
 /target
-/continuum-desktop-macos/.build
-/continuum-desktop-macos/*.app
+/continuum-macos/.build
+/continuum-macos/*.app
 .DS_Store
 .dev

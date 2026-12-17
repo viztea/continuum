@@ -65,8 +65,8 @@ You need the Xcode command-line tools, Rust, FFmpeg and libopus
 (`brew install ffmpeg opus`).
 
 ```sh
-continuum-desktop-macos/build.sh
-open continuum-desktop-macos/Continuum.app
+continuum-macos/build.sh
+open continuum-macos/Continuum.app
 ```
 
 The main window shows hosts on your network and recent ones as tiles,
@@ -79,7 +79,7 @@ stream opens in its own window, and closing it disconnects. To connect
 straight away:
 
 ```sh
-open continuum-desktop-macos/Continuum.app --args 192.168.1.20:9870
+open continuum-macos/Continuum.app --args 192.168.1.20:9870
 ```
 
 A stream window's title is the host, with the display and bitrate under
@@ -340,7 +340,7 @@ they got (`encode thread: SCHED_FIFO 1`); see
   [signing](#signing-the-mac-app).
 - **"Malware Blocked" when opening the Mac app:** it was signed with a
   revoked certificate. Rebuild it with a valid identity or ad hoc
-  (`CONTINUUM_SIGN_IDENTITY=- continuum-desktop-macos/build.sh`).
+  (`CONTINUUM_SIGN_IDENTITY=- continuum-macos/build.sh`).
 - **The host doesn't start:** open Host Log from the menu bar item (Mac)
   or the tray item (Linux).
 - **Linux app: no hardware decoding,** or the stats say "+ copy": the

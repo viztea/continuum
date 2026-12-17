@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Builds the Rust core + Swift viewer and bundles Continuum.app, with the
 # host binary (Contents/MacOS/continuum-host) for hosting.
-#   ./build.sh            release build → continuum-desktop-macos/Continuum.app
+#   ./build.sh            release build → continuum-macos/Continuum.app
 #   ./build.sh debug      debug build
 set -euo pipefail
 cd "$(dirname "$0")"
 profile="${1:-release}"
 cargo_flags=(); [[ "$profile" == release ]] && cargo_flags=(--release)
 
-cargo build "${cargo_flags[@]}" -p continuum-viewer-ffi --lib --manifest-path ../Cargo.toml
+cargo build "${cargo_flags[@]}" -p continuum-viewer --lib --manifest-path ../Cargo.toml
 # The host, bundled so the app can share this Mac too (Settings → Hosting).
 cargo build "${cargo_flags[@]}" -p continuum-host --manifest-path ../Cargo.toml
 CONTINUUM_RUST_PROFILE="$profile" swift build -c "$profile"

@@ -33,8 +33,8 @@ and a MacBook viewer on Wi-Fi.
 |---|---|
 | `continuum-core` | Sans-IO protocol: wire format, Noise session, FEC, adaptive bitrate, audio jitter buffer, clipboard transfer, input codes, clock sync. Unit-tested. |
 | `continuum-host` | The host: capture (`portal` on Linux, `screen` on macOS, `testpattern`), encoders (direct NVENC, direct VideoToolbox, FFmpeg), input sinks, the server loop. |
-| `continuum-viewer-ffi` | The viewer core: socket, network thread, reassembly, decryption. A C ABI (`include/continuum.h`) for the Mac app; the Linux app uses its Rust API. |
-| `continuum-desktop-macos` | The Mac app (SwiftPM): VideoToolbox decode, Metal presentation, input; hosting through the bundled `continuum-host`. |
+| `continuum-viewer` | The viewer core: socket, network thread, reassembly, decryption. A C ABI (`include/continuum.h`) for the Mac app; the Linux app uses its Rust API. |
+| `continuum-macos` | The Mac app (SwiftPM): VideoToolbox decode, Metal presentation, input; hosting through the bundled `continuum-host`. |
 | `continuum-desktop-linux` | The Linux app (`continuum`): FFmpeg decode, Vulkan presentation, GPUI windows; hosting through `continuum-host`. |
 
 ## Latency budget
@@ -491,7 +491,7 @@ at KDE Plasma.
 
 | Part | Choice | Why |
 |---|---|---|
-| Viewer core | `continuum-viewer-ffi` as a Rust crate | Its Rust API directly, no C ABI |
+| Viewer core | `continuum-viewer` as a Rust crate | Its Rust API directly, no C ABI |
 | Windows | GPUI with gpui-kit | Runs with no window (hosting in the tray) and reopens windows on demand; Apache-2.0 |
 | Stream window | `smithay-client-toolkit`, its own connection and thread | relative-pointer, pointer-constraints, shortcuts-inhibit, cursor-shape, fractional-scale, viewporter, presentation-time |
 | Decode | FFmpeg: Vulkan Video, NVDEC, VAAPI, software | Pictures stay on the GPU |

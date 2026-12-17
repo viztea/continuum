@@ -4,8 +4,8 @@
 |---|---|
 | `continuum-core` | Sans-IO protocol: wire format, Noise sessions, FEC, adaptive bitrate |
 | `continuum-host` | Host binary: capture, encode, input, server loop |
-| `continuum-viewer-ffi` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
-| `continuum-desktop-macos` | Mac app (SwiftPM): viewer, and host through the bundled host binary |
+| `continuum-viewer` | Viewer core as a C static library (`include/continuum.h`), plus the `probe` CLI |
+| `continuum-macos` | Mac app (SwiftPM): viewer, and host through the bundled host binary |
 | `continuum-desktop-linux` | Linux app (Rust, GPUI, Vulkan): viewer, and host through `continuum-host` |
 | `docs/ARCHITECTURE.md` | Design and measurements |
 
@@ -30,7 +30,7 @@ host you run:
 ```sh
 cargo build --release -p continuum-desktop-linux -p continuum-host
 cargo build --release -p continuum-host --examples
-cargo build --release -p continuum-viewer-ffi --example probe
+cargo build --release -p continuum-viewer --example probe
 cargo build -p continuum-host --example eis_inject
 continuum-desktop-linux/tests/input_e2e.sh
 continuum-desktop-linux/tests/hosting_e2e.sh
@@ -45,7 +45,7 @@ stats and can save the stream:
 
 ```sh
 cargo run --release -p continuum-host -- --trust-any --no-mdns --bind 127.0.0.1:9870
-cargo run --release -p continuum-viewer-ffi --example probe -- 127.0.0.1:9870 5 /tmp/out.h265
+cargo run --release -p continuum-viewer --example probe -- 127.0.0.1:9870 5 /tmp/out.h265
 ```
 
 The probe also drives the host for input and clipboard tests
@@ -73,4 +73,4 @@ The probe also drives the host for input and clipboard tests
 | `CONTINUUM_TESTPATTERN_STILL=1` | Host test pattern: the bars stay still (lossless tiles get still areas) |
 | `CONTINUUM_TESTPATTERN_AUDIO=tone\|silence` | Host test pattern: send audio (a 440 Hz tone at −20 dBFS, or silence) |
 | `CONTINUUM_TESTPATTERN_CLIPBOARD=1` | Host test pattern (Linux): use this Wayland session's clipboard |
-| `CONTINUUM_SIGN_IDENTITY=<identity>` | `continuum-desktop-macos/build.sh`: the code-signing identity (`-` for ad hoc) |
+| `CONTINUUM_SIGN_IDENTITY=<identity>` | `continuum-macos/build.sh`: the code-signing identity (`-` for ad hoc) |

@@ -2,7 +2,7 @@
 import Foundation
 import PackageDescription
 
-// The Rust core (continuum-viewer-ffi) is built by `build.sh` into the
+// The Rust core (continuum-viewer) is built by `build.sh` into the
 // workspace's target directory as libcontinuum_viewer.a.
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let rustProfile = ProcessInfo.processInfo.environment["CONTINUUM_RUST_PROFILE"] ?? "release"

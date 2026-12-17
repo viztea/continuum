@@ -1,6 +1,6 @@
 // Draws the app icon (continuum-desktop-linux/ui/icon.svg's design on a macOS-style
 // rounded square) into AppIcon.icns next to this file.
-//   swift continuum-desktop-macos/icon/make-icon.swift
+//   swift continuum-macos/icon/make-icon.swift
 import AppKit
 
 let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

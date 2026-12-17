@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 continuum-core.workspace = true
-continuum-viewer-ffi = { path = "../continuum-viewer-ffi" }
+continuum-viewer = { path = "../continuum-viewer" }
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true

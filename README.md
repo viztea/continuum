@@ -71,8 +71,8 @@ Allow connections to this PC**.
 Requires the Xcode command-line tools, Rust, and `brew install ffmpeg opus`.
 
 ```sh
-continuum-desktop-macos/build.sh
-open continuum-desktop-macos/Continuum.app
+continuum-macos/build.sh
+open continuum-macos/Continuum.app
 ```
 
 To host, enable **Settings → Sharing → Allow connections to this Mac** and

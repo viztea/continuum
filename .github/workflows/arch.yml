@@ -9,7 +9,7 @@ on:
       - '.github/workflows/arch.yml'
       - 'continuum-core/**'
       - 'continuum-host/**'
-      - 'continuum-viewer-ffi/**'
+      - 'continuum-viewer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
@@ -19,7 +19,7 @@ on:
       - '.github/workflows/arch.yml'
       - 'continuum-core/**'
       - 'continuum-host/**'
-      - 'continuum-viewer-ffi/**'
+      - 'continuum-viewer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
   workflow_dispatch:

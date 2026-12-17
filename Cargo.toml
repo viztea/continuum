@@ -4,7 +4,7 @@ members = [
   "continuum-core",
   "continuum-desktop-linux",
   "continuum-host",
-  "continuum-viewer-ffi"
+  "continuum-viewer"
 ]
 
 [workspace.package]

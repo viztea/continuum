@@ -4,20 +4,20 @@ on:
   push:
     branches: [main]
     paths:
-      - 'continuum-desktop-macos/**'
+      - 'continuum-macos/**'
       - '.github/workflows/macos.yml'
       - 'continuum-core/**'
       - 'continuum-host/**'
-      - 'continuum-viewer-ffi/**'
+      - 'continuum-viewer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
     paths:
-      - 'continuum-desktop-macos/**'
+      - 'continuum-macos/**'
       - '.github/workflows/macos.yml'
       - 'continuum-core/**'
       - 'continuum-host/**'
-      - 'continuum-viewer-ffi/**'
+      - 'continuum-viewer/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
   workflow_dispatch:
@@ -41,16 +41,16 @@ jobs:
       - run: brew install opus ffmpeg pkgconf
 
       - name: Test
-        run: cargo test -p continuum-core -p continuum-host -p continuum-viewer-ffi
+        run: cargo test -p continuum-core -p continuum-host -p continuum-viewer
 
       - name: Build Continuum.app
         # Ad hoc signature: CI has no signing certificate.
         env:
           CONTINUUM_SIGN_IDENTITY: "-"
-        run: continuum-desktop-macos/build.sh
+        run: continuum-macos/build.sh
 
       - name: Package
-        run: ditto -c -k --keepParent continuum-desktop-macos/Continuum.app Continuum-macOS.zip
+        run: ditto -c -k --keepParent continuum-macos/Continuum.app Continuum-macOS.zip
 
       - uses: actions/upload-artifact@v4
         with:
