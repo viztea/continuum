@@ -3,7 +3,25 @@ name: Arch package
 on:
   push:
     branches: [main]
+    paths:
+      - 'continuum-desktop-linux/**'
+      - 'packaging/arch/**'
+      - '.github/workflows/arch.yml'
+      - 'continuum-core/**'
+      - 'continuum-host/**'
+      - 'continuum-viewer-ffi/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   pull_request:
+    paths:
+      - 'continuum-desktop-linux/**'
+      - 'packaging/arch/**'
+      - '.github/workflows/arch.yml'
+      - 'continuum-core/**'
+      - 'continuum-host/**'
+      - 'continuum-viewer-ffi/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   workflow_dispatch:
 
 concurrency:
