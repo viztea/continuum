@@ -53,6 +53,20 @@ pub struct CnDisplay {
   pub is_virtual: bool
 }
 
+/// Why lossless tiles were dropped, since connecting.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CnTileDrops {
+  /// All of them: a frame was lost.
+  pub all_lost: u32,
+  /// All of them: the host said so (keyframe, recovery).
+  pub all_host: u32,
+  /// All of them: a new stream (size or display changed).
+  pub all_stream: u32,
+  /// Single tiles a frame changed.
+  pub tiles: u32
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CnCallbacks {
@@ -75,7 +89,24 @@ pub struct CnCallbacks {
   /// Stop drawing tiles: `count` (column, row) byte pairs of 64 px tiles,
   /// or all of them when `tiles` is NULL. Comes before the frame that
   /// changes them.
-  pub on_drop_tiles: Option<extern "C" fn(ctx: *mut c_void, tiles: *const u8, count: usize)>
+  pub on_drop_tiles: Option<extern "C" fn(ctx: *mut c_void, tiles: *const u8, count: usize)>,
+  /// Debug overlay (after `cn_set_debug_regions`): where and why the host
+  /// encoded the frame delivered next. `kind`: 0 changed, 1 sharpened
+  /// (refinement), 2 refresh wave, 3 keyframe. The frame is `cols`×`rows`
+  /// cells of `cell` px; `runs` holds `count` (row, first column, length)
+  /// triples, none meaning the whole frame. Valid only during the call.
+  pub on_regions: Option<
+    extern "C" fn(
+      ctx: *mut c_void,
+      frame_id: u32,
+      kind: u8,
+      cell: u32,
+      cols: u32,
+      rows: u32,
+      runs: *const u16,
+      count: usize
+    )
+  >
 }
 
 #[repr(C)]
@@ -231,6 +262,23 @@ impl Handler for FfiHandler {
         cb(self.cbs.ctx, flat.as_ptr(), list.len());
       }
     }
+  }
+
+  fn regions(&mut self, r: &continuum_core::wire::FrameRegions) {
+    let Some(cb) = self.cbs.on_regions else {
+      return;
+    };
+    let flat: Vec<u16> = r.runs.iter().flat_map(|&(a, b, c)| [a, b, c]).collect();
+    cb(
+      self.cbs.ctx,
+      r.frame_id,
+      r.kind as u8,
+      r.cell as u32,
+      r.cols as u32,
+      r.rows as u32,
+      flat.as_ptr(),
+      r.runs.len()
+    );
   }
 
   fn frame(&mut self, f: &Frame<'_>) {
@@ -469,6 +517,36 @@ pub extern "C" fn cn_reset_zoom(client: *const CnClient) {
 #[unsafe(no_mangle)]
 pub extern "C" fn cn_sharpen_all(client: *const CnClient) {
   with(client, |c| c.sharpen_all());
+}
+
+/// Why lossless tiles were dropped, since connecting (a debug panel).
+///
+/// # Safety
+/// `out` must point to a writable `CnTileDrops`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cn_get_tile_drops(client: *const CnClient, out: *mut CnTileDrops) {
+  if out.is_null() {
+    return;
+  }
+  let mut d = CnTileDrops::default();
+  with(client, |c| {
+    let t = c.tile_drops();
+    d = CnTileDrops {
+      all_lost: t.all_lost,
+      all_host: t.all_host,
+      all_stream: t.all_stream,
+      tiles: t.tiles
+    };
+  });
+  // SAFETY: the caller passes a valid, writable CnTileDrops.
+  unsafe { *out = d };
+}
+
+/// Debug overlay: ask the host where and why it encodes each frame
+/// (`on_regions`), or stop. Kept across reconnects.
+#[unsafe(no_mangle)]
+pub extern "C" fn cn_set_debug_regions(client: *const CnClient, enabled: bool) {
+  with(client, |c| c.set_debug_regions(enabled));
 }
 
 #[unsafe(no_mangle)]

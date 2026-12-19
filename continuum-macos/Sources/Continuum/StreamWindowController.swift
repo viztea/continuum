@@ -22,6 +22,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
   private var edgeSaved: (frame: NSRect, style: NSWindow.StyleMask, level: NSWindow.Level)?
   private let streamToolbar: StreamToolbar
   private var infoPanel: ConnectionInfoPanel?
+  private var debugPanel: DebugPanel?
 
   /// Either full-screen mode is on.
   var isFullScreen: Bool {
@@ -69,6 +70,12 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] show, full, phase in
         self?.showInfo(show && !full && phase == .streaming)
+      }
+      .store(in: &subscriptions)
+    model.$showDebug.combineLatest(model.$fullScreen, model.$phase)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] show, full, phase in
+        self?.showDebugPanel(show && !full && phase == .streaming)
       }
       .store(in: &subscriptions)
 
@@ -390,6 +397,30 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
     }
   }
 
+  /// The Debug panel, beside the window. In full screen it hides, but the
+  /// overlays stay on until it's closed.
+  private func showDebugPanel(_ show: Bool) {
+    if show {
+      if debugPanel == nil {
+        let panel = DebugPanel(model: model)
+        panel.onClose = { [weak self] in
+          guard let self, self.debugPanel != nil else { return }
+          self.debugPanel = nil
+          self.model.showDebug = false
+        }
+        if let window, !panel.setFrameUsingName("ContinuumDebug") {
+          let f = window.frame
+          panel.setFrameTopLeftPoint(NSPoint(x: f.minX - 332, y: f.maxY))
+        }
+        debugPanel = panel
+      }
+      debugPanel?.orderFront(nil)
+    } else if let panel = debugPanel {
+      debugPanel = nil
+      panel.close()
+    }
+  }
+
   private func showInfo(_ show: Bool) {
     if show {
       if infoPanel == nil {
@@ -501,6 +532,7 @@ final class StreamWindowController: NSWindowController, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     showInfo(false)
+    showDebugPanel(false)
     if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
     clickMonitor = nil
     // The user closed the stream window: disconnect (the main window stays).

@@ -250,7 +250,12 @@ due. Shared behaviour:
   pixels (zstd level 1, unreliable chunks at twice the video bitrate); the
   viewer draws them over the video until a frame changes them. They're
   never stale: a frame that changes held tiles lists them (flag `TILES`),
-  and the viewer drops them before decoding it; a lost frame drops all.
+  and the viewer drops them before decoding it. After a lost frame on an
+  RFI stream the picture holds still, so the viewer keeps its tiles; the
+  frame the host resumes at lists every tile changed since the loss (each
+  tile remembers the last frame that changed it), and the viewer drops
+  just those. Without that list (an older host, or other recovery modes)
+  a lost frame drops all.
   A whole 2560×1440 desktop with a photo wallpaper is 2.7 MB; text and UI
   compress far better. On screen in the Mac app, the still desktop matched
   a KWin screenshot pixel for pixel.

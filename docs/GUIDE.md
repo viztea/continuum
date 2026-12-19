@@ -90,6 +90,13 @@ rearranges them. Keys go to the host once you click the stream; clicking
 the toolbar, or its keyboard button, keeps them on the Mac. With pointer lock on, the host's cursor is still drawn wherever
 the host shows one (on a desktop, not in a game that hides it).
 
+**Debug panel** (View → Show Debug Panel, ⌃⌥⌘G) draws over the stream
+while it's open: outlines around the lossless tiles in use, and fading
+flashes where tiles arrive, where the host re-encodes still regions
+sharper, where the screen changed, and on keyframes and refresh waves.
+Each can be turned off, and the panel counts tiles, sharpening passes and
+keyframes. The region flashes need a host with this release.
+
 **Screenshots** (the camera button, the File menu or ⌃⌥⌘P / ⌃⌥⌘R)
 save to where macOS saves screenshots, the Desktop unless changed, or
 copy to the clipboard. With exact pixels for still regions on, the host

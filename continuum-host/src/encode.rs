@@ -105,6 +105,11 @@ impl RegionMask {
     }
   }
 
+  /// Columns and rows of cells.
+  pub fn dims(&self) -> (u32, u32) {
+    (self.cols, self.rows)
+  }
+
   /// One flag per 16 px cell, row-major.
   pub fn cells(&self) -> &[bool] {
     &self.cells

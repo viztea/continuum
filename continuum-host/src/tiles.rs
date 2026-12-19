@@ -35,6 +35,11 @@ pub struct Lossless {
   /// When each tile last changed: a tile is sent once it alone has been
   /// still for a while, whatever else is moving.
   changed_at: Vec<Instant>,
+  /// The last frame that changed each tile, and the frame being encoded
+  /// (see [`Self::encoding`]): after a loss the viewer must drop what the
+  /// frames it missed changed.
+  touched: Vec<Option<u32>>,
+  encoding: u32,
   /// Tiles left in the current pass, the pixels they come from (packed
   /// rows, 4 bytes per pixel) and the frame those pixels are.
   queue: VecDeque<u32>,
@@ -61,6 +66,8 @@ impl Lossless {
       stale: vec![true; n],
       held: vec![false; n],
       changed_at: vec![Instant::now(); n],
+      touched: vec![None; n],
+      encoding: 0,
       queue: VecDeque::new(),
       pixels: Vec::new(),
       stride: 0,
@@ -76,6 +83,41 @@ impl Lossless {
     self.width == width && self.height == height
   }
 
+  /// The next [`Self::changed`] or [`Self::diff`] is for frame `id`.
+  pub fn encoding(&mut self, id: u32) {
+    self.encoding = id;
+  }
+
+  /// The viewer lost frames from `from` on and resumes at the frame being
+  /// encoded, whose own changes (`own`, from [`Self::changed`] or
+  /// [`Self::diff`]) are already recorded. It never saw the lost frames'
+  /// invalidations, so it drops every tile changed since `from`, and keeps
+  /// the rest: always a list, even an empty one, which tells it so (a
+  /// recovery without one means drop everything).
+  pub fn recovered(&mut self, from: u32, own: Option<Invalidate>) -> Invalidate {
+    if own == Some(Invalidate::All) {
+      return Invalidate::All;
+    }
+    let since = |t: Option<u32>| t.is_some_and(|t| t.wrapping_sub(from) as i32 >= 0);
+    let mut list = Vec::new();
+    for (i, &t) in self.touched.iter().enumerate() {
+      if !since(t) {
+        continue;
+      }
+      // Sent again since: the viewer drops that copy too (its frame is
+      // older than this one), so it goes out once more.
+      if self.held[i] {
+        self.held[i] = false;
+        self.stale[i] = true;
+      }
+      let i = i as u32;
+      list.push(((i % self.cols) as u8, (i / self.cols) as u8));
+    }
+    let touched = &self.touched;
+    self.queue.retain(|&i| !since(touched[i as usize]));
+    Invalidate::Tiles(list)
+  }
+
   /// A frame is about to be encoded that changes `mask` (None: everything,
   /// or unknown). Returns the tiles the viewer must stop drawing, if any.
   /// Changed tiles leave a pass in progress; the rest of it goes on.
@@ -87,6 +129,7 @@ impl Lossless {
       self.queue.clear();
       self.stale.fill(true);
       self.changed_at.fill(now);
+      self.touched.fill(Some(self.encoding));
       let any = self.held.contains(&true);
       self.held.fill(false);
       return any.then_some(Invalidate::All);
@@ -100,6 +143,7 @@ impl Lossless {
         let i = (r * self.cols + c) as usize;
         self.stale[i] = true;
         self.changed_at[i] = now;
+        self.touched[i] = Some(self.encoding);
         if self.held[i] {
           self.held[i] = false;
           list.push((c as u8, r as u8));
@@ -332,6 +376,49 @@ mod tests {
     let mut out = Vec::new();
     while l.next(|c| out.push(c)).is_some() {}
     out
+  }
+
+  #[test]
+  fn recovery_drops_only_tiles_changed_since_the_loss() {
+    let (w, h) = (150, 70); // 3×2 tiles
+    let mut l = Lossless::new(w, h);
+    let f = frame(w, h);
+    let t0 = Instant::now();
+    l.begin_all(&f, 1).unwrap();
+    send_all(&mut l);
+    let at = |x, y| {
+      let mut m = RegionMask::new(w, h);
+      m.add(Rect { x, y, w: 2, h: 2 });
+      m
+    };
+    // frame 2 changes tile (0, 0); the viewer gets it
+    l.encoding(2);
+    assert_eq!(
+      l.changed(Some(&at(1, 1)), t0),
+      Some(Invalidate::Tiles(vec![(0, 0)]))
+    );
+    // frame 3 is lost: it changed (1, 0), which goes out again (frame 4)
+    l.encoding(3);
+    l.changed(Some(&at(70, 1)), t0);
+    l.begin_all(&f, 4).unwrap();
+    send_all(&mut l);
+    // the viewer recovers at frame 5, which changes (2, 1): it drops what
+    // frames 3 and 5 changed and keeps the rest
+    l.encoding(5);
+    let own = l.changed(Some(&at(140, 66)), t0);
+    assert_eq!(l.recovered(3, own), Invalidate::Tiles(vec![(1, 0), (2, 1)]));
+    // both go out again; (0, 0) was sent at frame 4, still good
+    l.begin_all(&f, 6).unwrap();
+    let again: Vec<_> = send_all(&mut l)
+      .into_iter()
+      .filter(|c| c.offset == 0)
+      .map(|c| (c.col, c.row))
+      .collect();
+    assert_eq!(again, vec![(1, 0), (2, 1)]);
+    // nothing changed since a loss: still a list, an empty one
+    l.encoding(7);
+    let own = l.changed(Some(&RegionMask::new(w, h)), t0);
+    assert_eq!(l.recovered(7, own), Invalidate::Tiles(vec![]));
   }
 
   #[test]

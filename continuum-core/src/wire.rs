@@ -65,6 +65,8 @@ mod ctl {
   pub const DISPLAY_TIMING: u8 = 20;
   pub const SHARPEN_ALL: u8 = 21;
   pub const HOST_STATS: u8 = 22;
+  pub const DEBUG_REGIONS: u8 = 23;
+  pub const FRAME_REGIONS: u8 = 24;
 }
 
 mod inp {
@@ -325,6 +327,94 @@ pub mod tiles {
   }
 }
 
+/// Why the host encoded part of a frame, for the viewer's debug overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RegionKind {
+  /// The screen changed there.
+  Changed  = 0,
+  /// Re-encoded at higher quality once it stopped changing (refinement).
+  Refine   = 1,
+  /// Part of an intra-refresh wave (recovery from loss); the host doesn't
+  /// know which part, so the whole frame.
+  Refresh  = 2,
+  /// A keyframe: the whole frame.
+  Keyframe = 3
+}
+
+impl RegionKind {
+  fn from_u8(v: u8) -> Option<Self> {
+    Some(match v {
+      0 => Self::Changed,
+      1 => Self::Refine,
+      2 => Self::Refresh,
+      3 => Self::Keyframe,
+      _ => return None
+    })
+  }
+}
+
+/// Most runs a [`FrameRegions`] carries (keeps it within one datagram).
+pub const MAX_REGION_RUNS: usize = 200;
+
+/// Host → viewer, while the viewer's debug overlay asks for it
+/// (`Control::DebugRegions`): where and why a frame was encoded, on a grid
+/// of `cell` px cells, as runs of cells along each row. Sent unreliably,
+/// just before the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameRegions {
+  pub frame_id: u32,
+  pub kind: RegionKind,
+  /// Cell size in pixels.
+  pub cell: u8,
+  pub cols: u16,
+  pub rows: u16,
+  /// (row, first column, length) runs. Empty: the whole frame.
+  pub runs: Vec<(u16, u16, u16)>
+}
+
+impl FrameRegions {
+  /// Runs from a row-major grid of `cols` × `rows` cells. With more than
+  /// [`MAX_REGION_RUNS`] runs, each row becomes one run over its extent;
+  /// with more rows than that, the whole frame.
+  pub fn from_cells(
+    frame_id: u32, kind: RegionKind, cell: u8, cols: u16, rows: u16, cells: &[bool]
+  ) -> Self {
+    let (c, r) = (cols as usize, rows as usize);
+    let mut runs = Vec::new();
+    for row in 0..r.min(cells.len() / c.max(1)) {
+      let line = &cells[row * c..(row + 1) * c];
+      let mut col = 0;
+      while col < c {
+        if !line[col] {
+          col += 1;
+          continue;
+        }
+        let start = col;
+        while col < c && line[col] {
+          col += 1;
+        }
+        runs.push((row as u16, start as u16, (col - start) as u16));
+      }
+    }
+    if runs.len() > MAX_REGION_RUNS {
+      let mut rows_only: Vec<(u16, u16, u16)> = Vec::new();
+      for &(row, start, len) in &runs {
+        match rows_only.last_mut() {
+          Some(last) if last.0 == row => last.2 = start + len - last.1,
+          _ => rows_only.push((row, start, len))
+        }
+      }
+      runs = if rows_only.len() > MAX_REGION_RUNS {
+        Vec::new()
+      } else {
+        rows_only
+      };
+    }
+    Self { frame_id, kind, cell, cols, rows, runs }
+  }
+}
+
 /// Where the host cursor is and whether it's shown (hidden by apps, or on
 /// another display). Position is normalized to the streamed display.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -398,7 +488,14 @@ pub enum Control {
   SharpenAll,
   /// Host → viewer, about once a second (unreliable): the host's side of
   /// the pipeline, for the viewer's stats.
-  HostStats(HostStats)
+  HostStats(HostStats),
+  /// Viewer → host: send [`FrameRegions`] with each frame (a debug
+  /// overlay), or stop.
+  DebugRegions {
+    enabled: bool
+  },
+  /// Host → viewer: where and why the next frame was encoded.
+  FrameRegions(FrameRegions)
 }
 
 /// The host's side of the pipeline over its last report window (about a
@@ -779,6 +876,25 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u16(h.fec_permille);
       out.u16(h.keyframes);
     }
+    Control::DebugRegions { enabled } => {
+      out.u8(ctl::DEBUG_REGIONS);
+      out.u8(*enabled as u8);
+    }
+    Control::FrameRegions(f) => {
+      out.u8(ctl::FRAME_REGIONS);
+      out.u32(f.frame_id);
+      out.u8(f.kind as u8);
+      out.u8(f.cell);
+      out.u16(f.cols);
+      out.u16(f.rows);
+      let n = f.runs.len().min(MAX_REGION_RUNS);
+      out.u16(n as u16);
+      for &(row, col, len) in &f.runs[..n] {
+        out.u16(row);
+        out.u16(col);
+        out.u16(len);
+      }
+    }
   }
 }
 
@@ -923,6 +1039,27 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       r.rest();
       Control::HostStats(h)
     }
+    ctl::DEBUG_REGIONS => Control::DebugRegions { enabled: r.u8()? != 0 },
+    ctl::FRAME_REGIONS => {
+      let frame_id = r.u32()?;
+      let kind = RegionKind::from_u8(r.u8()?).ok_or(WireError::Invalid)?;
+      let cell = r.u8()?;
+      let cols = r.u16()?;
+      let rows = r.u16()?;
+      let n = r.u16()? as usize;
+      if cell == 0 || n > MAX_REGION_RUNS {
+        return Err(WireError::Invalid);
+      }
+      let mut runs = Vec::with_capacity(n);
+      for _ in 0..n {
+        let (row, col, len) = (r.u16()?, r.u16()?, r.u16()?);
+        if row >= rows || len == 0 || col as u32 + len as u32 > cols as u32 {
+          return Err(WireError::Invalid);
+        }
+        runs.push((row, col, len));
+      }
+      Control::FrameRegions(FrameRegions { frame_id, kind, cell, cols, rows, runs })
+    }
     t => return Err(WireError::UnknownType(t))
   })
 }
@@ -1054,6 +1191,21 @@ mod tests {
       control: Control::SharpenAll
     });
     roundtrip(Message::Control {
+      reliable_seq: Some(6),
+      control: Control::DebugRegions { enabled: true }
+    });
+    roundtrip(Message::Control {
+      reliable_seq: None,
+      control: Control::FrameRegions(FrameRegions {
+        frame_id: 77,
+        kind: RegionKind::Refine,
+        cell: 16,
+        cols: 160,
+        rows: 90,
+        runs: vec![(0, 0, 3), (89, 150, 10)]
+      })
+    });
+    roundtrip(Message::Control {
       reliable_seq: None,
       control: Control::DisplayTiming(DisplayTiming {
         period_us: 16_667,
@@ -1102,6 +1254,57 @@ mod tests {
       assert_eq!(rest, b"\0\0\0\x01bitstream");
     }
     assert_eq!(tiles::decode(&[2, 0, 1]), Err(WireError::Truncated));
+  }
+
+  #[test]
+  fn region_runs() {
+    // 4×3 grid: row 0 has two runs, row 2 one.
+    #[rustfmt::skip]
+    let cells = [
+      true, true, false, true,
+      false, false, false, false,
+      false, true, true, true,
+    ];
+    let f = FrameRegions::from_cells(1, RegionKind::Changed, 16, 4, 3, &cells);
+    assert_eq!(f.runs, vec![(0, 0, 2), (0, 3, 1), (2, 1, 3)]);
+
+    // A checkerboard has too many runs: one per row, over its extent.
+    let (cols, rows) = (40u16, 20u16);
+    let board: Vec<bool> = (0..cols as usize * rows as usize)
+      .map(|i| (i % cols as usize + i / cols as usize) % 2 == 0)
+      .collect();
+    let f = FrameRegions::from_cells(1, RegionKind::Changed, 16, cols, rows, &board);
+    assert_eq!(f.runs.len(), rows as usize);
+    assert_eq!(f.runs[0], (0, 0, 39));
+    assert_eq!(f.runs[1], (1, 1, 39));
+
+    // Too many rows for that too: the whole frame.
+    let (cols, rows) = (2u16, 300u16);
+    let tall: Vec<bool> = (0..cols as usize * rows as usize)
+      .map(|i| i % 2 == 0)
+      .collect();
+    let f = FrameRegions::from_cells(1, RegionKind::Changed, 16, cols, rows, &tall);
+    assert!(f.runs.is_empty());
+  }
+
+  #[test]
+  fn region_runs_outside_the_grid_are_rejected() {
+    let mut out = Vec::new();
+    encode_control(
+      &Control::FrameRegions(FrameRegions {
+        frame_id: 1,
+        kind: RegionKind::Changed,
+        cell: 16,
+        cols: 10,
+        rows: 10,
+        runs: vec![(0, 8, 5)]
+      }),
+      &mut out
+    );
+    assert_eq!(
+      decode_control(&mut Reader { buf: &out }),
+      Err(WireError::Invalid)
+    );
   }
 
   #[test]

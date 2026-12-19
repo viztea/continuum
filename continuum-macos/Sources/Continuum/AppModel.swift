@@ -46,6 +46,10 @@ final class AppModel: ObservableObject {
   /// The stream window is full screen (set by its controller).
   @Published var fullScreen = false
   @Published var showStats = false
+  /// The Debug panel is open: its overlays draw over the stream.
+  @Published var showDebug = false {
+    didSet { applyDebug() }
+  }
   @Published private(set) var stats = ""
   /// Frame rate, bitrate and round trip, for the toolbar.
   @Published private(set) var summary = ""
@@ -171,6 +175,17 @@ final class AppModel: ObservableObject {
       fail("Couldn't resolve \(dial).")
       return
     }
+    applyDebug()
+  }
+
+  /// Apply the Debug panel's state and options to the renderer and the host.
+  func applyDebug() {
+    let options = DebugOptions.current
+    if let renderer = streamWindow?.streamView?.renderer {
+      renderer.debug.configure(enabled: showDebug, options: options)
+      renderer.refreshDebug()
+    }
+    client?.setDebugRegions(showDebug && options.needsRegions)
   }
 
   /// Connect to a Bonjour-discovered host (resolves its address first).

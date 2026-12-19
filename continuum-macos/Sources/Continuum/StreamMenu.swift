@@ -39,6 +39,7 @@ final class StreamMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     view.addItem(.separator())
     view.addItem(item("Show Connection Info", "s", #selector(toggleStats)))
+    view.addItem(item("Show Debug Panel", "g", #selector(toggleDebug)))
     view.addItem(item("Show Controls", "m", #selector(toggleControls)))
     view.addItem(item("Enter Full Screen", "f", #selector(toggleFullScreen)))
     view.addItem(.separator())
@@ -86,6 +87,8 @@ final class StreamMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     switch item.action {
     case #selector(toggleStats):
       item.title = model.showStats ? "Hide Connection Info" : "Show Connection Info"
+    case #selector(toggleDebug):
+      item.title = model.showDebug ? "Hide Debug Panel" : "Show Debug Panel"
     case #selector(toggleControls):
       item.state = model.hudVisible ? .on : .off
       return streaming && model.fullScreen
@@ -135,6 +138,7 @@ final class StreamMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
   @objc private func disconnect() { model.disconnect() }
   @objc private func toggleStats() { model.showStats.toggle() }
+  @objc private func toggleDebug() { model.showDebug.toggle() }
   @objc private func togglePointerLock() { model.togglePointerLock() }
   @objc private func toggleKeyboard() { model.setKeyboardCaptured(!model.keyboardCaptured) }
   @objc private func toggleControls() { model.toggleHUD() }

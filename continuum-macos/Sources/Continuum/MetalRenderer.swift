@@ -54,6 +54,21 @@ final class MetalRenderer: @unchecked Sendable {
   private var maskChanged = false
   private var tilesReceived = 0
 
+  /// Debug overlay (the Debug panel): tile outlines and fading flashes.
+  let debug = DebugOverlay()
+  private var heat: MTLTexture
+  private let heatPlaceholder: MTLTexture
+  private var heatBytes: [UInt8] = []
+  private var redrawQueued = false
+
+  /// Shader side of the debug overlay; matches `DebugParams` in the shader.
+  private struct DebugParams {
+    /// Bit 0: blend the flash texture; bit 1: outline lossless tiles.
+    var flags: UInt32 = 0
+    var cell: Float = Float(DebugOverlay.cell)
+    var size = SIMD2<Float>(1, 1)
+  }
+
   /// Lossless tiles drawn over `region` (stream pixels; nil: everywhere)
   /// out of all there, and tiles received so far (a screenshot waits for
   /// them).
@@ -99,6 +114,9 @@ final class MetalRenderer: @unchecked Sendable {
     pendingCond.unlock()
   }
 
+  /// Draw the last frame again: the debug overlay changed.
+  func refreshDebug() { redraw() }
+
   /// Draw the last frame again (tiles changed on a still screen, where no
   /// new frame would come to show them).
   private func redraw() {
@@ -132,6 +150,7 @@ final class MetalRenderer: @unchecked Sendable {
     maskRows = max(rows, 1)
     maskChanged = true
     tileLock.unlock()
+    debug.reset(width: width, height: height)
   }
 
   /// Exact pixels for a region (network thread); shown from the next draw.
@@ -151,6 +170,7 @@ final class MetalRenderer: @unchecked Sendable {
     tilesReceived &+= 1
     maskChanged = true
     tileLock.unlock()
+    debug.tileArrived(x: x, y: y, width: width, height: height)
     redraw()
   }
 
@@ -232,6 +252,37 @@ final class MetalRenderer: @unchecked Sendable {
       }
       return video;
     }
+    // Debug overlay: lossless tile outlines and fading flashes, one texel of
+    // `heat` (premultiplied) per region cell.
+    struct DebugParams { uint flags; float cell; float2 size; };
+    float4 debugged(float4 c, float2 uv, texture2d<uint> mask, texture2d<float> heat,
+                    constant DebugParams &d) {
+      if (d.flags == 0) return c;
+      float2 px = uv * d.size;
+      // About 1.5 screen pixels, in stream pixels.
+      float2 line = fwidth(px) * 1.5;
+      if ((d.flags & 2) != 0) {
+        uint2 t = uint2(px) / 64;
+        if (t.x < mask.get_width() && t.y < mask.get_height() && mask.read(t).r != 0) {
+          float2 f = px - float2(t * 64);
+          float2 extent = min(float2(64.0), d.size - float2(t * 64));
+          if (any(f < line) || any(f > extent - line)) {
+            c.rgb = mix(c.rgb, float3(0.2, 1.0, 0.35), 0.85);
+          }
+        }
+      }
+      if ((d.flags & 1) != 0) {
+        constexpr sampler s(filter::nearest, address::clamp_to_edge);
+        float4 h = heat.sample(s, uv);
+        if (h.a > 0) {
+          // Stronger along each cell's edge, so the grid shows.
+          float2 f = fmod(px, d.cell);
+          if (any(f < line) || any(f > d.cell - line)) h = min(h * 1.8, 1.0);
+          c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+        }
+      }
+      return c;
+    }
     // Biplanar 4:2:0: plane 0 = Y (r8), plane 1 = CbCr (rg8). `m` maps
     // (Y, Cb, Cr, 1) to RGB including range expansion.
     fragment float4 fyuv(VOut in [[stage_in]],
@@ -239,16 +290,22 @@ final class MetalRenderer: @unchecked Sendable {
                          texture2d<float> chroma [[texture(1)]],
                          texture2d<float> overlay [[texture(2)]],
                          texture2d<uint> mask [[texture(3)]],
-                         constant float4x4 &m [[buffer(0)]]) {
+                         texture2d<float> heat [[texture(4)]],
+                         constant float4x4 &m [[buffer(0)]],
+                         constant DebugParams &dbg [[buffer(1)]]) {
       constexpr sampler s(filter::linear, address::clamp_to_edge);
       float4 yuv = float4(luma.sample(s, in.uv).r, chroma.sample(s, in.uv).rg, 1.0);
-      return tiled(float4(saturate((m * yuv).rgb), 1.0), in.uv, overlay, mask);
+      float4 c = tiled(float4(saturate((m * yuv).rgb), 1.0), in.uv, overlay, mask);
+      return debugged(c, in.uv, mask, heat, dbg);
     }
     fragment float4 frgb(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                          texture2d<float> overlay [[texture(2)]],
-                         texture2d<uint> mask [[texture(3)]]) {
+                         texture2d<uint> mask [[texture(3)]],
+                         texture2d<float> heat [[texture(4)]],
+                         constant DebugParams &dbg [[buffer(1)]]) {
       constexpr sampler s(filter::linear, address::clamp_to_edge);
-      return tiled(tex.sample(s, in.uv), in.uv, overlay, mask);
+      float4 c = tiled(tex.sample(s, in.uv), in.uv, overlay, mask);
+      return debugged(c, in.uv, mask, heat, dbg);
     }
     """
 
@@ -264,9 +321,16 @@ final class MetalRenderer: @unchecked Sendable {
       d.usage = .shaderRead
       return device.makeTexture(descriptor: d)
     }
-    guard let overlay = placeholder(.bgra8Unorm), let maskTexture = placeholder(.r8Uint) else {
+    guard let overlay = placeholder(.bgra8Unorm), let maskTexture = placeholder(.r8Uint),
+      let heat = placeholder(.rgba8Unorm)
+    else {
       return nil
     }
+    heat.replace(
+      region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: [UInt8](repeating: 0, count: 4),
+      bytesPerRow: 4)
+    self.heat = heat
+    heatPlaceholder = heat
     // A 1×1 mask of zero: no tiles until the stream's size is known.
     maskTexture.replace(
       region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: [UInt8(0)], bytesPerRow: 1)
@@ -472,6 +536,10 @@ final class MetalRenderer: @unchecked Sendable {
     enc.setFragmentTexture(overlay, index: 2)
     enc.setFragmentTexture(maskTexture, index: 3)
     tileLock.unlock()
+    // Screenshots never include the debug overlay.
+    var noDebug = DebugParams()
+    enc.setFragmentTexture(heatPlaceholder, index: 4)
+    enc.setFragmentBytes(&noDebug, length: MemoryLayout<DebugParams>.stride, index: 1)
     if yuv {
       var m = Self.yuvMatrix(for: frame)
       enc.setRenderPipelineState(yuvPipeline)
@@ -578,6 +646,9 @@ final class MetalRenderer: @unchecked Sendable {
     tileLock.unlock()
     enc.setFragmentTexture(tileTextures.0, index: 2)
     enc.setFragmentTexture(tileTextures.1, index: 3)
+    var params = debugParams(video: video)
+    enc.setFragmentTexture(params.flags & 1 != 0 ? heat : heatPlaceholder, index: 4)
+    enc.setFragmentBytes(&params, length: MemoryLayout<DebugParams>.stride, index: 1)
     if yuv {
       var m = Self.yuvMatrix(for: pixelBuffer)
       enc.setRenderPipelineState(yuvPipeline)
@@ -601,5 +672,37 @@ final class MetalRenderer: @unchecked Sendable {
     cmd.present(drawable)
     cmd.addCompletedHandler { _ in _ = keep }
     cmd.commit()
+  }
+
+  /// The debug overlay for this draw: uploads the flashes and, while any
+  /// are fading, asks for another draw in a frame's time (render thread).
+  private func debugParams(video: CGSize) -> DebugParams {
+    var p = DebugParams()
+    guard debug.enabled else { return p }
+    p.size = SIMD2(Float(video.width), Float(video.height))
+    if debug.options.tileEdges { p.flags |= 2 }
+    let (cols, rows, fading) = debug.compose(into: &heatBytes)
+    guard cols > 0, rows > 0 else { return p }
+    if heat.width != cols || heat.height != rows || heat === heatPlaceholder {
+      let d = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: .rgba8Unorm, width: cols, height: rows, mipmapped: false)
+      d.usage = .shaderRead
+      d.storageMode = device.hasUnifiedMemory ? .shared : .managed
+      guard let t = device.makeTexture(descriptor: d) else { return p }
+      heat = t
+    }
+    heat.replace(
+      region: MTLRegionMake2D(0, 0, cols, rows), mipmapLevel: 0, withBytes: heatBytes,
+      bytesPerRow: cols * 4)
+    p.flags |= 1
+    if fading && !redrawQueued {
+      redrawQueued = true
+      DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 1.0 / 60) {
+        [weak self] in
+        self?.redrawQueued = false
+        self?.redraw()
+      }
+    }
+    return p
   }
 }

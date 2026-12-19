@@ -95,6 +95,13 @@ typedef struct {
   // Stop drawing tiles: `count` (column, row) byte pairs of 64 px tiles, or
   // all of them when `tiles` is NULL. Comes before the frame that changes them.
   void (*on_drop_tiles)(void *ctx, const uint8_t *tiles, size_t count);
+  // Debug overlay (after cn_set_debug_regions): where and why the host encoded
+  // the frame delivered next. kind: 0 changed, 1 sharpened (refinement), 2
+  // refresh wave, 3 keyframe. The frame is cols x rows cells of `cell` px;
+  // `runs` holds `count` (row, first column, length) triples, none meaning the
+  // whole frame. Valid only during the call.
+  void (*on_regions)(void *ctx, uint32_t frame_id, uint8_t kind, uint32_t cell, uint32_t cols,
+                     uint32_t rows, const uint16_t *runs, size_t count);
 } CnCallbacks;
 
 typedef struct {
@@ -158,6 +165,18 @@ void cn_reset_zoom(const CnClient *client);
 // Ask the host for exact pixels (lossless tiles) over the whole screen now,
 // e.g. before a screenshot.
 void cn_sharpen_all(const CnClient *client);
+// Debug overlay: ask the host where and why it encodes each frame
+// (on_regions), or stop. Kept across reconnects.
+void cn_set_debug_regions(const CnClient *client, bool enabled);
+
+// Why lossless tiles were dropped, since connecting (a debug panel).
+typedef struct {
+  uint32_t all_lost;    // all of them: a frame was lost
+  uint32_t all_host;    // all of them: the host said so (keyframe, recovery)
+  uint32_t all_stream;  // all of them: a new stream (size or display changed)
+  uint32_t tiles;       // single tiles a frame changed
+} CnTileDrops;
+void cn_get_tile_drops(const CnClient *client, CnTileDrops *out);
 // The viewer's video area in pixels plus backing scale; the host sizes its
 // virtual display to it. Send on connect and (debounced) on every change.
 // refresh_hz: the viewer screen's refresh rate (0 = unknown); a virtual display

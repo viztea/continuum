@@ -3,7 +3,7 @@
 //! One background thread receives and reassembles; input is sent directly
 //! from the caller's thread (no queue hop) under a short session lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ use continuum_core::fec::{CompleteFrame, Reassembler, ReassemblyEvent};
 use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
-  Codec, Control, CursorShapeChunk, CursorState, DisplayList, Feedback, HostStats, StreamConfig,
-  TileChunk, frame_flags, kind, tiles
+  Codec, Control, CursorShapeChunk, CursorState, DisplayList, Feedback, FrameRegions, HostStats,
+  StreamConfig, TileChunk, frame_flags, kind, tiles
 };
 use continuum_core::{net, now_us};
 
@@ -74,6 +74,23 @@ pub trait Handler: Send + 'static {
   /// Stop drawing these tiles (column, row of [`tiles::SIZE`] px tiles);
   /// `None`: all of them. Called before the frame that changes them.
   fn drop_tiles(&mut self, _tiles: Option<&[(u8, u8)]>) {}
+  /// Where and why the host encoded the frame delivered next (only while
+  /// [`Client::set_debug_regions`] is on).
+  fn regions(&mut self, _regions: &FrameRegions) {}
+}
+
+/// Why lossless tiles were dropped, since connecting (for a debug panel).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TileDrops {
+  /// All of them: a frame was lost (it may have changed any tile).
+  pub all_lost: u32,
+  /// All of them: the host said so (keyframe, recovery, a frame it
+  /// couldn't compare).
+  pub all_host: u32,
+  /// All of them: a new stream (size or display changed).
+  pub all_stream: u32,
+  /// Single tiles a frame changed.
+  pub tiles: u32
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -104,6 +121,9 @@ struct Inner {
   target_bps: AtomicU32,
   /// The host's last report of its side, and when it came (`now_us`).
   host_stats: Mutex<Option<(HostStats, u64)>>,
+  /// Ask the host for each frame's regions (a debug overlay).
+  debug_regions: AtomicBool,
+  tile_drops: Mutex<TileDrops>,
   stop: AtomicBool
 }
 
@@ -142,6 +162,8 @@ impl Client {
       clipboard_serial: AtomicU32::new(0),
       target_bps: AtomicU32::new(0),
       host_stats: Mutex::new(None),
+      debug_regions: AtomicBool::new(false),
+      tile_drops: Mutex::new(TileDrops::default()),
       stop: AtomicBool::new(false)
     });
     let ctx = Ctx {
@@ -314,6 +336,18 @@ impl Client {
     self.send_control(Control::ResetZoom, true);
   }
 
+  /// Why lossless tiles were dropped, since connecting.
+  pub fn tile_drops(&self) -> TileDrops {
+    *self.inner.tile_drops.lock().unwrap()
+  }
+
+  /// Ask the host where and why it encodes each frame (for a debug
+  /// overlay; see [`Handler::regions`]), or stop.
+  pub fn set_debug_regions(&self, enabled: bool) {
+    self.inner.debug_regions.store(enabled, Ordering::Relaxed);
+    self.send_control(Control::DebugRegions { enabled }, true);
+  }
+
   /// Ask for lossless tiles over the whole screen now (a screenshot).
   pub fn sharpen_all(&self) {
     self.send_control(Control::SharpenAll, true);
@@ -444,7 +478,12 @@ impl Ctx {
     let mut ready = Vec::new();
     let mut cursor = CursorAssembler::default();
     let mut tile_in = TileAssembler::default();
+    // RFI stream lost this frame (the oldest, if several): tiles stay until
+    // the frame it resumes at says which the lost frames changed.
+    let mut tiles_lost_at: Option<u32> = None;
     let mut tiles_ready: Vec<(TileChunk, Vec<u8>)> = Vec::new();
+    // Region reports waiting for their frame.
+    let mut regions: VecDeque<FrameRegions> = VecDeque::new();
     let wants_tiles = handler.wants_tiles();
     let mut clip_in = ClipboardAssembler::default();
     let mut reasm = Reassembler::default();
@@ -490,6 +529,15 @@ impl Ctx {
                     replies.push(dg);
                   }
                 }
+                if self.inner.debug_regions.load(Ordering::Relaxed) {
+                  let mut dg = Vec::new();
+                  if session
+                    .send_control(Control::DebugRegions { enabled: true }, true, now, &mut dg)
+                    .is_ok()
+                  {
+                    replies.push(dg);
+                  }
+                }
               }
               match incoming {
                 Some(Incoming::Video(shard)) => {
@@ -530,6 +578,15 @@ impl Ctx {
                 }
                 Some(Incoming::Control(Control::TargetBitrate { bps })) => {
                   self.inner.target_bps.store(bps, Ordering::Relaxed);
+                }
+                Some(Incoming::Control(Control::FrameRegions(r))) => {
+                  if self.inner.debug_regions.load(Ordering::Relaxed) {
+                    // Frames that never arrive leave theirs behind.
+                    if regions.len() >= 32 {
+                      regions.pop_front();
+                    }
+                    regions.push_back(r);
+                  }
                 }
                 Some(Incoming::Control(Control::HostStats(h))) => {
                   *self.inner.host_stats.lock().unwrap() = Some((h, now));
@@ -642,6 +699,13 @@ impl Ctx {
           let _ = socket.send(r);
         }
 
+        let rfi_lost: Vec<u32> = events
+          .iter()
+          .filter_map(|e| match e {
+            ReassemblyEvent::NeedInvalidate(id) => Some(*id),
+            _ => None
+          })
+          .collect();
         for ev in events.drain(..) {
           match ev {
             ReassemblyEvent::Frame(f) => {
@@ -652,9 +716,15 @@ impl Ctx {
             }
             ReassemblyEvent::Lost(id) => {
               log::debug!("frame {id} lost");
-              // It may have changed tiles we draw: drop them all, and any
-              // tile older than it that's still in flight.
-              if wants_tiles {
+              // It may have changed tiles we draw. On an RFI stream the
+              // picture holds still until the host resumes, and the frame
+              // it resumes at lists what the lost ones changed. Otherwise
+              // drop them all, and any tile older than it still in flight.
+              if wants_tiles && rfi_lost.contains(&id) {
+                if tiles_lost_at.is_none_or(|l| at_or_after(l, id)) {
+                  tiles_lost_at = Some(id);
+                }
+              } else if wants_tiles {
                 tile_in.lost(id);
                 ready_drop_all = true;
               }
@@ -668,21 +738,44 @@ impl Ctx {
 
       // Outside the session lock: decoding must never block input sends.
       if ready_drop_all {
+        self.inner.tile_drops.lock().unwrap().all_lost += 1;
         handler.drop_tiles(None);
       }
       if config.is_some() && wants_tiles {
         // New stream (size, display): no tile applies any more.
+        self.inner.tile_drops.lock().unwrap().all_stream += 1;
         tile_in.reset();
+        tiles_lost_at = None;
         handler.drop_tiles(None);
       }
       for (f, capture_local_us) in ready.drain(..) {
         let mut data = &f.data[..];
+        if let Some(lost) = tiles_lost_at &&
+          f.frame_id != lost &&
+          at_or_after(f.frame_id, lost)
+        {
+          // The frame it resumes at. An older host doesn't list what the
+          // lost frames changed (nor does a keyframe with no tiles held).
+          tiles_lost_at = None;
+          if f.flags & frame_flags::TILES == 0 {
+            self.inner.tile_drops.lock().unwrap().all_lost += 1;
+            tile_in.lost(f.frame_id);
+            handler.drop_tiles(None);
+          }
+        }
         if f.flags & frame_flags::TILES != 0 {
           match tiles::decode(data) {
             Ok((inv, rest)) => {
               data = rest;
               if wants_tiles {
                 log::debug!("frame {}: drop tiles {inv:?}", f.frame_id);
+                {
+                  let mut drops = self.inner.tile_drops.lock().unwrap();
+                  match &inv {
+                    tiles::Invalidate::All => drops.all_host += 1,
+                    tiles::Invalidate::Tiles(list) => drops.tiles += list.len() as u32
+                  }
+                }
                 match &inv {
                   tiles::Invalidate::All => handler.drop_tiles(None),
                   tiles::Invalidate::Tiles(list) => handler.drop_tiles(Some(list))
@@ -694,6 +787,17 @@ impl Ctx {
               log::warn!("frame {}: bad tile list: {e}", f.frame_id);
               continue;
             }
+          }
+        }
+        // This frame's regions; older ones belong to frames that were lost.
+        while let Some(r) = regions.front() {
+          let age = f.frame_id.wrapping_sub(r.frame_id) as i32;
+          if age < 0 {
+            break;
+          }
+          let r = regions.pop_front().unwrap();
+          if age == 0 {
+            handler.regions(&r);
           }
         }
         deliver(handler, &f, data, capture_local_us, &mut au);

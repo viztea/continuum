@@ -137,7 +137,14 @@ final class StreamClient {
           } else {
             me.renderer.dropTiles(nil)
           }
-        })
+        },
+      on_regions: { ctx, _, kind, cell, cols, rows, runs, count in
+        guard let ctx else { return }
+        let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+        me.renderer.debug.regions(
+          kind: kind, cell: Int(cell), cols: Int(cols), rows: Int(rows),
+          runs: UnsafeBufferPointer(start: runs, count: runs == nil ? 0 : count * 3))
+      })
     raw = address.withCString { cn_client_connect($0, nil, callbacks) }
     return raw != nil
   }
@@ -269,6 +276,15 @@ final class StreamClient {
   func resetZoom() { cn_reset_zoom(raw) }
   /// Exact pixels over the whole screen now (before a screenshot).
   func sharpenAll() { cn_sharpen_all(raw) }
+  /// The debug overlay: ask the host where and why it encodes each frame.
+  func setDebugRegions(_ enabled: Bool) { cn_set_debug_regions(raw, enabled) }
+  func requestKeyframe() { cn_request_keyframe(raw) }
+  /// Why lossless tiles were dropped, since connecting.
+  func tileDrops() -> CnTileDrops {
+    var d = CnTileDrops()
+    cn_get_tile_drops(raw, &d)
+    return d
+  }
   /// Video area in pixels plus backing scale (the host sizes its virtual
   /// display to it).
   func viewerSize(width: UInt32, height: UInt32, scale: Float, refreshHz: UInt16) {

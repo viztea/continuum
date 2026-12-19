@@ -21,7 +21,7 @@ use continuum_core::input::InputEvent;
 use continuum_core::session::{Incoming, Session};
 use continuum_core::wire::{
   AudioPacket, CURSOR_CHUNK, Control, CursorShapeChunk, CursorState, DisplayList, DisplayTiming,
-  HostStats, StreamConfig, frame_flags, kind, shard_bytes_for, tiles
+  FrameRegions, HostStats, RegionKind, StreamConfig, frame_flags, kind, shard_bytes_for, tiles
 };
 use continuum_core::{net, now_us};
 
@@ -32,7 +32,9 @@ use crate::capture::{
   Damage, DisplayRegistry, Frame, FrameSlot, Source, StreamHooks, VIRTUAL_DISPLAY_ID,
   VirtualDisplay, add_damage
 };
-use crate::encode::{EncodedPart, EncoderConfig, QpHint, RegionMask, VideoEncoder, open_encoder};
+use crate::encode::{
+  EncodedPart, EncoderConfig, MASK_CELL, QpHint, RegionMask, VideoEncoder, open_encoder
+};
 use crate::input::{InputSink, SinkCmd};
 use crate::tiles::Lossless;
 use crate::trust::TrustStore;
@@ -119,7 +121,9 @@ struct Peer {
   /// (time, `Shared::sent_bytes`) at the previous feedback report.
   sent_mark: Option<(u64, u64)>,
   /// The viewer draws lossless tiles.
-  lossless: bool
+  lossless: bool,
+  /// The viewer's debug overlay wants each frame's regions.
+  debug_regions: bool
 }
 
 impl Peer {
@@ -139,7 +143,8 @@ impl Peer {
       target_sent_us: 0,
       stats_sent_us: 0,
       sent_mark: None,
-      lossless: false
+      lossless: false,
+      debug_regions: false
     }
   }
 
@@ -496,6 +501,13 @@ fn net_loop(
                   if enabled { "on" } else { "off" }
                 );
                 peer.lossless = enabled;
+              }
+              Some(Incoming::Control(Control::DebugRegions { enabled })) => {
+                log::info!(
+                  "viewer debug regions {}",
+                  if enabled { "on" } else { "off" }
+                );
+                peer.debug_regions = enabled;
               }
               Some(Incoming::Control(Control::ClipboardSync { enabled })) => {
                 log::info!(
@@ -1607,7 +1619,7 @@ fn video_loop(
     }
     // RFI: drop lost frames from the references and encode the next frame
     // at once (even a static screen), flagged as the point to resume at.
-    let mut recovered = false;
+    let mut recovered_from = None;
     if let Some(from) = shared.invalidate.lock().unwrap().take() {
       match encoder.as_mut() {
         Some(e) if e.invalidation() => {
@@ -1618,7 +1630,7 @@ fn video_loop(
               last.wrapping_sub(encoder_base) as u64
             );
           if ok {
-            recovered = true;
+            recovered_from = Some(from);
           } else {
             log::debug!("can't invalidate frames {from}..={last}; sending a keyframe");
             force_key = true;
@@ -1627,6 +1639,7 @@ fn video_loop(
         _ => force_key = true
       }
     }
+    let recovered = recovered_from.is_some();
     let now = Instant::now();
     if let Some(r) = cfg.refine &&
       refine_left == 0 &&
@@ -1748,6 +1761,10 @@ fn video_loop(
     if pending {
       stats.waited(now_us().saturating_sub(frame.capture_us));
     }
+    // A re-encode for a refresh wave (not a new frame), for the debug
+    // overlay.
+    let wave = refresh_left > 0 && !pending;
+    let fresh = pending;
     refresh_left = refresh_left.saturating_sub(1);
     // Allow 10% early so frame timing jitter doesn't halve the rate.
     // Re-encodes go at the rate rate control expects, so they don't
@@ -1893,18 +1910,88 @@ fn video_loop(
     let coverage = changed.coverage();
     let unknown = damage.is_none();
     // Tiles the viewer holds that this frame changes: it drops them before
-    // showing the frame.
+    // showing the frame. After a loss, also those the lost frames changed.
     prefix.clear();
     if let Some(l) = lossless.as_mut() &&
-      let Some(inv) = (if force_key || recovered {
-        l.changed(None, now)
-      } else if unknown {
-        l.diff(frame, now)
-      } else {
-        l.changed(Some(&changed), now)
-      })
+      let Some(inv) = {
+        l.encoding(frame_id);
+        if force_key {
+          l.changed(None, now)
+        } else {
+          let own = match &damage {
+            None => l.diff(frame, now),
+            // `changed` is the whole frame (re-encoded from an older
+            // reference), but the screen only changed here.
+            Some(rects) if recovered => {
+              let mut m = RegionMask::new(frame.width, frame.height);
+              for r in rects {
+                m.add(*r);
+              }
+              l.changed(Some(&m), now)
+            }
+            Some(_) => l.changed(Some(&changed), now)
+          };
+          match recovered_from {
+            Some(from) => Some(l.recovered(from, own)),
+            None => own
+          }
+        }
+      }
     {
       tiles::encode(&inv, &mut prefix);
+    }
+
+    // The viewer's debug overlay: where and why this frame is encoded, just
+    // before it.
+    {
+      let mut guard = shared.peer.lock().unwrap();
+      if let Some(peer) = guard.as_mut().filter(|p| p.addr == addr && p.debug_regions) {
+        let (cols, rows) = changed.dims();
+        let grid = |kind, mask: Option<&RegionMask>| match mask {
+          Some(m) => FrameRegions::from_cells(
+            frame_id,
+            kind,
+            MASK_CELL as u8,
+            cols as u16,
+            rows as u16,
+            m.cells()
+          ),
+          None => FrameRegions {
+            frame_id,
+            kind,
+            cell: MASK_CELL as u8,
+            cols: cols as u16,
+            rows: rows as u16,
+            runs: Vec::new()
+          }
+        };
+        let mut reports = Vec::new();
+        if force_key {
+          reports.push(grid(RegionKind::Keyframe, None));
+        } else {
+          if fresh && !changed.is_empty() {
+            reports.push(grid(RegionKind::Changed, Some(&changed)));
+          }
+          if refining {
+            reports.push(grid(RegionKind::Refine, Some(&refine_mask)));
+          } else if wave {
+            reports.push(grid(RegionKind::Refresh, None));
+          }
+        }
+        for r in reports {
+          let mut dg = pool.pop().unwrap_or_default();
+          if peer
+            .session
+            .send_control(Control::FrameRegions(r), false, now_us(), &mut dg)
+            .is_ok()
+          {
+            datagrams.push(dg);
+          }
+        }
+      }
+    }
+    if !datagrams.is_empty() {
+      out.push(Lane::Video, addr, false, &mut datagrams, &mut pool);
     }
 
     // Parts go out the moment the encoder produces them (one per slice with
