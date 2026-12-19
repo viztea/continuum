@@ -50,6 +50,8 @@ pub struct Lossless {
   raw: Vec<u8>,
   /// A frame being compared with `pixels` (unknown damage).
   scratch: Vec<u8>,
+  /// What the last [`Self::diff`] found changed (for a debug overlay).
+  diffed: Option<RegionMask>,
   /// Totals for the current pass: (tiles, compressed bytes).
   pub pass: (u32, usize)
 }
@@ -75,12 +77,18 @@ impl Lossless {
       frame_id: 0,
       raw: Vec::new(),
       scratch: Vec::new(),
+      diffed: None,
       pass: (0, 0)
     }
   }
 
   pub fn fits(&self, width: u32, height: u32) -> bool {
     self.width == width && self.height == height
+  }
+
+  /// What the last [`Self::diff`] found changed, once.
+  pub fn take_diffed(&mut self) -> Option<RegionMask> {
+    self.diffed.take()
   }
 
   /// The next [`Self::changed`] or [`Self::diff`] is for frame `id`.
@@ -210,10 +218,13 @@ impl Lossless {
     // same in both, so a pass in progress is unaffected).
     self.scratch = std::mem::replace(&mut self.pixels, cur);
     self.stride = stride;
-    if mask.is_empty() {
-      return None;
-    }
-    self.changed(Some(&mask), now)
+    let inv = if mask.is_empty() {
+      None
+    } else {
+      self.changed(Some(&mask), now)
+    };
+    self.diffed = Some(mask);
+    inv
   }
 
   /// A tile changed since its last copy and has been still for `quiet`.

@@ -93,6 +93,10 @@ fn next_makes_same_refresh(t: &DisplayTiming, capture_us: u64, source_us: u64) -
 
 /// No refinement for this long after adaptive bitrate cuts (congestion).
 const REFINE_AFTER_CUT: Duration = Duration::from_secs(2);
+/// Damage covering more of the frame than this is checked against the
+/// pixels before it drops lossless tiles (costs a copy of the frame off the
+/// GPU, as unknown damage does).
+const TILE_DIFF_COVERAGE: f32 = 0.25;
 
 const PEER_TIMEOUT_US: u64 = 5_000_000;
 const SOCKET_BUFFER: usize = 8 << 20;
@@ -1918,18 +1922,14 @@ fn video_loop(
         if force_key {
           l.changed(None, now)
         } else {
-          let own = match &damage {
-            None => l.diff(frame, now),
-            // `changed` is the whole frame (re-encoded from an older
-            // reference), but the screen only changed here.
-            Some(rects) if recovered => {
-              let mut m = RegionMask::new(frame.width, frame.height);
-              for r in rects {
-                m.add(*r);
-              }
-              l.changed(Some(&m), now)
-            }
-            Some(_) => l.changed(Some(&changed), now)
+          // Damage that's unknown or covers most of the frame (a recovery
+          // frame counts as all of it; KWin's blur damages whole windows
+          // when anything behind them changes) is checked against the
+          // pixels, so it only drops tiles that really changed.
+          let own = if coverage > TILE_DIFF_COVERAGE {
+            l.diff(frame, now)
+          } else {
+            l.changed(Some(&changed), now)
           };
           match recovered_from {
             Some(from) => Some(l.recovered(from, own)),
@@ -1966,11 +1966,15 @@ fn video_loop(
           }
         };
         let mut reports = Vec::new();
+        // Where the pixels changed, if they were compared (64 px tiles),
+        // rather than what the damage claimed.
+        let diffed = lossless.as_mut().and_then(|l| l.take_diffed());
+        let seen = diffed.as_ref().unwrap_or(&changed);
         if force_key {
           reports.push(grid(RegionKind::Keyframe, None));
         } else {
-          if fresh && !changed.is_empty() {
-            reports.push(grid(RegionKind::Changed, Some(&changed)));
+          if fresh && !seen.is_empty() {
+            reports.push(grid(RegionKind::Changed, Some(seen)));
           }
           if refining {
             reports.push(grid(RegionKind::Refine, Some(&refine_mask)));
