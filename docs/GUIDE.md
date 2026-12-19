@@ -277,6 +277,11 @@ defaults suit a fast LAN.
 `continuum-host --help` lists the rest: NVENC preset and AQ, slices,
 recovery mode, pacing, MTU and more.
 
+When the Linux app hosts, the host's log goes to the app's Hosting log
+and, prefixed `host:`, to the app's stderr. `CONTINUUM_HOST_LOG` sets its
+level, e.g. `CONTINUUM_HOST_LOG=debug target/release/continuum`, or
+`continuum_host=trace` for per-frame timings.
+
 ## Performance
 
 A Linux host (RTX 3060, KDE Plasma) and a MacBook viewer with a 60 Hz

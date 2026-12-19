@@ -2174,7 +2174,13 @@ fn video_loop(
         if force_key {
           l.changed(None, now)
         } else {
-          let own = if let Some(d) = &detected {
+          let own = if !fresh {
+            // A re-encode of the last frame (a recovery on a still screen,
+            // say): the same picture, so it changes no tile itself. (With
+            // GPU detection, passes keep no CPU copy to compare with, and
+            // comparing would drop them all.)
+            None
+          } else if let Some(d) = &detected {
             // Exact (a recovery frame's too: what it changed itself).
             let (inv, mv) = l.changed_moved(&d.cells, &d.moves, now);
             moves = mv;

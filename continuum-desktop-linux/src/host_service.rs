@@ -426,6 +426,9 @@ impl Supervisor {
       .name("host-log".into())
       .spawn(move || {
         for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+          // Also on the app's own stderr, for a terminal it was started
+          // from (CONTINUUM_HOST_LOG sets the host's level).
+          eprintln!("host: {line}");
           if tx.send(Cmd::Line(generation, line)).is_err() {
             break;
           }
