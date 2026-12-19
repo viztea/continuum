@@ -2,6 +2,8 @@
 //! - **video** (caller's thread): take latest frame → encode → FEC → seal →
 //!   queue for sending
 //! - **video-send**: paces and sends queued video and lossless tiles
+//! - **tiles**: reads, compresses and paces lossless tile passes (the video
+//!   thread only picks which tiles)
 //! - **net**: handshakes, control messages, acks/pings, peer timeout
 //! - **input**: injects viewer input through the platform sink
 
@@ -32,11 +34,12 @@ use crate::capture::{
   Damage, DisplayRegistry, Frame, FrameSlot, Source, StreamHooks, VIRTUAL_DISPLAY_ID,
   VirtualDisplay, add_damage
 };
+use crate::detect::ChangeDetector;
 use crate::encode::{
   EncodedPart, EncoderConfig, MASK_CELL, QpHint, RegionMask, VideoEncoder, open_encoder
 };
 use crate::input::{InputSink, SinkCmd};
-use crate::tiles::Lossless;
+use crate::tiles::{Lossless, Pass, TileBackoff, TileGens};
 use crate::trust::TrustStore;
 
 pub struct ServerConfig {
@@ -53,7 +56,10 @@ pub struct ServerConfig {
   /// Sharpen what changed once the screen settles.
   pub refine: Option<Refine>,
   /// Lossless tiles for viewers that ask for them.
-  pub lossless: Option<LosslessConfig>
+  pub lossless: Option<LosslessConfig>,
+  /// Compare frames on the GPU to find what changed (where a backend
+  /// exists: CUDA frames on Linux), rather than trusting damage.
+  pub gpu_detect: bool
 }
 
 /// Once nothing has changed for `after`, send exact pixels for what changed
@@ -61,7 +67,14 @@ pub struct ServerConfig {
 #[derive(Clone, Copy, Debug)]
 pub struct LosslessConfig {
   pub after: Duration,
-  pub rate_factor: f32
+  pub rate_factor: f32,
+  /// Damage covering more of the frame than this is checked against the
+  /// pixels before it drops tiles (a copy of the frame off the GPU on the
+  /// encode thread). Above 1: never (only unknown damage is).
+  pub diff_coverage: f32,
+  /// Move tiles with scrolled content (viewers that can) instead of
+  /// dropping them.
+  pub moves: bool
 }
 
 /// Static refinement: once nothing has changed for `after`, re-encode the
@@ -93,10 +106,13 @@ fn next_makes_same_refresh(t: &DisplayTiming, capture_us: u64, source_us: u64) -
 
 /// No refinement for this long after adaptive bitrate cuts (congestion).
 const REFINE_AFTER_CUT: Duration = Duration::from_secs(2);
-/// Damage covering more of the frame than this is checked against the
-/// pixels before it drops lossless tiles (costs a copy of the frame off the
-/// GPU, as unknown damage does).
-const TILE_DIFF_COVERAGE: f32 = 0.25;
+/// QP offset for video under lossless tiles the viewer draws, on frames
+/// that re-encode still regions (recovery frames, refresh waves): hidden
+/// there, and those frames are the big ones.
+const UNDER_TILES_QP: i8 = 10;
+/// QP offset over tiles a frame drops: the parts of a 64 px tile that
+/// didn't change show the video again, often coarse.
+const DROPPED_TILES_QP: i8 = -6;
 
 const PEER_TIMEOUT_US: u64 = 5_000_000;
 const SOCKET_BUFFER: usize = 8 << 20;
@@ -124,8 +140,13 @@ struct Peer {
   stats_sent_us: u64,
   /// (time, `Shared::sent_bytes`) at the previous feedback report.
   sent_mark: Option<(u64, u64)>,
-  /// The viewer draws lossless tiles.
+  /// The viewer draws lossless tiles, and can move them.
   lossless: bool,
+  moves: bool,
+  /// Tiles' own loss (the viewer's tile chunk count), and (time, tile
+  /// datagrams sent) at the previous report.
+  tile_backoff: TileBackoff,
+  tile_mark: Option<(u64, u64)>,
   /// The viewer's debug overlay wants each frame's regions.
   debug_regions: bool
 }
@@ -148,6 +169,9 @@ impl Peer {
       stats_sent_us: 0,
       sent_mark: None,
       lossless: false,
+      moves: false,
+      tile_backoff: TileBackoff::default(),
+      tile_mark: None,
       debug_regions: false
     }
   }
@@ -233,7 +257,13 @@ struct Shared {
   /// cut the bitrate to 2 Mbps, and it climbs back slowly.
   abr_settle_until_us: AtomicU64,
   /// The viewer asked for the whole screen in lossless tiles, now.
-  sharpen: AtomicBool
+  sharpen: AtomicBool,
+  /// Bitrate the encoder runs at: tiles are paced at a multiple of it.
+  video_bps: AtomicU64,
+  /// Share of the tile rate in use (f32 bits; `TileBackoff`).
+  tile_scale: AtomicU32,
+  /// Tile datagrams sent so far (counted as they leave).
+  tiles_sent: Arc<AtomicU64>
 }
 
 /// Delay reports ignored after a viewer connects / the encoder reopens.
@@ -260,6 +290,8 @@ pub fn run(
   shared.max_bps.store(enc_cfg.bitrate, Ordering::Relaxed);
   *shared.abr_mode.lock().unwrap() = cfg.abr;
   shared.target_bps.store(enc_cfg.bitrate, Ordering::Relaxed);
+  shared.video_bps.store(enc_cfg.bitrate, Ordering::Relaxed);
+  shared.tile_scale.store(1f32.to_bits(), Ordering::Relaxed);
   shared
     .fec_ratio
     .store(cfg.parity_ratio.to_bits(), Ordering::Relaxed);
@@ -316,6 +348,173 @@ pub fn run(
   }
 
   video_loop(&cfg, &enc_cfg, &socket, &shared, &source)
+}
+
+// ---------------------------------------------------------------- tile sender
+
+/// A finished pass: its tiles that never went out.
+struct PassDone {
+  gens: Arc<TileGens>,
+  unsent: Vec<(u32, u32)>
+}
+
+/// The tiles thread: reads a pass's pixels (off the GPU, on Linux),
+/// compresses its tiles and queues them, paced at a multiple of the video
+/// bitrate. The video thread only picks the tiles, so a pass never holds up
+/// a frame.
+struct TileSender {
+  jobs: Option<mpsc::Sender<(Pass, SocketAddr)>>,
+  done: mpsc::Receiver<PassDone>,
+  thread: Option<std::thread::JoinHandle<()>>,
+  /// A pass is in progress (one at a time).
+  busy: bool
+}
+
+impl TileSender {
+  fn start(out: Arc<SendQueue>, shared: Arc<Shared>, rate_factor: f32, loud: bool) -> Result<Self> {
+    let (jobs, rx) = mpsc::channel::<(Pass, SocketAddr)>();
+    let (done_tx, done) = mpsc::channel();
+    let thread = std::thread::Builder::new()
+      .name("tiles".into())
+      .spawn(move || {
+        let mut spare = Vec::new();
+        for (pass, addr) in rx {
+          let done = tile_pass(pass, addr, &out, &shared, rate_factor, loud, &mut spare);
+          if done_tx.send(done).is_err() {
+            break;
+          }
+        }
+      })?;
+    Ok(Self {
+      jobs: Some(jobs),
+      done,
+      thread: Some(thread),
+      busy: false
+    })
+  }
+
+  fn send(&mut self, pass: Pass, to: SocketAddr) {
+    if let Some(j) = &self.jobs &&
+      j.send((pass, to)).is_ok()
+    {
+      self.busy = true;
+    }
+  }
+
+  /// The pass that finished, if one did.
+  fn finished(&mut self) -> Option<PassDone> {
+    let d = self.done.try_recv().ok()?;
+    self.busy = false;
+    Some(d)
+  }
+}
+
+impl Drop for TileSender {
+  fn drop(&mut self) {
+    self.jobs = None;
+    if let Some(t) = self.thread.take() {
+      let _ = t.join();
+    }
+  }
+}
+
+/// Send one pass's tiles to `addr`; stops early if the viewer changes.
+fn tile_pass(
+  mut pass: Pass, addr: SocketAddr, out: &SendQueue, shared: &Shared, rate_factor: f32, loud: bool,
+  spare: &mut Vec<u8>
+) -> PassDone {
+  let start = Instant::now();
+  let mut done = PassDone { gens: pass.gens.clone(), unsent: Vec::new() };
+  let px = match pass.load(spare) {
+    Ok(px) => px,
+    Err(e) => {
+      log::warn!("lossless tiles: {e:#}");
+      done.unsent = std::mem::take(&mut pass.tiles);
+      return done;
+    }
+  };
+  // Paced at a multiple of the video bitrate (more for a screenshot), less
+  // while tiles get lost; at most 256 KiB at once.
+  let factor = if pass.sharpen {
+    rate_factor.max(8.0)
+  } else {
+    rate_factor
+  } as f64;
+  let mut budget = 0f64;
+  let mut clock = start;
+  let (mut tiles, mut bytes) = (0usize, 0usize);
+  let mut raw = Vec::new();
+  let mut chunks = Vec::new();
+  let mut datagrams: Vec<Vec<u8>> = Vec::new();
+  let mut pool: Vec<Vec<u8>> = Vec::new();
+  let mut next = 0;
+  while next < pass.tiles.len() {
+    let (i, g) = pass.tiles[next];
+    if !pass.current(i, g) {
+      next += 1; // changed since: the viewer drops it anyway
+      continue;
+    }
+    let now = Instant::now();
+    let scale = f32::from_bits(shared.tile_scale.load(Ordering::Relaxed)).clamp(0.0, 1.0) as f64;
+    let rate = shared.video_bps.load(Ordering::Relaxed) as f64 * factor * scale / 8.0;
+    budget = (budget + rate * now.duration_since(clock).as_secs_f64()).min(256.0 * 1024.0);
+    clock = now;
+    if budget <= 0.0 || !out.has_room(Lane::Tiles) {
+      std::thread::sleep(Duration::from_millis(1));
+      continue;
+    }
+    chunks.clear();
+    match pass.compress(&px, i, &mut raw, |c| chunks.push(c)) {
+      Ok(n) => bytes += n,
+      Err(e) => {
+        log::warn!("lossless tiles: {e:#}");
+        break;
+      }
+    }
+    {
+      let mut guard = shared.peer.lock().unwrap();
+      let Some(peer) = guard.as_mut().filter(|p| p.addr == addr && p.lossless) else {
+        break; // another viewer, or none
+      };
+      for c in chunks.drain(..) {
+        let mut dg = pool.pop().unwrap_or_default();
+        if peer
+          .session
+          .send_control(Control::Tile(c), false, now_us(), &mut dg)
+          .is_ok()
+        {
+          datagrams.push(dg);
+        }
+      }
+    }
+    next += 1;
+    tiles += 1;
+    budget -= datagrams.iter().map(|d| d.len() as f64).sum::<f64>();
+    out.push(Lane::Tiles, addr, false, &mut datagrams, &mut pool);
+    // Buffers come back from every lane: keep only a tile pass's worth.
+    pool.truncate(256);
+  }
+  done.unsent = pass.tiles.split_off(next);
+  log::log!(
+    if loud {
+      log::Level::Info
+    } else {
+      log::Level::Debug
+    },
+    "lossless: {tiles} tiles, {} KiB in {:.0} ms{}",
+    bytes / 1024,
+    start.elapsed().as_secs_f64() * 1000.0,
+    if done.unsent.is_empty() {
+      String::new()
+    } else {
+      format!(" ({} not sent)", done.unsent.len())
+    }
+  );
+  drop(pass);
+  if let Ok(v) = Arc::try_unwrap(px.data) {
+    *spare = v;
+  }
+  done
 }
 
 // ---------------------------------------------------------------- net thread
@@ -499,12 +698,21 @@ fn net_loop(
                 log::info!("viewer asked for the whole screen sharp (screenshot)");
                 shared.sharpen.store(true, Ordering::Relaxed);
               }
-              Some(Incoming::Control(Control::LosslessTiles { enabled })) => {
+              Some(Incoming::Control(Control::LosslessTiles { enabled, moves })) => {
                 log::info!(
-                  "viewer lossless tiles {}",
-                  if enabled { "on" } else { "off" }
+                  "viewer lossless tiles {}{}",
+                  if enabled { "on" } else { "off" },
+                  if enabled && moves {
+                    ", moved with scrolling"
+                  } else {
+                    ""
+                  }
                 );
                 peer.lossless = enabled;
+                peer.moves = moves;
+                peer.tile_backoff = TileBackoff::default();
+                peer.tile_mark = None;
+                shared.tile_scale.store(1f32.to_bits(), Ordering::Relaxed);
               }
               Some(Incoming::Control(Control::DebugRegions { enabled })) => {
                 log::info!(
@@ -526,6 +734,25 @@ fn net_loop(
               }
               Some(Incoming::Control(Control::Feedback(f))) => {
                 log::trace!("feedback {f:?} rtt {:?}us", peer.session.clock.rtt_us());
+                // Tiles back off on their own loss; the video's (loss_ppm)
+                // is the adaptive bitrate's.
+                if let Some(received) = f.tile_chunks {
+                  let sent_now = shared.tiles_sent.load(Ordering::Relaxed);
+                  let rtt = peer.session.clock.rtt_us().unwrap_or(0);
+                  let sent = crate::tiles::sent_by(peer.tile_mark, now, sent_now, rtt);
+                  peer.tile_mark = Some((now, sent_now));
+                  let before = peer.tile_backoff.scale();
+                  let loss = peer.tile_backoff.report(received, sent);
+                  let scale = peer.tile_backoff.scale();
+                  if scale < before {
+                    log::info!(
+                      "lossless tiles: {:.1}% lost, sending them at {:.0}% of their rate",
+                      loss.unwrap_or(0.0) * 100.0,
+                      scale * 100.0
+                    );
+                  }
+                  shared.tile_scale.store(scale.to_bits(), Ordering::Relaxed);
+                }
                 let bytes = shared.sent_bytes.load(Ordering::Relaxed);
                 let sent_bps = peer
                   .sent_mark
@@ -1031,7 +1258,9 @@ struct SendInner {
   /// Something to send (or closed).
   work: Condvar,
   /// Room in a queue.
-  room: Condvar
+  room: Condvar,
+  /// Tile datagrams sent so far.
+  tiles_sent: Arc<AtomicU64>
 }
 
 /// Paces and sends video and tiles on their own thread, so a big frame or
@@ -1043,8 +1272,9 @@ struct SendQueue {
 }
 
 impl SendQueue {
-  fn start(socket: UdpSocket, pace_bps: u64) -> Result<Self> {
-    let inner = Arc::new(SendInner::default());
+  /// `tiles_sent` counts tile datagrams as they leave.
+  fn start(socket: UdpSocket, pace_bps: u64, tiles_sent: Arc<AtomicU64>) -> Result<Self> {
+    let inner = Arc::new(SendInner { tiles_sent, ..SendInner::default() });
     let thread = {
       let inner = inner.clone();
       std::thread::Builder::new()
@@ -1158,6 +1388,11 @@ fn send_loop(socket: &UdpSocket, inner: &SendInner, pace_bps: u64) {
     while b.sent < b.dgs.len() {
       let end = (b.sent + SEND_BATCH).min(b.dgs.len());
       send_all(socket, &mut pacer, &b.dgs[b.sent..end], b.to);
+      if b.lane == Lane::Tiles {
+        inner
+          .tiles_sent
+          .fetch_add((end - b.sent) as u64, Ordering::Relaxed);
+      }
       b.sent = end;
       if b.lane == Lane::Tiles &&
         b.sent < b.dgs.len() &&
@@ -1400,7 +1635,8 @@ impl EncoderRecovery {
 }
 
 fn video_loop(
-  cfg: &ServerConfig, enc_cfg: &EncoderConfig, socket: &UdpSocket, shared: &Shared, source: &Source
+  cfg: &ServerConfig, enc_cfg: &EncoderConfig, socket: &UdpSocket, shared: &Arc<Shared>,
+  source: &Source
 ) -> Result<()> {
   let _rt = continuum_core::sched::promote("encode");
   let mut fragmenter = Fragmenter::new(FecConfig {
@@ -1408,10 +1644,11 @@ fn video_loop(
     parity_ratio: cfg.parity_ratio,
     min_parity: 1
   });
-  let out = SendQueue::start(
+  let out = Arc::new(SendQueue::start(
     socket.try_clone().context("cloning the UDP socket")?,
-    cfg.pace_bps
-  )?;
+    cfg.pace_bps,
+    shared.tiles_sent.clone()
+  )?);
   let mut encoder: Option<Box<dyn VideoEncoder>> = None;
   let mut last: Option<Arc<Frame>> = None;
   let mut frame_id: u32 = 0;
@@ -1481,20 +1718,36 @@ fn video_loop(
   // they've cost so far.
   let mut refine_left: u32 = 0;
   let mut refine_mask = RegionMask::default();
+  // Cells under tiles the viewer draws, everywhere else, and the tiles this
+  // frame drops (see UNDER_TILES_QP, DROPPED_TILES_QP).
+  let mut held_mask = RegionMask::default();
+  let mut focus = RegionMask::default();
+  let mut dropped = RegionMask::default();
   let mut refine_cost = (0usize, 0.0f32);
   // Bitrate the controller last asked for; a cut means congestion.
   let mut prev_want = enc_cfg.bitrate;
   let mut last_cut: Option<Instant> = None;
   let trace_qp = std::env::var_os("CONTINUUM_TRACE_QP").is_some();
-  // Lossless tiles for a viewer that draws them: state, the send budget
-  // (bytes) and when it was last topped up, when the pass started, and the
-  // invalidation prefix of the frame being sent.
+  // Lossless tiles for a viewer that draws them: state, the thread that
+  // sends passes, when the last pass started, a screenshot's pass waiting
+  // for the one in progress, and the prefix (moves, invalidation) of the
+  // frame being sent.
   let mut lossless: Option<Lossless> = None;
-  let mut tile_budget = 0f64;
-  let mut tile_clock = Instant::now();
+  let mut tile_sender = match cfg.lossless {
+    Some(lc) => Some(TileSender::start(
+      out.clone(),
+      shared.clone(),
+      lc.rate_factor,
+      trace_qp
+    )?),
+    None => None
+  };
   let mut pass_start = Instant::now();
-  // The pass in progress is a screenshot's (SharpenAll).
-  let mut sharpening = false;
+  let mut sharpen_waiting = false;
+  let mut moves: Vec<tiles::Move> = Vec::new();
+  // Changed pixels found on the GPU, where it can (each new frame compared
+  // with the one before).
+  let mut detector = ChangeDetector::new(cfg.gpu_detect);
   let mut prefix: Vec<u8> = Vec::new();
   let mut joined: Vec<u8> = Vec::new();
   let mut recovery = EncoderRecovery::default();
@@ -1535,9 +1788,9 @@ fn video_loop(
         .min(Duration::from_millis(20)),
       None => wait
     };
-    // Sending tiles: come back soon for the next batch.
-    let wait = if lossless.as_ref().is_some_and(|l| l.sending()) {
-      wait.min(Duration::from_millis(2))
+    // A screenshot's pass waits for the one in progress: come back soon.
+    let wait = if sharpen_waiting {
+      wait.min(Duration::from_millis(5))
     } else {
       wait
     };
@@ -1594,6 +1847,9 @@ fn video_loop(
       dirty.fill();
       changed = RegionMask::new(frame.width, frame.height);
       refine_mask = RegionMask::new(frame.width, frame.height);
+      held_mask = RegionMask::new(frame.width, frame.height);
+      focus = RegionMask::new(frame.width, frame.height);
+      dropped = RegionMask::new(frame.width, frame.height);
       cell_changed_at = vec![Instant::now(); dirty.cells().len()];
     }
     let wants_tiles = cfg.lossless.is_some() &&
@@ -1611,6 +1867,14 @@ fn video_loop(
     {
       lossless = Some(Lossless::new(frame.width, frame.height));
     }
+    // A pass that ended: its tiles that never went out go again.
+    if let Some(ts) = tile_sender.as_mut() &&
+      let Some(d) = ts.finished() &&
+      let Some(l) = lossless.as_mut()
+    {
+      l.unsent(&d.gens, &d.unsent);
+    }
+    let tiles_busy = tile_sender.as_ref().is_some_and(|t| t.busy);
 
     // A static desktop produces no new frames; re-encode the last one when the
     // viewer needs a keyframe so it can recover.
@@ -1656,30 +1920,47 @@ fn video_loop(
       for (i, q) in refine_mask.cells_mut().iter_mut().enumerate() {
         *q = dirty_cells[i] && now.duration_since(cell_changed_at[i]) >= r.after;
       }
+      // Not under tiles the viewer draws: they hide the video. Those cells
+      // stay dirty, so they're sharpened once their tiles are dropped.
+      if let Some(l) = &lossless {
+        l.held_cells(&mut held_mask);
+        refine_mask.subtract(&held_mask);
+      }
       if !refine_mask.is_empty() {
         refine_left = r.frames;
         refine_cost = (0, refine_mask.coverage());
       }
     }
-    // A screenshot: every tile now, whatever is moving, and faster.
-    if shared.sharpen.swap(false, Ordering::Relaxed) &&
-      let Some(l) = lossless.as_mut() &&
+    // Passes copy their pixels here only while frames are compared on the
+    // CPU (the copy is the next comparison's reference).
+    let copy = !detector.active();
+    // A screenshot: every tile now, whatever is moving, and faster (after
+    // the pass in progress, if any).
+    if shared.sharpen.swap(false, Ordering::Relaxed) && lossless.is_some() {
+      sharpen_waiting = true;
+    }
+    if sharpen_waiting &&
+      !tiles_busy &&
+      let (Some(l), Some(ts)) = (lossless.as_mut(), tile_sender.as_mut()) &&
       frame_id != 0 &&
       encoder.is_some()
     {
-      match l.begin_all(frame, frame_id.wrapping_sub(1)) {
-        Ok(()) => {
-          tile_budget = 0.0;
-          tile_clock = now;
+      sharpen_waiting = false;
+      match l.begin_all(frame, frame_id.wrapping_sub(1), copy) {
+        Ok(Some(pass)) => {
           pass_start = now;
-          sharpening = true;
+          ts.send(pass, addr);
         }
+        Ok(None) => {}
         Err(e) => log::warn!("can't sharpen for a screenshot: {e:#}")
       }
     }
-    if let (Some(l), Some(lc)) = (lossless.as_mut(), cfg.lossless) {
-      // At most one pass start per quiet period: each downloads the frame.
-      if !l.sending() &&
+    if lossless.is_none() {
+      sharpen_waiting = false;
+    }
+    if let (Some(l), Some(lc), Some(ts)) = (lossless.as_mut(), cfg.lossless, tile_sender.as_mut()) {
+      // At most one pass start per quiet period: each reads the frame.
+      if !ts.busy &&
         !pending &&
         refine_left == 0 &&
         frame_id != 0 &&
@@ -1689,66 +1970,18 @@ fn video_loop(
         last_cut.is_none_or(|t| now.duration_since(t) >= REFINE_AFTER_CUT)
       {
         // The last encoded frame is `frame`: its tiles match it exactly.
-        match l.begin(frame, frame_id.wrapping_sub(1), now, lc.after) {
-          Ok(()) => {
-            tile_budget = 0.0;
-            tile_clock = now;
+        match l.begin(frame, frame_id.wrapping_sub(1), now, lc.after, copy) {
+          Ok(pass) => {
             pass_start = now;
+            if let Some(pass) = pass {
+              ts.send(pass, addr);
+            }
           }
           Err(e) => {
             log::warn!("lossless tiles off: {e:#}");
             lossless = None;
           }
         }
-      }
-    }
-    if let (Some(l), Some(lc)) = (lossless.as_mut(), cfg.lossless) &&
-      l.sending()
-    {
-      // Paced at a multiple of the video bitrate (more for a screenshot);
-      // at most 256 KiB at once.
-      let factor = if sharpening {
-        lc.rate_factor.max(8.0)
-      } else {
-        lc.rate_factor
-      };
-      let rate = applied_bps as f64 * factor as f64 / 8.0;
-      tile_budget =
-        (tile_budget + rate * now.duration_since(tile_clock).as_secs_f64()).min(256.0 * 1024.0);
-      tile_clock = now;
-      while tile_budget > 0.0 && l.sending() && out.has_room(Lane::Tiles) {
-        {
-          let mut guard = shared.peer.lock().unwrap();
-          let Some(peer) = guard.as_mut().filter(|p| p.addr == addr) else {
-            break;
-          };
-          l.next(|chunk| {
-            let mut dg = pool.pop().unwrap_or_default();
-            if peer
-              .session
-              .send_control(Control::Tile(chunk), false, now_us(), &mut dg)
-              .is_ok()
-            {
-              datagrams.push(dg);
-            }
-          });
-        }
-        tile_budget -= datagrams.iter().map(|d| d.len() as f64).sum::<f64>();
-        out.push(Lane::Tiles, addr, false, &mut datagrams, &mut pool);
-      }
-      if !l.sending() {
-        sharpening = false;
-        log::log!(
-          if trace_qp {
-            log::Level::Info
-          } else {
-            log::Level::Debug
-          },
-          "lossless: {} tiles, {} KiB in {:.0} ms",
-          l.pass.0,
-          l.pass.1 / 1024,
-          pass_start.elapsed().as_secs_f64() * 1000.0
-        );
       }
     }
     let tail_now = tail_until.is_some_and(|t| now < t) &&
@@ -1830,6 +2063,8 @@ fn video_loop(
         .store(now_us() + ABR_SETTLE_ENCODER_US, Ordering::Relaxed);
       encoder_base = frame_id;
       applied_bps = enc_cfg.bitrate;
+      // A new stream starts from a keyframe: nothing to compare with.
+      detector.reset();
       rc_fps = enc_cfg.fps;
       rc_checked = now - Duration::from_secs(1);
       force_key = true;
@@ -1869,6 +2104,7 @@ fn video_loop(
     fragmenter.cfg.parity_ratio =
       f32::from_bits(shared.fec_ratio.load(Ordering::Relaxed)).max(cfg.parity_ratio);
     stats.target_bps = applied_bps;
+    shared.video_bps.store(applied_bps, Ordering::Relaxed);
     out.fit_frames(applied_bps, rc_fps);
     stats.fec = fragmenter.cfg.parity_ratio;
     let enc = encoder.as_mut().unwrap();
@@ -1879,9 +2115,32 @@ fn video_loop(
       0
     };
 
+    // Tiles move with scrolled content only for a viewer that moves them,
+    // and not while a pass is in progress (its tiles may not have gone out:
+    // the viewer would drop what the host thinks it moved).
+    let want_moves = fresh &&
+      !force_key &&
+      !recovered &&
+      !tiles_busy &&
+      cfg.lossless.is_some_and(|c| c.moves) &&
+      lossless.as_ref().is_some_and(|l| l.holds_any()) &&
+      shared
+        .peer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p.addr == addr && p.moves);
+    // Each new frame is compared with the one before (on the GPU), which
+    // beats the compositor's damage when there is one.
+    let detected = if fresh {
+      detector.detect(frame, want_moves)
+    } else {
+      None
+    };
     // Where this frame changed, and where to spend its bits.
-    match &damage {
-      Some(rects) if !force_key && !recovered => {
+    match (&detected, &damage) {
+      (Some(d), _) if !force_key && !recovered => changed.clone_from(&d.cells),
+      (None, Some(rects)) if !force_key && !recovered => {
         changed.clear();
         for r in rects {
           changed.add(*r);
@@ -1901,35 +2160,38 @@ fn video_loop(
       refine_left = 0;
     }
     let refining = refine_left > 0 && !force_key && !recovered;
-    let calm = cfg.damage_qp.map_or(0, |d| d.1);
-    let hint = match (cfg.refine, cfg.damage_qp) {
-      (Some(r), _) if refining => {
-        Some(QpHint { mask: &refine_mask, inside: r.delta, outside: calm })
-      }
-      (_, Some((inside, outside))) if damage.is_some() && !force_key && !recovered => {
-        Some(QpHint { mask: &changed, inside, outside })
-      }
-      _ => None
-    };
     let coverage = changed.coverage();
-    let unknown = damage.is_none();
+    let unknown = damage.is_none() && detected.is_none();
     // Tiles the viewer holds that this frame changes: it drops them before
     // showing the frame. After a loss, also those the lost frames changed.
+    // Content that scrolled moves the tiles that showed it instead.
     prefix.clear();
+    moves.clear();
+    dropped.clear();
     if let Some(l) = lossless.as_mut() &&
       let Some(inv) = {
         l.encoding(frame_id);
         if force_key {
           l.changed(None, now)
         } else {
-          // Damage that's unknown or covers most of the frame (a recovery
-          // frame counts as all of it; KWin's blur damages whole windows
-          // when anything behind them changes) is checked against the
-          // pixels, so it only drops tiles that really changed.
-          let own = if coverage > TILE_DIFF_COVERAGE {
-            l.diff(frame, now)
+          let own = if let Some(d) = &detected {
+            // Exact (a recovery frame's too: what it changed itself).
+            let (inv, mv) = l.changed_moved(&d.cells, &d.moves, now);
+            moves = mv;
+            inv
           } else {
-            l.changed(Some(&changed), now)
+            // Damage that's unknown or covers most of the frame (a recovery
+            // frame counts as all of it; KWin's blur damages whole windows
+            // when anything behind them changes) is checked against the
+            // pixels, so it only drops tiles that really changed.
+            let check = cfg.lossless.map_or(1.0, |c| c.diff_coverage);
+            if unknown || coverage > check {
+              let (inv, mv) = l.diff(frame, now, want_moves);
+              moves = mv;
+              inv
+            } else {
+              l.changed(Some(&changed), now)
+            }
           };
           match recovered_from {
             Some(from) => Some(l.recovered(from, own)),
@@ -1938,8 +2200,67 @@ fn video_loop(
         }
       }
     {
-      tiles::encode(&inv, &mut prefix);
+      tiles::encode(&moves, &inv, &mut prefix);
+      if let tiles::Invalidate::Tiles(list) = &inv &&
+        !force_key &&
+        !recovered
+      {
+        for &(c, r) in list {
+          let (x, y) = (c as u32 * tiles::SIZE, r as u32 * tiles::SIZE);
+          if x < frame.width && y < frame.height {
+            dropped.add(crate::capture::Rect {
+              x,
+              y,
+              w: tiles::SIZE.min(frame.width - x),
+              h: tiles::SIZE.min(frame.height - y)
+            });
+          }
+        }
+      }
+    } else if !moves.is_empty() {
+      tiles::encode(&moves, &tiles::Invalidate::Tiles(Vec::new()), &mut prefix);
     }
+    if !moves.is_empty() {
+      log::trace!("frame {frame_id}: tiles moved {moves:?}");
+    }
+
+    // Where to spend this frame's bits. The viewer draws lossless tiles
+    // over the video, so recovery frames and refresh waves (which re-encode
+    // still regions, and are the big frames) spend little under them; tiles
+    // this frame drops get a little more, so their unchanged parts don't
+    // show coarse video.
+    let held_any = match &lossless {
+      Some(l) if recovered || wave => {
+        l.held_cells(&mut held_mask);
+        !held_mask.is_empty()
+      }
+      _ => false
+    };
+    if held_any {
+      focus.fill();
+      focus.subtract(&held_mask);
+    }
+    let calm = cfg.damage_qp.map_or(0, |d| d.1);
+    let hint = match (cfg.refine, cfg.damage_qp) {
+      (Some(r), _) if refining => {
+        Some(QpHint { mask: &refine_mask, inside: r.delta, outside: calm })
+      }
+      _ if held_any && !force_key => {
+        Some(QpHint { mask: &focus, inside: 0, outside: UNDER_TILES_QP })
+      }
+      (_, Some((inside, outside)))
+        if (damage.is_some() || detected.is_some()) && !force_key && !recovered =>
+      {
+        changed.union(&dropped);
+        Some(QpHint { mask: &changed, inside, outside })
+      }
+      _ if !dropped.is_empty() => Some(QpHint {
+        mask: &dropped,
+        inside: DROPPED_TILES_QP,
+        outside: 0
+      }),
+      _ => None
+    };
 
     // The viewer's debug overlay: where and why this frame is encoded, just
     // before it.
@@ -2400,7 +2721,13 @@ mod send_queue_tests {
     });
     std::thread::sleep(Duration::from_millis(50));
     // 20 Mbit/s: the tiles take ~80 ms past the first burst.
-    let out = SendQueue::start(UdpSocket::bind("127.0.0.1:0").unwrap(), 20_000_000).unwrap();
+    let sent = Arc::new(AtomicU64::new(0));
+    let out = SendQueue::start(
+      UdpSocket::bind("127.0.0.1:0").unwrap(),
+      20_000_000,
+      sent.clone()
+    )
+    .unwrap();
     let mut pool = Vec::new();
     let mut tiles: Vec<Vec<u8>> = (0..200u8).map(|i| [b't', i, 0, 0].repeat(300)).collect();
     out.push(Lane::Tiles, to, false, &mut tiles, &mut pool);
@@ -2425,6 +2752,7 @@ mod send_queue_tests {
     out.push(Lane::Video, to, false, &mut Vec::new(), &mut pool);
     assert_eq!(pool.len(), 210);
     assert!(out.take_stats().max_send_us > 0);
+    assert_eq!(sent.load(Ordering::Relaxed), 200, "tile datagrams counted");
   }
 
   #[test]
@@ -2432,7 +2760,12 @@ mod send_queue_tests {
     let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
     let to = rx.local_addr().unwrap();
     // 10 Mbit/s: each 144 KB frame takes ~60 ms past the first burst.
-    let out = SendQueue::start(UdpSocket::bind("127.0.0.1:0").unwrap(), 10_000_000).unwrap();
+    let out = SendQueue::start(
+      UdpSocket::bind("127.0.0.1:0").unwrap(),
+      10_000_000,
+      Arc::default()
+    )
+    .unwrap();
     let mut pool = Vec::new();
     let frame = || (0..120).map(|_| vec![0u8; 1200]).collect::<Vec<_>>();
     out.push(Lane::Video, to, true, &mut frame(), &mut pool);

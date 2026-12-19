@@ -62,6 +62,8 @@ final class StreamClient {
   func start() -> Bool {
     // Settings: "Exact pixels when the screen is still" (default on).
     let lossless = UserDefaults.standard.object(forKey: "losslessTiles") as? Bool ?? true
+    // Tiles follow scrolled content (CONTINUUM_TILE_MOVES=0: drop them instead).
+    let moves = lossless && ProcessInfo.processInfo.environment["CONTINUUM_TILE_MOVES"] != "0"
     let callbacks = CnCallbacks(
       ctx: Unmanaged.passUnretained(self).toOpaque(),
       on_state: { ctx, state, message in
@@ -144,7 +146,17 @@ final class StreamClient {
         me.renderer.debug.regions(
           kind: kind, cell: Int(cell), cols: Int(cols), rows: Int(rows),
           runs: UnsafeBufferPointer(start: runs, count: runs == nil ? 0 : count * 3))
-      })
+      },
+      on_move_tiles: !moves
+        ? nil
+        : { ctx, x, y, w, h, dy, keep, keepCount, drop, dropCount in
+          guard let ctx else { return }
+          let me = Unmanaged<StreamClient>.fromOpaque(ctx).takeUnretainedValue()
+          me.renderer.moveTiles(
+            x: Int(x), y: Int(y), width: Int(w), height: Int(h), dy: Int(dy),
+            keep: UnsafeBufferPointer(start: keep, count: keep == nil ? 0 : keepCount * 2),
+            drop: UnsafeBufferPointer(start: drop, count: drop == nil ? 0 : dropCount * 2))
+        })
     raw = address.withCString { cn_client_connect($0, nil, callbacks) }
     return raw != nil
   }

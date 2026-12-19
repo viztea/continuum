@@ -13,7 +13,7 @@ continuum-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling"] }
 dirs = "6"
 

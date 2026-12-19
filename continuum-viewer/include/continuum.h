@@ -102,6 +102,16 @@ typedef struct {
   // whole frame. Valid only during the call.
   void (*on_regions)(void *ctx, uint32_t frame_id, uint8_t kind, uint32_t cell, uint32_t cols,
                      uint32_t rows, const uint16_t *runs, size_t count);
+  // Content moved (scrolling), before the frame that shows it: shift the tile
+  // pixels in columns x .. x + w so rows y .. y + h show what rows
+  // y - dy .. y + h - dy showed (they may overlap). Then, of the tiles those
+  // rows overlap, draw exactly the keep_count (column, row) byte pairs in
+  // `keep` and drop the drop_count in `drop` (valid only during the call).
+  // Set it to have the host move tiles with scrolled content instead of
+  // dropping them.
+  void (*on_move_tiles)(void *ctx, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int32_t dy,
+                        const uint8_t *keep, size_t keep_count, const uint8_t *drop,
+                        size_t drop_count);
 } CnCallbacks;
 
 typedef struct {
@@ -174,7 +184,8 @@ typedef struct {
   uint32_t all_lost;    // all of them: a frame was lost
   uint32_t all_host;    // all of them: the host said so (keyframe, recovery)
   uint32_t all_stream;  // all of them: a new stream (size or display changed)
-  uint32_t tiles;       // single tiles a frame changed
+  uint32_t tiles;       // single tiles a frame changed (or a move dropped)
+  uint32_t moved;       // tiles kept by moves (scrolling) instead of dropped
 } CnTileDrops;
 void cn_get_tile_drops(const CnClient *client, CnTileDrops *out);
 // The viewer's video area in pixels plus backing scale; the host sizes its

@@ -184,7 +184,12 @@ pub struct Feedback {
   /// Lowest host capture → frame received over the interval: a standing
   /// queue (host pacing, network) delays every frame, one big frame only
   /// itself. 0 when unknown (clocks not synced).
-  pub delay_us: u32
+  pub delay_us: u32,
+  /// Lossless tile chunks ([`Control::Tile`]) received so far (a running
+  /// count, wrapping): the host compares it with what it sent and backs off
+  /// tiles on their own loss. None from older viewers. Appended last, so
+  /// older hosts ignore it.
+  pub tile_chunks: Option<u32>
 }
 
 /// One capturable display on the host, in the host's desktop coordinates.
@@ -278,18 +283,29 @@ pub struct TileChunk {
 /// Bytes of compressed tile per chunk.
 pub const TILE_CHUNK: usize = 1200;
 
-/// Lossless tiles: geometry and the invalidation list a frame carries.
+/// Lossless tiles: geometry, and the moves and invalidation list a frame
+/// carries.
 ///
 /// A tile is `SIZE`×`SIZE` pixels of the stream, compressed as zstd over
 /// rows of 3-byte BGR pixels. A frame flagged [`frame_flags::TILES`] starts
 /// with `u16 count` and `count` × (`u8 col`, `u8 row`): tiles it changes,
 /// which the viewer must stop drawing before it shows the frame. `count ==
 /// ALL` means every tile (no list follows).
+///
+/// For a viewer that can shift its tiles (`Control::LosslessTiles { moves:
+/// true }`), the prefix may instead start with `u16 MOVES`, `u8 n` and `n`
+/// [`Move`]s (`u16 x, y, w, h`, `i16 dy`), followed by the list as above.
+/// The viewer applies the moves, in order, before the list. Older viewers
+/// never ask for moves, so they never see this form.
 pub mod tiles {
   use super::{Put, Reader, WireError};
 
   pub const SIZE: u32 = 64;
   pub const ALL: u16 = u16::MAX;
+  /// The prefix starts with moves.
+  pub const MOVES: u16 = u16::MAX - 1;
+  /// Most moves a frame carries.
+  pub const MAX_MOVES: usize = 255;
 
   /// Which tiles a frame invalidates.
   #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,12 +314,93 @@ pub mod tiles {
     Tiles(Vec<(u8, u8)>)
   }
 
-  /// Write the prefix for `inv` (put it before the bitstream).
-  pub fn encode(inv: &Invalidate, out: &mut Vec<u8>) {
+  /// Content that moved vertically (scrolling): in this frame, rows `y ..
+  /// y + h` of columns `x .. x + w` show what rows `y - dy .. y + h - dy`
+  /// showed before it. `x` and `w` follow the tile columns (`w` may end at
+  /// the frame's edge).
+  ///
+  /// Both sides apply the same rule ([`Move::apply`]): the viewer shifts the
+  /// tile pixels it draws there, and of the tiles the destination overlaps,
+  /// one stays drawn iff it lies wholly inside the destination and every
+  /// tile its source covers was drawn; the others are dropped.
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  pub struct Move {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub dy: i16
+  }
+
+  impl Move {
+    /// First source row.
+    pub fn src_y(&self) -> i32 {
+      self.y as i32 - self.dy as i32
+    }
+
+    /// Fits a `width`×`height` frame (source included) and moves something.
+    pub fn valid(&self, width: u32, height: u32) -> bool {
+      let src = self.src_y();
+      self.w > 0 &&
+        self.h > 0 &&
+        self.dy != 0 &&
+        self.x as u32 + self.w as u32 <= width &&
+        self.y as u32 + self.h as u32 <= height &&
+        src >= 0 &&
+        src as u32 + self.h as u32 <= height &&
+        width.div_ceil(SIZE) <= 256 &&
+        height.div_ceil(SIZE) <= 256
+    }
+
+    /// The tiles the destination overlaps, each with whether it stays drawn
+    /// (`held`: whether a tile is drawn before the move). None if the move
+    /// doesn't fit the frame.
+    pub fn apply(
+      &self, width: u32, height: u32, held: impl Fn(u8, u8) -> bool
+    ) -> Option<Vec<((u8, u8), bool)>> {
+      if !self.valid(width, height) {
+        return None;
+      }
+      let (x0, x1) = (self.x as u32, self.x as u32 + self.w as u32);
+      let (y0, y1) = (self.y as u32, self.y as u32 + self.h as u32);
+      let dy = self.dy as i32;
+      let mut out = Vec::new();
+      for r in y0 / SIZE..y1.div_ceil(SIZE) {
+        for c in x0 / SIZE..x1.div_ceil(SIZE) {
+          let (ax0, ax1) = (c * SIZE, ((c + 1) * SIZE).min(width));
+          let (ay0, ay1) = (r * SIZE, ((r + 1) * SIZE).min(height));
+          let inside = ax0 >= x0 && ax1 <= x1 && ay0 >= y0 && ay1 <= y1;
+          let keep = inside && {
+            // Source rows of this tile, and the tiles they lie in.
+            let (s0, s1) = (ay0 as i32 - dy, ay1 as i32 - dy);
+            (s0 as u32 / SIZE..=(s1 - 1) as u32 / SIZE).all(|sr| held(c as u8, sr as u8))
+          };
+          out.push(((c as u8, r as u8), keep));
+        }
+      }
+      Some(out)
+    }
+  }
+
+  /// Write the prefix for `moves` and `inv` (put it before the bitstream).
+  /// Moves only for a viewer that asked for them.
+  pub fn encode(moves: &[Move], inv: &Invalidate, out: &mut Vec<u8>) {
+    if !moves.is_empty() {
+      let n = moves.len().min(MAX_MOVES);
+      out.u16(MOVES);
+      out.u8(n as u8);
+      for m in &moves[..n] {
+        out.u16(m.x);
+        out.u16(m.y);
+        out.u16(m.w);
+        out.u16(m.h);
+        out.u16(m.dy as u16);
+      }
+    }
     match inv {
       Invalidate::All => out.u16(ALL),
       Invalidate::Tiles(t) => {
-        let n = t.len().min(ALL as usize - 1);
+        let n = t.len().min(MOVES as usize - 1);
         out.u16(n as u16);
         for &(c, r) in &t[..n] {
           out.u8(c);
@@ -313,17 +410,34 @@ pub mod tiles {
     }
   }
 
-  /// Split a `TILES`-flagged frame's data into the list and the bitstream.
-  pub fn decode(data: &[u8]) -> Result<(Invalidate, &[u8]), WireError> {
+  /// Split a `TILES`-flagged frame's data into the moves, the list and the
+  /// bitstream.
+  #[allow(clippy::type_complexity)]
+  pub fn decode(data: &[u8]) -> Result<(Vec<Move>, Invalidate, &[u8]), WireError> {
     let mut r = Reader { buf: data };
-    let n = r.u16()?;
+    let mut n = r.u16()?;
+    let mut moves = Vec::new();
+    if n == MOVES {
+      for _ in 0..r.u8()? {
+        moves.push(Move {
+          x: r.u16()?,
+          y: r.u16()?,
+          w: r.u16()?,
+          h: r.u16()?,
+          dy: r.u16()? as i16
+        });
+      }
+      n = r.u16()?;
+    }
     let inv = if n == ALL {
       Invalidate::All
+    } else if n == MOVES {
+      return Err(WireError::Invalid);
     } else {
       let list = r.take(n as usize * 2)?;
       Invalidate::Tiles(list.chunks_exact(2).map(|p| (p[0], p[1])).collect())
     };
-    Ok((inv, r.rest()))
+    Ok((moves, inv, r.rest()))
   }
 }
 
@@ -474,9 +588,12 @@ pub enum Control {
   /// Host → viewer: part of a lossless tile.
   Tile(TileChunk),
   /// Viewer → host: send lossless tiles (and flag frames with
-  /// invalidations), or stop.
+  /// invalidations), or stop. `moves`: the viewer can shift the tiles it
+  /// draws ([`tiles::Move`]), so the host may move them with scrolled
+  /// content instead of dropping them (a byte older hosts ignore).
   LosslessTiles {
-    enabled: bool
+    enabled: bool,
+    moves: bool
   },
   /// Viewer → host, a few times a second while frame timing is on: when
   /// the viewer's display refreshes, so the host can send each refresh the
@@ -757,6 +874,9 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u16(f.interval_ms);
       out.u32(f.loss_ppm);
       out.u32(f.delay_us);
+      if let Some(n) = f.tile_chunks {
+        out.u32(n);
+      }
     }
     Control::Disconnect => out.u8(ctl::DISCONNECT),
     Control::DisplayList(l) => {
@@ -848,9 +968,10 @@ fn encode_control(c: &Control, out: &mut Vec<u8>) {
       out.u16(t.data.len() as u16);
       out.extend_from_slice(&t.data);
     }
-    Control::LosslessTiles { enabled } => {
+    Control::LosslessTiles { enabled, moves } => {
       out.u8(ctl::LOSSLESS_TILES);
       out.u8(*enabled as u8);
+      out.u8(*moves as u8);
     }
     Control::SharpenAll => out.u8(ctl::SHARPEN_ALL),
     Control::DisplayTiming(t) => {
@@ -916,7 +1037,13 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
       decode_us: r.u32()?,
       interval_ms: r.u16()?,
       loss_ppm: r.u32()?,
-      delay_us: r.u32()?
+      delay_us: r.u32()?,
+      // Older viewers end here.
+      tile_chunks: if r.buf.is_empty() {
+        None
+      } else {
+        Some(r.u32()?)
+      }
     }),
     ctl::DISCONNECT => Control::Disconnect,
     ctl::DISPLAY_LIST => {
@@ -1011,7 +1138,11 @@ fn decode_control(r: &mut Reader) -> Result<Control, WireError> {
         data
       })
     }
-    ctl::LOSSLESS_TILES => Control::LosslessTiles { enabled: r.u8()? != 0 },
+    ctl::LOSSLESS_TILES => Control::LosslessTiles {
+      enabled: r.u8()? != 0,
+      // Older viewers send no capabilities.
+      moves: !r.buf.is_empty() && (r.u8()? & 1) != 0
+    },
     ctl::SHARPEN_ALL => Control::SharpenAll,
     ctl::DISPLAY_TIMING => {
       let period_us = r.u32()?;
@@ -1184,7 +1315,7 @@ mod tests {
     });
     roundtrip(Message::Control {
       reliable_seq: Some(4),
-      control: Control::LosslessTiles { enabled: true }
+      control: Control::LosslessTiles { enabled: true, moves: true }
     });
     roundtrip(Message::Control {
       reliable_seq: Some(5),
@@ -1242,18 +1373,98 @@ mod tests {
         control: Control::HostStats(stats)
       })
     );
-    for inv in [
-      tiles::Invalidate::All,
-      tiles::Invalidate::Tiles(vec![(1, 2), (40, 22)])
+    let mv = tiles::Move { x: 64, y: 100, w: 128, h: 300, dy: -37 };
+    for (moves, inv) in [
+      (vec![], tiles::Invalidate::All),
+      (vec![], tiles::Invalidate::Tiles(vec![(1, 2), (40, 22)])),
+      (vec![mv], tiles::Invalidate::Tiles(vec![])),
+      (vec![mv, mv], tiles::Invalidate::All)
     ] {
       let mut buf = Vec::new();
-      tiles::encode(&inv, &mut buf);
+      tiles::encode(&moves, &inv, &mut buf);
       buf.extend_from_slice(b"\0\0\0\x01bitstream");
-      let (got, rest) = tiles::decode(&buf).unwrap();
+      let (got_moves, got, rest) = tiles::decode(&buf).unwrap();
+      assert_eq!(got_moves, moves);
       assert_eq!(got, inv);
       assert_eq!(rest, b"\0\0\0\x01bitstream");
     }
     assert_eq!(tiles::decode(&[2, 0, 1]), Err(WireError::Truncated));
+  }
+
+  #[test]
+  fn older_peers_decode_and_are_decoded() {
+    // A viewer's tile count is appended to its feedback: older hosts skip
+    // it, older viewers don't send it.
+    let f = Feedback {
+      loss_ppm: 7,
+      tile_chunks: Some(9),
+      ..Feedback::default()
+    };
+    let mut buf = Vec::new();
+    Message::Control { reliable_seq: None, control: Control::Feedback(f) }.encode(&mut buf);
+    let old = &buf[..buf.len() - 4];
+    assert_eq!(
+      Message::decode(old),
+      Ok(Message::Control {
+        reliable_seq: None,
+        control: Control::Feedback(Feedback { tile_chunks: None, ..f })
+      })
+    );
+    roundtrip(Message::Control { reliable_seq: None, control: Control::Feedback(f) });
+    // An older viewer asks for tiles without moves.
+    let mut buf = Vec::new();
+    Message::Control {
+      reliable_seq: Some(1),
+      control: Control::LosslessTiles { enabled: true, moves: true }
+    }
+    .encode(&mut buf);
+    buf.pop();
+    assert_eq!(
+      Message::decode(&buf),
+      Ok(Message::Control {
+        reliable_seq: Some(1),
+        control: Control::LosslessTiles { enabled: true, moves: false }
+      })
+    );
+  }
+
+  #[test]
+  fn tile_moves_keep_tiles_whose_source_was_held() {
+    // 3 columns × 4 rows of tiles; the middle column scrolls up by 70 rows:
+    // rows 0..186 now show what rows 70..256 showed.
+    let (w, h) = (192, 256);
+    let m = tiles::Move { x: 64, y: 0, w: 64, h: 186, dy: -70 };
+    assert!(m.valid(w, h));
+    let all = m.apply(w, h, |_, _| true).unwrap();
+    // Destination rows 0..186 overlap tile rows 0..=2; tile row 2 (128..192)
+    // isn't wholly inside it.
+    assert_eq!(all, vec![((1, 0), true), ((1, 1), true), ((1, 2), false)]);
+    // Tile (1, 0) comes from rows 70..134 (tile rows 1 and 2 of the
+    // column), (1, 1) from 134..198 (rows 2 and 3).
+    let some = m.apply(w, h, |c, r| (c, r) != (1, 3)).unwrap();
+    assert_eq!(some, vec![((1, 0), true), ((1, 1), false), ((1, 2), false)]);
+    // Out of the frame: nothing applies.
+    assert!(
+      tiles::Move { dy: 1, ..m }
+        .apply(w, h, |_, _| true)
+        .is_none()
+    );
+    assert!(
+      tiles::Move { w: 200, ..m }
+        .apply(w, h, |_, _| true)
+        .is_none()
+    );
+    assert!(
+      tiles::Move { dy: 0, ..m }
+        .apply(w, h, |_, _| true)
+        .is_none()
+    );
+    // Moving down, with a partial last row (height 230: tile row 3 is 38
+    // rows): rows 100..230 show 0..130.
+    let down = tiles::Move { x: 0, y: 100, w: 192, h: 130, dy: 100 };
+    let r = down.apply(192, 230, |_, _| true).unwrap();
+    let kept: Vec<_> = r.iter().filter(|t| t.1).map(|t| t.0).collect();
+    assert_eq!(kept, vec![(0, 2), (1, 2), (2, 2), (0, 3), (1, 3), (2, 3)]);
   }
 
   #[test]

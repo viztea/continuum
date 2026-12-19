@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod clipboard;
+pub mod detect;
 pub mod eis;
 pub mod gpu;
 pub mod kwin;

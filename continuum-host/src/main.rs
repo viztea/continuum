@@ -1,6 +1,7 @@
 //! Continuum host: capture → encode → FEC → encrypted UDP, and input injection.
 
 mod capture;
+mod detect;
 mod discovery;
 mod encode;
 mod input;
@@ -8,6 +9,7 @@ mod input;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod scroll;
 mod server;
 mod shutdown;
 mod tiles;
@@ -196,9 +198,25 @@ struct Args {
   /// pixels for what changed, for viewers that draw them. 0 = off.
   #[arg(long, default_value_t = 250)]
   lossless_ms: u32,
-  /// Lossless tiles are sent at this multiple of the video bitrate.
+  /// Lossless tiles are sent at up to this multiple of the video bitrate
+  /// (less while they get lost: they back off on their own loss).
   #[arg(long, default_value_t = 2.0)]
   lossless_rate: f32,
+  /// Don't move lossless tiles with scrolled content (viewers that can);
+  /// drop them as before.
+  #[arg(long, env = "CONTINUUM_NO_TILE_MOVES")]
+  no_tile_moves: bool,
+  /// Don't compare frames on the GPU to find what changed (Linux, CUDA
+  /// capture); trust the compositor's damage, checked on the CPU as
+  /// --lossless-diff says.
+  #[arg(long, env = "CONTINUUM_NO_GPU_DETECT")]
+  no_gpu_detect: bool,
+  /// Damage covering more than this fraction of the frame is checked
+  /// against the pixels before it drops lossless tiles (KWin's blur damages
+  /// whole windows). Costs a copy of the frame off the GPU per such frame;
+  /// 2 = never (only frames without damage info are checked).
+  #[arg(long, env = "CONTINUUM_LOSSLESS_DIFF", default_value_t = 0.25)]
+  lossless_diff: f32,
   /// Use FFmpeg's NVENC wrapper instead of driving NVENC directly (no
   /// per-slice sending).
   #[arg(long)]
@@ -550,8 +568,11 @@ fn run() -> Result<()> {
     }),
     lossless: (args.lossless_ms > 0).then(|| server::LosslessConfig {
       after: std::time::Duration::from_millis(args.lossless_ms as u64),
-      rate_factor: args.lossless_rate.clamp(0.1, 20.0)
+      rate_factor: args.lossless_rate.clamp(0.1, 20.0),
+      diff_coverage: args.lossless_diff,
+      moves: !args.no_tile_moves
     }),
+    gpu_detect: !args.no_gpu_detect,
     abr: match args.abr {
       AbrArg::Sensitive => Some(continuum_core::abr::Sensitivity::Sensitive),
       AbrArg::Relaxed => Some(continuum_core::abr::Sensitivity::Relaxed),

@@ -169,6 +169,10 @@ pub enum ReassemblyEvent {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReassemblyStats {
   pub shards_received: u32,
+  /// Shards sent for the frame parts seen (data + parity, counted at a
+  /// part's first shard). Against `shards_received`, the video's own loss:
+  /// other datagrams (lossless tiles) don't count.
+  pub shards_expected: u32,
   pub frames_delivered: u32,
   pub frames_recovered: u32,
   pub frames_lost: u32,
@@ -290,6 +294,9 @@ impl Reassembler {
       return;
     }
     let key = (s.frame_id, s.part);
+    if !self.partial.contains_key(&key) {
+      self.stats.shards_expected = self.stats.shards_expected.wrapping_add((k + m) as u32);
+    }
     let p = self.partial.entry(key).or_insert_with(|| Partial {
       k,
       m,
@@ -608,6 +615,8 @@ mod tests {
     };
     assert!(fr.recovered);
     assert_eq!(fr.data, data);
+    // The video's own loss: 11 of the 52 shards sent.
+    assert_eq!((r.stats.shards_expected, r.stats.shards_received), (52, 41));
   }
 
   #[test]

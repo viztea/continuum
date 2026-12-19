@@ -181,7 +181,8 @@ Frames leave in one burst where they can: a token bucket holds two frames
 of the encoder's VBV at the current bitrate plus 25%, and starts full.
 Datagrams go out in `sendmmsg` batches of up to 64 (Linux) from their own
 thread, with two queues: video first, lossless tiles only while no video
-waits. Video stays in order and is never dropped (later frames reference
+waits. Tiles are queued by their own thread (see Lossless tiles), which
+paces them and never holds up the video thread. Video stays in order and is never dropped (later frames reference
 it); tiles may go out after a newer frame, which the viewer handles.
 Encode done → last datagram: 1.5–2.3 ms at 20 Mbps. Before the separate
 thread, a new frame could wait 181–238 ms behind a burst of tiles; after,
@@ -191,9 +192,12 @@ at most 15 ms (a connect keyframe), usually under 6.
 
 `continuum-core/src/abr.rs`, fed by the viewer's `Feedback` every 200 ms:
 
-- **Loss** is exact: the host's nonces count every datagram, so
-  `1 − received / nonce span` covers video, audio and control alike.
-  Windows with fewer than 20 datagrams don't count.
+- **Loss** is exact and counts video only: FEC shards expected (each
+  frame's data + parity, once its first shard arrives) against shards
+  received. Lossless tiles are paced on top of the video and back off on
+  their own loss (below); counted together, a burst of tiles on a full
+  link cut the video's bitrate. Windows with fewer than 20 shards don't
+  count. (Viewers before this counted every datagram from the nonces.)
 - **Delay** is the lowest capture → received in the window. A standing
   queue delays every frame, one big frame only itself; the rise above the
   30-second minimum is queueing.
@@ -238,6 +242,21 @@ due. Shared behaviour:
 - **Damage.** KWin's damage rects (`SPA_META_VideoDamage`) and
   ScreenCaptureKit's dirty rects are tracked per 16 px cell and 64 px
   tile, so a clock redrawing one corner doesn't hold back the rest.
+- **GPU change detection** (Linux, CUDA capture; `--no-gpu-detect` turns
+  it off). KWin's blur damages whole windows, even the whole screen, when
+  anything behind them changes, so damage overstates change. Each new
+  frame is compared with the previous one on the GPU (`detect.rs`,
+  `linux/detect.rs`: one PTX kernel, a 16×16 block per region cell, which
+  also copies the frame over the reference as it goes and hashes every
+  row of every 64 px tile column for scroll detection); a few KB of cells
+  and ~0.5 MB of hashes come back. When it works it replaces damage for
+  the encoder's change mask, refinement, the lossless tiles and the debug
+  overlay (keyframes and recovery frames still encode everything). The
+  first three compared frames are checked against the CPU; a mismatch or
+  any CUDA error turns it off for good, back to damage and
+  `--lossless-diff`. Elsewhere (macOS, non-CUDA capture) there is no
+  backend: damage, checked on the CPU where it covers more than
+  `--lossless-diff` of the frame.
 - **Static refinement** (`--refine-ms`, default 100). Once nothing has
   changed for that long, the last frame is re-encoded twice at higher
   quality where it changed: NVENC's QP map at −12 on those blocks at twice
@@ -247,18 +266,59 @@ due. Shared behaviour:
   text predicted from refined frames stays sharper too.
 - **Lossless tiles** (`--lossless-ms`, default 250; viewers opt in). A 64 px
   tile still for that long is copied off the GPU and sent as exact BGR
-  pixels (zstd level 1, unreliable chunks at twice the video bitrate); the
-  viewer draws them over the video until a frame changes them. They're
-  never stale: a frame that changes held tiles lists them (flag `TILES`),
-  and the viewer drops them before decoding it. After a lost frame on an
-  RFI stream the picture holds still, so the viewer keeps its tiles; the
-  frame the host resumes at lists every tile changed since the loss (each
-  tile remembers the last frame that changed it), and the viewer drops
-  just those. Without that list (an older host, or other recovery modes)
-  a lost frame drops all.
+  pixels (zstd level 1, unreliable chunks at up to twice the video
+  bitrate); the viewer draws them over the video until a frame changes
+  them. They're never stale: a frame that changes held tiles lists them
+  (flag `TILES`), and the viewer drops them before decoding it. After a
+  lost frame on an RFI stream the picture holds still, so the viewer keeps
+  its tiles; the frame the host resumes at lists every tile changed since
+  the loss (each tile remembers the last frame that changed it), and the
+  viewer drops just those. Without that list (an older host, or other
+  recovery modes) a lost frame drops all.
   A whole 2560×1440 desktop with a photo wallpaper is 2.7 MB; text and UI
   compress far better. On screen in the Mac app, the still desktop matched
   a KWin screenshot pixel for pixel.
+  - *Off the encode thread.* The video thread only keeps the books
+    (`tiles.rs`: which tiles are stale, held, when each changed) and picks
+    a pass's tiles; the `tiles` thread reads the frame (off the GPU on
+    Linux, then lets it go), compresses and queues them, paced. A pass's
+    tiles count as held from the moment it starts, so a frame that changes
+    one before it's sent lists it anyway (the viewer ignores a tile older
+    than an invalidation), and per-tile change counters shared with the
+    sender make it skip tiles changed since. Tiles that never went out
+    (another viewer, an error) are stale again. With the CPU diff (no GPU
+    detection) the pass still copies the frame on the video thread: it's
+    the reference the next frames are compared with.
+  - *Their own bandwidth.* The viewer counts tile chunks received
+    (`Feedback.tile_chunks`); the host counts tile datagrams as they leave
+    and compares, allowing for those still in flight (a round trip's
+    worth). Over 2% lost (20 chunks or more) halves the tile rate, the
+    next report is ignored, and each clean report wins back 5% (2 s from
+    half to all). Video always goes first in the send queue; tiles only
+    take what's spare.
+  - *Moves.* Scrolled content moves the tiles that showed it instead of
+    dropping them. Row hashes (per row of each 64 px tile column, from the
+    GPU, or from the CPU diff's frames) of the new frame are matched
+    against the previous frame's (`scroll.rs`): each column with enough
+    changed rows found again `dy` rows away gives a run of rows; adjacent
+    columns with the same run merge, at most one move per column. A move
+    `{x, y, w, h, dy}` says rows `y..y+h` of columns `x..x+w` show what rows
+    `y−dy..` showed. Both sides apply the same rule (`Move::apply`): a
+    tile wholly inside the destination is kept, with its content shifted,
+    if every tile its content came from was held; every other tile it
+    touches is dropped. A move goes in the frame prefix (`MOVES` marker,
+    before the invalidation list) only to viewers that said they can
+    (`LosslessTiles.moves`), never on keyframes, recovery frames or while
+    a pass is in progress, and only if it keeps something; the rest of
+    the change drops tiles as before. The encoder's change mask is the
+    detected change, moves or not. `--no-tile-moves` turns them off.
+- **Bits where the viewer sees video.** The host knows which tiles the
+  viewer draws, and the video under them is hidden. Refinement skips cells
+  under held tiles (they stay dirty, so they're sharpened once their tiles
+  drop). Recovery frames and refresh waves, which re-encode still regions
+  and are the largest frames, use QP +10 under held tiles. A frame that
+  drops tiles uses QP −6 over their whole 64 px, since the unchanged parts
+  show the video again. Unmeasured so far.
 - **Frame tail** (`--idle-tail-ms`, default 150). After motion stops, the
   last frame is re-encoded at the cap for a moment (tiny P-frames), so the
   viewer's pipeline doesn't go cold. Re-encodes never delay a new frame:
@@ -482,6 +542,11 @@ software encode.
   system shortcuts to the host.
 - **Refresh:** a display link pins ProMotion panels at their maximum while
   streaming.
+- **Tile moves** (scrolling): the overlay texture's rows are shifted on
+  the GPU (two blits through a scratch texture, on the render queue,
+  waited on before later tile uploads) and the tile mask rebuilt: kept
+  tiles marked drawn, dropped ones cleared. `CONTINUUM_TILE_MOVES=0` stops
+  advertising them.
 
 ### Wi-Fi
 
@@ -580,7 +645,9 @@ presented).
   pixels, mapped onto the window with a viewport.
 - **Lossless tiles** are a BGRA image at the stream's size, mixed over the
   video. Each sample stays within its own tile: scaled, the linear filter
-  blended in the neighbour and drew a dark line along tile edges.
+  blended in the neighbour and drew a dark line along tile edges. Tile
+  moves (scrolling) aren't implemented here: the app doesn't advertise
+  them, so the host drops scrolled tiles for it as before.
 - **The host's cursor** is our cursor surface (its premultiplied BGRA is
   exactly an shm ARGB8888 buffer), scaled like the video.
 - **The stats panel** (Ctrl+Alt+Shift+S) shows three headline figures

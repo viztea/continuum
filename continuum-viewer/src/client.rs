@@ -3,7 +3,7 @@
 //! One background thread receives and reassembles; input is sent directly
 //! from the caller's thread (no queue hop) under a short session lock.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -74,6 +74,17 @@ pub trait Handler: Send + 'static {
   /// Stop drawing these tiles (column, row of [`tiles::SIZE`] px tiles);
   /// `None`: all of them. Called before the frame that changes them.
   fn drop_tiles(&mut self, _tiles: Option<&[(u8, u8)]>) {}
+  /// Can shift the tiles it draws ([`move_tiles`](Self::move_tiles)): the
+  /// host then moves them with scrolled content instead of dropping them.
+  fn moves_tiles(&self) -> bool {
+    false
+  }
+  /// Content moved (scrolling), before the frame that shows it: shift the
+  /// tile pixels drawn in `m`'s columns so rows `y .. y + h` show what rows
+  /// `y - dy .. y + h - dy` showed (source and destination may overlap).
+  /// Then, of the tiles the destination overlaps, draw exactly those in
+  /// `keep` and drop those in `drop`.
+  fn move_tiles(&mut self, _m: &tiles::Move, _keep: &[(u8, u8)], _drop: &[(u8, u8)]) {}
   /// Where and why the host encoded the frame delivered next (only while
   /// [`Client::set_debug_regions`] is on).
   fn regions(&mut self, _regions: &FrameRegions) {}
@@ -90,7 +101,9 @@ pub struct TileDrops {
   /// All of them: a new stream (size or display changed).
   pub all_stream: u32,
   /// Single tiles a frame changed.
-  pub tiles: u32
+  pub tiles: u32,
+  /// Tiles kept by moves (scrolling) rather than dropped.
+  pub moved: u32
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -464,6 +477,43 @@ impl Ctx {
     bail!("no response from host after {HANDSHAKE_ATTEMPTS} attempts")
   }
 
+  /// Frame `frame_id` moves content: shift the tiles drawn there (the host
+  /// keeps the same tiles by the same rule).
+  fn apply_move(
+    &self, handler: &mut impl Handler, tile_in: &mut TileAssembler, m: &tiles::Move, frame_id: u32
+  ) {
+    match tile_in.moved(m, frame_id) {
+      Some(tiles) if handler.moves_tiles() => {
+        let keep: Vec<(u8, u8)> = tiles.iter().filter(|t| t.1).map(|t| t.0).collect();
+        let lose: Vec<(u8, u8)> = tiles.iter().filter(|t| !t.1).map(|t| t.0).collect();
+        log::trace!("frame {frame_id}: {m:?} keeps {}", keep.len());
+        {
+          let mut drops = self.inner.tile_drops.lock().unwrap();
+          drops.moved += keep.len() as u32;
+          drops.tiles += lose.len() as u32;
+        }
+        handler.move_tiles(m, &keep, &lose);
+      }
+      Some(tiles) => {
+        // Never asked for (the host only moves tiles for viewers that can):
+        // drop what it covers.
+        let list: Vec<(u8, u8)> = tiles.iter().map(|t| t.0).collect();
+        for t in &list {
+          tile_in.held.remove(t);
+        }
+        self.inner.tile_drops.lock().unwrap().tiles += list.len() as u32;
+        handler.drop_tiles(Some(&list));
+      }
+      None => {
+        log::warn!("frame {frame_id}: tile move {m:?} doesn't fit the stream");
+        self.inner.tile_drops.lock().unwrap().all_host += 1;
+        tile_in.lost(frame_id);
+        tile_in.held.clear();
+        handler.drop_tiles(None);
+      }
+    }
+  }
+
   fn session_loop(&self, handler: &mut impl Handler) -> Result<String> {
     let (session, finish) = self.handshake()?;
     let host_fp = fingerprint(session.remote_static());
@@ -494,7 +544,9 @@ impl Ctx {
     let mut last_refresh_req_us = 0u64;
     let test_drop = test_drop_schedule();
     let mut window = Window::new(now_us());
-    let mut fb = FeedbackWindow::new(now_us(), (0, 0));
+    let mut fb = FeedbackWindow::new(now_us(), &reasm);
+    // Tile chunks received (for the host's tile rate).
+    let mut tile_chunks: u32 = 0;
 
     loop {
       if self.inner.stop.load(Ordering::Relaxed) {
@@ -522,8 +574,14 @@ impl Ctx {
                 handler.state(State::Connected, &host_fp);
                 if wants_tiles {
                   let mut dg = Vec::new();
+                  let moves = handler.moves_tiles();
                   if session
-                    .send_control(Control::LosslessTiles { enabled: true }, true, now, &mut dg)
+                    .send_control(
+                      Control::LosslessTiles { enabled: true, moves },
+                      true,
+                      now,
+                      &mut dg
+                    )
                     .is_ok()
                   {
                     replies.push(dg);
@@ -572,6 +630,7 @@ impl Ctx {
                 }
                 Some(Incoming::Control(Control::CursorState(s))) => cursor_state = Some(s),
                 Some(Incoming::Control(Control::Tile(t))) if wants_tiles => {
+                  tile_chunks = tile_chunks.wrapping_add(1);
                   if let Some(done) = tile_in.push(t, now) {
                     tiles_ready.push(done);
                   }
@@ -673,14 +732,15 @@ impl Ctx {
         // Feedback every 200 ms drives the host's adaptive bitrate.
         if now - fb.start_us >= 200_000 {
           let mut dg = Vec::new();
-          let report = fb.feedback(now, session.rx_counters(), &reasm, &self.inner.decode_us);
+          let mut report = fb.feedback(now, &reasm, &self.inner.decode_us);
+          report.tile_chunks = wants_tiles.then_some(tile_chunks);
           if session
             .send_control(Control::Feedback(report), false, now, &mut dg)
             .is_ok()
           {
             replies.push(dg);
           }
-          fb = FeedbackWindow::new(now, session.rx_counters());
+          fb = FeedbackWindow::new(now, &reasm);
         }
         if now - window.start_us >= 1_000_000 {
           *self.inner.stats.lock().unwrap() = window.stats(now, &reasm, session);
@@ -739,12 +799,16 @@ impl Ctx {
       // Outside the session lock: decoding must never block input sends.
       if ready_drop_all {
         self.inner.tile_drops.lock().unwrap().all_lost += 1;
+        tile_in.held.clear();
         handler.drop_tiles(None);
       }
-      if config.is_some() && wants_tiles {
+      if let Some(c) = config &&
+        wants_tiles
+      {
         // New stream (size, display): no tile applies any more.
         self.inner.tile_drops.lock().unwrap().all_stream += 1;
         tile_in.reset();
+        tile_in.size = Some((c.width as u32, c.height as u32));
         tiles_lost_at = None;
         handler.drop_tiles(None);
       }
@@ -760,14 +824,19 @@ impl Ctx {
           if f.flags & frame_flags::TILES == 0 {
             self.inner.tile_drops.lock().unwrap().all_lost += 1;
             tile_in.lost(f.frame_id);
+            tile_in.held.clear();
             handler.drop_tiles(None);
           }
         }
         if f.flags & frame_flags::TILES != 0 {
           match tiles::decode(data) {
-            Ok((inv, rest)) => {
+            Ok((moves, inv, rest)) => {
               data = rest;
               if wants_tiles {
+                // Moves first: the list is of tiles changed after them.
+                for m in &moves {
+                  self.apply_move(handler, &mut tile_in, m, f.frame_id);
+                }
                 log::debug!("frame {}: drop tiles {inv:?}", f.frame_id);
                 {
                   let mut drops = self.inner.tile_drops.lock().unwrap();
@@ -806,6 +875,7 @@ impl Ctx {
         if tile_in.current(&t) {
           log::trace!("tile ({}, {}) of frame {}", t.col, t.row, t.frame_id);
           let (x, y) = (t.col as u32 * tiles::SIZE, t.row as u32 * tiles::SIZE);
+          tile_in.held.insert((t.col, t.row));
           handler.tile(x, y, t.width as u32, t.height as u32, &bgra);
         }
       }
@@ -842,7 +912,12 @@ struct TileAssembler {
   /// Per tile: the last frame that changed it.
   changed_at: HashMap<(u8, u8), u32>,
   /// Every tile changed at this frame (an `All` invalidation or a loss).
-  all_changed_at: Option<u32>
+  all_changed_at: Option<u32>,
+  /// Tiles handed to the handler and not dropped since: what a move keeps
+  /// depends on them.
+  held: HashSet<(u8, u8)>,
+  /// The stream's size (moves are checked against it).
+  size: Option<(u32, u32)>
 }
 
 /// Frame `a` is at or after frame `b` (ids wrap).
@@ -903,13 +978,36 @@ impl TileAssembler {
 
   fn invalidated(&mut self, inv: &tiles::Invalidate, frame_id: u32) {
     match inv {
-      tiles::Invalidate::All => self.all_changed_at = Some(frame_id),
+      tiles::Invalidate::All => {
+        self.all_changed_at = Some(frame_id);
+        self.held.clear();
+      }
       tiles::Invalidate::Tiles(list) => {
         for &t in list {
           self.changed_at.insert(t, frame_id);
+          self.held.remove(&t);
         }
       }
     }
+  }
+
+  /// Frame `frame_id` moves content ([`tiles::Move`]): the tiles its
+  /// destination overlaps, each with whether it stays drawn (the host
+  /// applies the same rule), or None if it doesn't fit the stream. Copies
+  /// of those tiles from older frames no longer apply.
+  fn moved(&mut self, m: &tiles::Move, frame_id: u32) -> Option<Vec<((u8, u8), bool)>> {
+    let (w, h) = self.size?;
+    let held = &self.held;
+    let tiles = m.apply(w, h, |c, r| held.contains(&(c, r)))?;
+    for &(t, keep) in &tiles {
+      self.changed_at.insert(t, frame_id);
+      if keep {
+        self.held.insert(t);
+      } else {
+        self.held.remove(&t);
+      }
+    }
+    Some(tiles)
   }
 
   /// Frame `id` was lost: it may have changed any tile.
@@ -920,7 +1018,7 @@ impl TileAssembler {
   }
 
   fn reset(&mut self) {
-    *self = Self::default();
+    *self = Self { size: self.size, ..Self::default() };
   }
 }
 
@@ -1023,6 +1121,37 @@ mod tests {
   }
 
   #[test]
+  fn moves_keep_drawn_tiles_and_reject_older_copies() {
+    let z = zstd::bulk::compress(&[1, 2, 3, 4, 5, 6], 1).unwrap();
+    let mut t = TileAssembler { size: Some((64, 256)), ..TileAssembler::default() };
+    for r in 0..3u8 {
+      t.held.insert((0, r));
+    }
+    // Rows 0..192 show 64..256: tile 0 comes from tile 1, 1 from 2, and 2
+    // from 3 (not drawn).
+    let m = tiles::Move { x: 0, y: 0, w: 64, h: 192, dy: -64 };
+    assert_eq!(
+      t.moved(&m, 20),
+      Some(vec![((0, 0), true), ((0, 1), true), ((0, 2), false)])
+    );
+    assert!(t.held.contains(&(0, 0)) && !t.held.contains(&(0, 2)));
+    // A copy of a moved tile from before the move is stale.
+    let mut c = tile_chunk(19, 0, &z, 0, z.len());
+    c.row = 1;
+    assert!(!t.current(&c));
+    // A move that doesn't fit the stream applies nothing.
+    assert_eq!(t.moved(&tiles::Move { dy: 70, ..m }, 21), None);
+  }
+
+  #[test]
+  fn feedback_loss_counts_video_only() {
+    assert_eq!(video_loss_ppm((100, 90), (200, 180)), 100_000);
+    assert_eq!(video_loss_ppm((0, 0), (10, 5)), 0, "too few to tell");
+    assert_eq!(video_loss_ppm((0, 0), (100, 120)), 0, "late shards");
+    assert_eq!(video_loss_ppm((u32::MAX - 9, 0), (90, 100)), 0);
+  }
+
+  #[test]
   fn cursor_chunks_assemble_in_any_order() {
     let mut a = CursorAssembler::default();
     let img: Vec<u8> = (0..32u32 * 32 * 4).map(|i| i as u8).collect();
@@ -1092,15 +1221,20 @@ fn deliver(
 /// Adaptive-bitrate feedback window (~200 ms).
 struct FeedbackWindow {
   start_us: u64,
-  /// Transport (received, nonce end) at the window start.
-  rx0: (u64, u64),
+  /// Video shards (expected, received) at the window start.
+  video0: (u32, u32),
   /// Lowest capture → received of the window's frames.
   delay_min: Option<u64>
 }
 
 impl FeedbackWindow {
-  fn new(start_us: u64, rx0: (u64, u64)) -> Self {
-    Self { start_us, rx0, delay_min: None }
+  fn new(start_us: u64, reasm: &Reassembler) -> Self {
+    let s = reasm.stats;
+    Self {
+      start_us,
+      video0: (s.shards_expected, s.shards_received),
+      delay_min: None
+    }
   }
 
   fn record(&mut self, f: &CompleteFrame, capture_local_us: Option<u64>) {
@@ -1110,9 +1244,7 @@ impl FeedbackWindow {
     }
   }
 
-  fn feedback(
-    &self, now: u64, rx: (u64, u64), reasm: &Reassembler, decode: &Mutex<(u64, u32)>
-  ) -> Feedback {
+  fn feedback(&self, now: u64, reasm: &Reassembler, decode: &Mutex<(u64, u32)>) -> Feedback {
     let s = reasm.stats;
     let mut d = decode.lock().unwrap();
     let decode_us = if d.1 > 0 {
@@ -1121,17 +1253,6 @@ impl FeedbackWindow {
       0
     };
     *d = (0, 0);
-    // Datagrams the host sent in the window (its nonces count up by one per
-    // datagram) versus those that arrived.
-    let sent = rx.1.saturating_sub(self.rx0.1);
-    let got = rx.0.saturating_sub(self.rx0.0);
-    // Too few datagrams make a meaningless percentage (2 of 12 lost is
-    // "17%"): report loss only over enough traffic.
-    let loss_ppm = if sent >= 20 {
-      (sent.saturating_sub(got) * 1_000_000 / sent) as u32
-    } else {
-      0
-    };
     Feedback {
       shards_received: s.shards_received,
       frames_delivered: s.frames_delivered,
@@ -1139,10 +1260,28 @@ impl FeedbackWindow {
       frames_lost: s.frames_lost,
       decode_us,
       interval_ms: ((now - self.start_us) / 1000) as u16,
-      loss_ppm,
-      delay_us: self.delay_min.map_or(0, |d| d.min(u32::MAX as u64) as u32)
+      loss_ppm: video_loss_ppm(self.video0, (s.shards_expected, s.shards_received)),
+      delay_us: self.delay_min.map_or(0, |d| d.min(u32::MAX as u64) as u32),
+      tile_chunks: None
     }
   }
+}
+
+/// Video shard loss between two (expected, received) counts, in parts per
+/// million. Only video counts: lossless tiles share the link, but losing
+/// them must not lower the video bitrate (the host paces tiles on their own
+/// loss). A part's shards count as expected at its first shard, and its
+/// last ones may land in the next window, so a window can show more
+/// received than expected: no loss then.
+fn video_loss_ppm(from: (u32, u32), to: (u32, u32)) -> u32 {
+  let expected = to.0.wrapping_sub(from.0) as u64;
+  let got = to.1.wrapping_sub(from.1) as u64;
+  // Too few shards make a meaningless percentage (2 of 12 lost is "17%"):
+  // report loss only over enough traffic.
+  if expected < 20 {
+    return 0;
+  }
+  (expected.saturating_sub(got) * 1_000_000 / expected) as u32
 }
 
 /// One-second stats window.

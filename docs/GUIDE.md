@@ -94,7 +94,8 @@ the host shows one (on a desktop, not in a game that hides it).
 while it's open: outlines around the lossless tiles in use, and fading
 flashes where tiles arrive, where the host re-encodes still regions
 sharper, where the screen changed, and on keyframes and refresh waves.
-Each can be turned off, and the panel counts tiles, sharpening passes and
+Each can be turned off, and the panel counts tiles (including those
+moved with scrolled content rather than dropped), sharpening passes and
 keyframes. The region flashes need a host with this release.
 
 **Screenshots** (the camera button, the File menu or ⌃⌥⌘P / ⌃⌥⌘R)
@@ -262,6 +263,8 @@ defaults suit a fast LAN.
 | `--fec F` | 0.10 | Parity as a fraction of data |
 | `--refine-ms N` | 100 | Sharpen changed areas once the screen is still this long (0 = off; direct NVENC or a Mac host) |
 | `--lossless-ms N` | 250 | Send exact pixels once the screen is still this long (0 = off) |
+| `--no-tile-moves` | | Drop exact pixels when content scrolls instead of moving them with it (also `CONTINUUM_NO_TILE_MOVES=1`) |
+| `--no-gpu-detect` | | Linux: trust the compositor's damage instead of comparing frames on the GPU (also `CONTINUUM_NO_GPU_DETECT=1`) |
 | `--min-qp N` | 5 | Quality floor; caps how big frames can get |
 | `--no-audio`, `--no-clipboard` | | Turn off audio or clipboard sync |
 | `--no-virtual-display` | | Linux: stream physical monitors only |

@@ -53,6 +53,8 @@ final class MetalRenderer: @unchecked Sendable {
   private var maskRows = 1
   private var maskChanged = false
   private var tilesReceived = 0
+  /// Scratch for shifting tile pixels (a copy can't overlap itself).
+  private var moveScratch: MTLTexture?
 
   /// Debug overlay (the Debug panel): tile outlines and fading flashes.
   let debug = DebugOverlay()
@@ -187,6 +189,72 @@ final class MetalRenderer: @unchecked Sendable {
     }
     maskChanged = true
     tileLock.unlock()
+  }
+
+  /// Content moved (scrolling; network thread, before the frame that shows
+  /// it): shift the tile pixels in columns `x ..< x + width` so rows `y ..<
+  /// y + height` show what rows `y - dy ..< y - dy + height` showed, then
+  /// draw exactly the `keep` tiles of those rows and drop the `drop` ones
+  /// ((column, row) byte pairs). The library decides which stay by the same
+  /// rule as the host.
+  func moveTiles(
+    x: Int, y: Int, width: Int, height: Int, dy: Int,
+    keep: UnsafeBufferPointer<UInt8>, drop: UnsafeBufferPointer<UInt8>
+  ) {
+    tileLock.lock()
+    let srcY = y - dy
+    let fits =
+      width > 0 && height > 0 && x >= 0 && y >= 0 && srcY >= 0 && x + width <= overlay.width
+      && y + height <= overlay.height && srcY + height <= overlay.height
+    var cmd: MTLCommandBuffer?
+    if fits {
+      if moveScratch.map({ $0.width < width || $0.height < height }) ?? true {
+        let d = MTLTextureDescriptor.texture2DDescriptor(
+          pixelFormat: .bgra8Unorm, width: overlay.width, height: overlay.height,
+          mipmapped: false)
+        d.storageMode = .private
+        moveScratch = device.makeTexture(descriptor: d)
+      }
+      // Two encoders: the second copy reads what the first wrote. Queued
+      // ahead of any later draw, which then sees the shifted pixels.
+      if let scratch = moveScratch, let c = queue.makeCommandBuffer(),
+        let toScratch = c.makeBlitCommandEncoder()
+      {
+        let size = MTLSize(width: width, height: height, depth: 1)
+        toScratch.copy(
+          from: overlay, sourceSlice: 0, sourceLevel: 0,
+          sourceOrigin: MTLOrigin(x: x, y: srcY, z: 0), sourceSize: size,
+          to: scratch, destinationSlice: 0, destinationLevel: 0,
+          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        toScratch.endEncoding()
+        if let back = c.makeBlitCommandEncoder() {
+          back.copy(
+            from: scratch, sourceSlice: 0, sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: size,
+            to: overlay, destinationSlice: 0, destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: x, y: y, z: 0))
+          // A managed texture's CPU copy (tiles are written from the CPU)
+          // must see the GPU's change.
+          if overlay.storageMode == .managed { back.synchronize(resource: overlay) }
+          back.endEncoding()
+          c.commit()
+          cmd = c
+        }
+      }
+    }
+    let shifted = cmd != nil
+    for i in stride(from: 0, to: keep.count - 1, by: 2) {
+      let (c, r) = (Int(keep[i]), Int(keep[i + 1]))
+      if c < maskCols, r < maskRows { mask[r * maskCols + c] = shifted ? 1 : 0 }
+    }
+    for i in stride(from: 0, to: drop.count - 1, by: 2) {
+      let (c, r) = (Int(drop[i]), Int(drop[i + 1]))
+      if c < maskCols, r < maskRows { mask[r * maskCols + c] = 0 }
+    }
+    maskChanged = true
+    tileLock.unlock()
+    // Tiles written from the CPU after this must land after the shift.
+    cmd?.waitUntilCompleted()
   }
 
   /// While the window is fully hidden, frames are dropped instead of waiting

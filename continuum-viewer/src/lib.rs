@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use client::{Client, Frame, Handler, State};
 use continuum_core::clipboard;
 use continuum_core::input::{InputEvent, MouseButton};
-use continuum_core::wire::{DisplayList, StreamConfig};
+use continuum_core::wire::{DisplayList, StreamConfig, tiles};
 
 #[repr(C)]
 pub struct CnFrame {
@@ -64,7 +64,9 @@ pub struct CnTileDrops {
   /// All of them: a new stream (size or display changed).
   pub all_stream: u32,
   /// Single tiles a frame changed.
-  pub tiles: u32
+  pub tiles: u32,
+  /// Tiles kept by moves (scrolling) instead of dropped.
+  pub moved: u32
 }
 
 #[repr(C)]
@@ -105,6 +107,26 @@ pub struct CnCallbacks {
       rows: u32,
       runs: *const u16,
       count: usize
+    )
+  >,
+  /// Content moved (scrolling), before the frame that shows it: shift the
+  /// tile pixels in columns `x .. x + w` so rows `y .. y + h` show what rows
+  /// `y - dy .. y + h - dy` showed (they may overlap). Then, of the tiles
+  /// those rows overlap, draw exactly the `keep_count` (column, row) byte
+  /// pairs in `keep` and drop the `drop_count` in `drop`. Set it to have the
+  /// host move tiles with scrolled content instead of dropping them.
+  pub on_move_tiles: Option<
+    extern "C" fn(
+      ctx: *mut c_void,
+      x: u32,
+      y: u32,
+      w: u32,
+      h: u32,
+      dy: i32,
+      keep: *const u8,
+      keep_count: usize,
+      drop: *const u8,
+      drop_count: usize
     )
   >
 }
@@ -262,6 +284,30 @@ impl Handler for FfiHandler {
         cb(self.cbs.ctx, flat.as_ptr(), list.len());
       }
     }
+  }
+
+  fn moves_tiles(&self) -> bool {
+    self.cbs.on_move_tiles.is_some()
+  }
+
+  fn move_tiles(&mut self, m: &tiles::Move, keep: &[(u8, u8)], drop: &[(u8, u8)]) {
+    let Some(cb) = self.cbs.on_move_tiles else {
+      return;
+    };
+    let keep: Vec<u8> = keep.iter().flat_map(|&(c, r)| [c, r]).collect();
+    let drop: Vec<u8> = drop.iter().flat_map(|&(c, r)| [c, r]).collect();
+    cb(
+      self.cbs.ctx,
+      m.x as u32,
+      m.y as u32,
+      m.w as u32,
+      m.h as u32,
+      m.dy as i32,
+      keep.as_ptr(),
+      keep.len() / 2,
+      drop.as_ptr(),
+      drop.len() / 2
+    );
   }
 
   fn regions(&mut self, r: &continuum_core::wire::FrameRegions) {
@@ -535,7 +581,8 @@ pub unsafe extern "C" fn cn_get_tile_drops(client: *const CnClient, out: *mut Cn
       all_lost: t.all_lost,
       all_host: t.all_host,
       all_stream: t.all_stream,
-      tiles: t.tiles
+      tiles: t.tiles,
+      moved: t.moved
     };
   });
   // SAFETY: the caller passes a valid, writable CnTileDrops.

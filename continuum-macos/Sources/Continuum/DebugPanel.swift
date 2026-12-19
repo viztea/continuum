@@ -63,12 +63,14 @@ private struct DebugView: View {
           LabeledContent("All: host asked", value: "\(stats.drops.all_host)")
           LabeledContent("All: new stream", value: "\(stats.drops.all_stream)")
           LabeledContent("Single tiles", value: "\(stats.drops.tiles)")
+          LabeledContent("Moved (scrolling), kept", value: "\(stats.drops.moved)")
         } header: {
           Text("Tiles dropped")
         } footer: {
           Text(
             "After a lost frame, the host lists the tiles the lost frames changed; an "
-              + "older host doesn't, so all are dropped. Keyframes drop them all."
+              + "older host doesn't, so all are dropped. Keyframes drop them all. Tiles of "
+              + "scrolled content move with it instead of being dropped."
           )
           .font(.footnote)
           .foregroundStyle(.secondary)

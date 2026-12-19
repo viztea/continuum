@@ -28,7 +28,7 @@ use crate::capture::PixelLayout;
 
 pub(crate) type CuResult = i32;
 pub(crate) type CuCtx = *mut c_void;
-type CuStream = *mut c_void;
+pub(crate) type CuStream = *mut c_void;
 type CuExtMem = *mut c_void;
 
 #[repr(C)]
@@ -81,9 +81,9 @@ pub(crate) struct Cuda {
   get_mapped_buffer:
     unsafe extern "C" fn(*mut u64, CuExtMem, *const CuExtMemBufferDesc) -> CuResult,
   destroy_external_memory: unsafe extern "C" fn(CuExtMem) -> CuResult,
-  mem_free: unsafe extern "C" fn(u64) -> CuResult,
+  pub(crate) mem_free: unsafe extern "C" fn(u64) -> CuResult,
   memcpy_2d_async: unsafe extern "C" fn(*const CuMemcpy2D, CuStream) -> CuResult,
-  stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
+  pub(crate) stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
   get_error_string: unsafe extern "C" fn(CuResult, *mut *const i8) -> CuResult
 }
 
